@@ -99,7 +99,7 @@ async function failedPublication(lock) {
   assert.equal(pr.merged, true);
   assert.equal(pr.merge_commit_sha, source);
   landedPR([pr], lock, version);
-  assert.deepEqual(safePR(pr), lock);
+  assert.deepEqual(safePR(pr, { landed: true }), lock);
   const latest = publishRuns(source, tag)[0];
   if (!latest || latest.status !== "completed" || latest.conclusion !== "failure") return false;
   // Only an explicit registry 404 proves absence. Transport and API/parse
