@@ -261,7 +261,7 @@ test("no trade lines up: minimal, with the trade counts the grader measured", as
   assert.equal(checks[0]!.tradingview, 5);
   assert.equal(checks[0]!.pineforge, 5);
   assert.ok(checks.slice(1).every((c) => c.value === null), JSON.stringify(checks));
-  assert.match(out.formatted, /\| trade count \| TradingView 5, PineForge 5 Δ 0 \|/);
+  assert.match(out.formatted, /\| trade count \| TradingView 5, PineForge 5 Δ 10 \(200\.00%\) \|/);
 });
 
 test("a non-finite P&L is refused before any run, as a plain error", async () => {
