@@ -79,7 +79,8 @@ import struct
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+import warnings
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -181,6 +182,7 @@ def corpus_input_values(params, *, declared_input_names=None) -> dict[str, str]:
     settings receipt, not Pine variable aliases. Without a binding, a
     metadata-spelled key might be a real input and cannot safely be discarded.
     Every other key reaches the native setter, including unrecognized keys.
+    JSON booleans keep their lowercase spelling for the native setter.
     """
     if declared_input_names is None:
         if any(_is_corpus_metadata_key(key) for key in params):
@@ -190,7 +192,8 @@ def corpus_input_values(params, *, declared_input_names=None) -> dict[str, str]:
         declared_input_names = ()
     declared = frozenset(declared_input_names)
     return {
-        str(key): str(value) for key, value in params.items()
+        str(key): json.dumps(value) if isinstance(value, bool) else str(value)
+        for key, value in params.items()
         if str(key) in declared or not _is_corpus_metadata_key(key)
     }
 
@@ -1063,12 +1066,14 @@ class ReportC(ctypes.Structure):
 # pf_trade_t::open_at_end (TradeC above); v4 appended the live-runtime
 # accessors and grew pf_report_t with the broker_state_hash array after
 # equity_curve_len; v5 retains that layout and requires a 1.8.0 module rebuild.
+# v6 appends limit_fill_penetration_ticks to pf_native_run_spec_v1 in 1.15.0
+# without growing the C report/trade layouts.
 # test_run_strategy_range_end.py pins this constant to the header's
 # macro, because the campaign's verifier runs every probe through THIS
 # harness and a stale guard here is a run-error on every slug (the
 # f-1d spark pre-check of 2026-09-02 found exactly that: ".so reports
 # 3, harness expects 2" x64).
-EXPECTED_PF_ABI = 5
+EXPECTED_PF_ABI = 6
 
 
 def _check_abi(lib: ctypes.CDLL) -> None:
@@ -1352,10 +1357,13 @@ SESSION_CALENDAR_SCHEMA = "pineforge-symbol-calendar/v1"
 
 def load_session_calendar(path: Path) -> tuple[str, list[tuple[int, int]]]:
     """A ``pineforge-symbol-calendar/v1`` document's symbol and session days
-    (scripts/symbol_calendar.py writes them), checked: the schema, and
-    ascending days, each opening before it closes and no later than the next
-    one opens."""
-    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    (scripts/symbol_calendar.py writes them), checked: the schema and a
+    nonempty list of ascending days, each opening before it closes and
+    closing no later than the next one opens."""
+    return _validate_session_calendar(json.loads(Path(path).read_text(encoding="utf-8")), path)
+
+
+def _validate_session_calendar(doc, path: Path) -> tuple[str, list[tuple[int, int]]]:
     if not isinstance(doc, dict) or doc.get("schema") != SESSION_CALENDAR_SCHEMA:
         raise ValueError(f"{path}: not a {SESSION_CALENDAR_SCHEMA} document")
     sessions = [(int(o), int(c)) for o, c in doc.get("sessions") or []]
@@ -1402,6 +1410,20 @@ def _session_calendar_metadata(env, tickerid: str | None) -> dict:
     return metadata
 
 
+def _strategy_override_text(value) -> str:
+    """Spell boolean strategy overrides as the generated setter expects."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+class LotGridError(ValueError):
+    """Invalid declared lot, with the same failure contract as the image."""
+
+    run_failure_code = "lot_grid_rejected"
+    run_failure_args = "{}"
+
+
 def inputs_run_kwargs(params, strategy_dir: Path, default_ohlcv: Path,
                       default_chart_tz: str = "", env=None) -> tuple[Path, dict]:
     """Resolve per-probe ``inputs.json`` metadata into the OHLCV path and the
@@ -1414,10 +1436,14 @@ def inputs_run_kwargs(params, strategy_dir: Path, default_ohlcv: Path,
     ``scripts/crossvalidate_metrics.py`` both consume it, so a probe that
     runs under one harness runs identically under the other. ``params``
     itself must still be passed to ``Strategy.run(params=...)`` so Pine
-    ``input()`` values reach ``strategy_set_input``. ``env`` (default
-    ``os.environ``) supplies the one lane fact the case runner hands every
-    run, the lane template's quantity step (``LANE_QTY_STEP_ENV``), which
-    becomes ``syminfo.mincontract``.
+    ``input()`` values reach ``strategy_set_input``. ``runtime_overrides``
+    accepts ``qty_step`` and ``mincontract`` flat or under ``syminfo_metadata``:
+    each a positive finite JSON number or null (not declared), anything else
+    raises ``ValueError``; given both ways, the flat step and the nested
+    minimum are used. ``env`` (default ``os.environ``) supplies the one lane
+    fact the case runner hands every run, the lane template's quantity step
+    (``LANE_QTY_STEP_ENV``): a positive finite decimal, optionally with an
+    exponent, used for ``syminfo.mincontract`` when none is declared.
     """
     if not isinstance(params, dict):
         params = {}
@@ -1524,37 +1550,50 @@ def inputs_run_kwargs(params, strategy_dir: Path, default_ohlcv: Path,
         except (TypeError, ValueError):
             return None
 
-    # Per-instrument forced-liquidation lot step. Accept it either as a
-    # top-level runtime_overrides.qty_step or inside syminfo_metadata, and
-    # route it through the existing syminfo_metadata channel (key "qty_step")
-    # so the engine quantizes margin-call lots without a new C-ABI export.
-    qty_step = _num(runtime_overrides.get("qty_step"))
-    if qty_step is None and isinstance(syminfo_metadata, dict):
-        qty_step = _num(syminfo_metadata.get("qty_step"))
-    if qty_step is not None and qty_step > 0.0:
-        if not isinstance(syminfo_metadata, dict):
-            syminfo_metadata = {}
-        syminfo_metadata = dict(syminfo_metadata)
-        syminfo_metadata["qty_step"] = qty_step
+    def _lot(value, name):
+        # A lot key (#716): a positive finite JSON number, or null (not declared).
+        if value is None:
+            return None
+        try:
+            valid = type(value) in (int, float) and value > 0 and math.isfinite(value)
+        except OverflowError:  # A JSON integer outside the engine's double range.
+            valid = False
+        if not valid:
+            raise LotGridError(f"runtime_overrides.{name} must be a positive finite number")
+        return float(value)
+
+    nested = syminfo_metadata or {}
+    flat_minimum = _lot(runtime_overrides.get("mincontract"), "mincontract")
+    nested_minimum = _lot(nested.get("mincontract"), "syminfo_metadata.mincontract")
+    flat_step = _lot(runtime_overrides.get("qty_step"), "qty_step")
+    nested_step = _lot(nested.get("qty_step"), "syminfo_metadata.qty_step")
     # syminfo.mincontract: on every campaign symbol TradingView's smallest
     # contract IS its quantity step (tests/fixtures/syminfo_mincontract: 18
     # reference read-outs, one per lane -- BINANCE:ETHUSDT.P 0.0001,
     # BINANCE:BTCUSDT 0.00001, OANDA:EURUSD / OANDA:XAUUSD 0.01, NASDAQ:AAPL,
     # NYSE:F, NSE:NIFTY, CME_MINI:ES1! and NQ1! 1). The fact is the lane
-    # template's: its environment's PINEFORGE_VERIFY_QTY_STEP
-    # (lane_input_templates), which the case runner sets for every case of
-    # a lane that declares it and every verifier child inherits. Only a
-    # declared step counts: the Lab substitutes ETHUSDT.P's 0.0001 as
-    # runtime_overrides.qty_step where a lane declares none (the two ETH 15m
-    # templates), and records that value as its default, not as lane
-    # evidence. Generated code reads the fact through
-    # get_syminfo_metadata("mincontract") once codegen lowers it so (W2's
-    # F06, cg/w2-trio 90ab04d; codegen d7e095f still lowers na); a probe that
-    # declares its own keeps it.
-    lane_step = _num((os.environ if env is None else env).get(LANE_QTY_STEP_ENV))
-    if lane_step is not None and math.isfinite(lane_step) and lane_step > 0.0:
-        syminfo_metadata = dict(syminfo_metadata or {})
-        syminfo_metadata.setdefault("mincontract", lane_step)
+    # template's: its environment's PINEFORGE_VERIFY_QTY_STEP, which the case
+    # runner sets for every case of a lane that declares it and every verifier
+    # child inherits (#294). Only a declared step counts: where a lane declares
+    # none (the two ETH 15m templates), runtime_overrides.qty_step's 0.0001 is
+    # a default, not lane evidence. Generated code reads the fact through
+    # get_syminfo_metadata("mincontract") once codegen lowers it so.
+    lane_text = (os.environ if env is None else env).get(LANE_QTY_STEP_ENV)
+    # A lane hint is plain ASCII decimal text, not Python's float syntax.
+    lane_step = None
+    if isinstance(lane_text, str) and re.fullmatch(
+        r"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", lane_text
+    ):
+        lane_step = float(lane_text)
+    # Precedence: flat step, then nested; nested minimum, then flat, then lane.
+    qty_step = nested_step if flat_step is None else flat_step
+    minimum = flat_minimum if nested_minimum is None else nested_minimum
+    if minimum is None and lane_step is not None and math.isfinite(lane_step) and lane_step > 0.0:
+        minimum = lane_step
+    for key, value in (("qty_step", qty_step), ("mincontract", minimum)):
+        if value is not None:
+            syminfo_metadata = dict(syminfo_metadata or {})
+            syminfo_metadata[key] = value
     calendar = _session_calendar_metadata(os.environ if env is None else env,
                                           runtime_overrides.get("tickerid"))
     if calendar:
@@ -3049,7 +3088,7 @@ class Strategy:
             if strategy_overrides and hasattr(self.lib, "strategy_set_override"):
                 for okey, oval in strategy_overrides.items():
                     self.lib.strategy_set_override(
-                        state, str(okey).encode(), str(oval).encode())
+                        state, str(okey).encode(), _strategy_override_text(oval).encode())
             if trace_enabled and hasattr(self.lib, "strategy_set_trace_enabled"):
                 self.lib.strategy_set_trace_enabled(state, 1)
             # ABI v4 live-runtime surface (task 6): per-script-bar
@@ -3354,6 +3393,84 @@ def _with_tail_bar(bars, n: int, tail: tuple):
     return extended, n + 1
 
 
+_OHLCV_TIMESTAMP = re.compile(r"[+-]?[0-9]+")
+_OHLCV_BAR_DTYPE = [
+    ("open", "<f8"), ("high", "<f8"), ("low", "<f8"),
+    ("close", "<f8"), ("volume", "<f8"), ("timestamp", "<i8"),
+]
+_OHLCV_TIMESTAMP_ERROR = "expected a decimal integer timestamp in the signed 64-bit range"
+
+
+def _parse_ohlcv_timestamp(cell: str | None) -> int:
+    if cell is None or not _OHLCV_TIMESTAMP.fullmatch(cell.strip()):
+        raise ValueError(_OHLCV_TIMESTAMP_ERROR)
+    stamp = int(cell)
+    if not -(2**63) <= stamp < 2**63:
+        raise ValueError(_OHLCV_TIMESTAMP_ERROR)
+    return stamp
+
+
+class _OhlcvTimestampError(ValueError):
+    pass
+
+
+def _ohlcv_timestamp_at(cell: str | None, path: Path, line: int) -> int:
+    try:
+        return _parse_ohlcv_timestamp(cell)
+    except ValueError:
+        raise _OhlcvTimestampError(
+            f"OHLCV CSV {path} line {line}: {_OHLCV_TIMESTAMP_ERROR}, got {cell!r}"
+        ) from None
+
+
+def _ohlcv_dict_rows(stream, path: Path):
+    reader = csv.DictReader(stream)
+    for row in reader:
+        # DictReader may skip a blank record without updating its own count.
+        yield row, _ohlcv_timestamp_at(row["timestamp"], path, reader.reader.line_num)
+
+
+def _numpy_ohlcv(np, stream, *, timestamps_only: bool = False,
+                 warn_empty: bool = False):
+    """Read selected columns without routing timestamps through a float."""
+    header = next(csv.reader(stream), ())
+    names = ("timestamp",) if timestamps_only else tuple(name for name, _ in _OHLCV_BAR_DTYPE)
+    cols = tuple(header.index(name) for name in names)
+    converters = {cols[-1]: _parse_ohlcv_timestamp}
+    dtype = "<i8" if timestamps_only else _OHLCV_BAR_DTYPE
+    try:
+        with warnings.catch_warnings():
+            if not warn_empty:
+                warnings.filterwarnings("ignore", message="loadtxt: input contained no data")
+            return np.loadtxt(stream, delimiter=",", comments=None, quotechar='"', usecols=cols,
+                              dtype=dtype, converters=converters, ndmin=1,
+                              encoding="utf-8")
+    except (ValueError, OverflowError):
+        # Replay through csv: NumPy row indices omit blank lines, and csv also
+        # handles quoted cells. Report an invalid timestamp's physical line.
+        pass
+    except TypeError as error:
+        # NumPy before 1.23 cannot recognize quoted delimiters.
+        if "unexpected keyword argument 'quotechar'" not in str(error):
+            raise
+    stream.seek(0)
+    return None
+
+
+def _ohlcv_timestamp_mask(np, stamps, start_ms, end_ms):
+    keep = np.ones(len(stamps), dtype=bool)
+    # Comparing int64 arrays with a bound outside int64 can promote to float.
+    if ((start_ms is not None and start_ms >= 2**63)
+            or (end_ms is not None and end_ms < -(2**63))):
+        keep.fill(False)
+        return keep
+    if start_ms is not None and start_ms > -(2**63):
+        keep &= stamps >= start_ms
+    if end_ms is not None and end_ms < 2**63 - 1:
+        keep &= stamps <= end_ms
+    return keep
+
+
 def _load_bars(csv_path: Path, *, ohlcv_start_ms: int | None = None,
                ohlcv_end_ms: int | None = None) -> tuple[ctypes.Array, int, str]:
     """Read OHLCV CSV (timestamp, open, high, low, close, volume) into BarC[].
@@ -3367,56 +3484,32 @@ def _load_bars(csv_path: Path, *, ohlcv_start_ms: int | None = None,
     Returns ``(effective_bars, effective_count, source_feed_sha256)``. The hash
     covers every parsed source row before either bound is applied.
     """
-    # Vectorized load: parsing the CSV and building the BarC[] with a per-bar
-    # Python/ctypes loop is ~99% of a run's wall time (the C++ backtest itself is
-    # ~20ms at ~27M bar/s). numpy parses the whole feed at once and BarC[] shares
-    # its exact memory layout (5x float64 + 1x int64, no padding), so a single
-    # from_buffer_copy builds the array with zero Python-level per-bar work
-    # (measured: 1m feed 4.93s -> 0.62s, byte-identical output). Falls back to the
-    # explicit loop if numpy is unavailable.
+    # NumPy parses the prices in bulk and packs BarC's layout directly. Only
+    # the timestamp field uses a Python converter, keeping millisecond values
+    # exact in the packed records and in the selection mask.
     try:
         import numpy as _np
     except ImportError:
         _np = None
-    if _np is not None:
-        with csv_path.open(newline="", encoding="utf-8") as f:
-            header = f.readline().strip().split(",")
-        col = {name: header.index(name)
-               for name in ("open", "high", "low", "close", "volume", "timestamp")}
-        a = _np.loadtxt(csv_path, delimiter=",", skiprows=1, ndmin=2)
-        source_n = len(a)
-        dt = _np.dtype([("open", "<f8"), ("high", "<f8"), ("low", "<f8"),
-                        ("close", "<f8"), ("volume", "<f8"), ("timestamp", "<i8")])
-        if dt.itemsize != _SOURCE_FEED_RECORD.size:  # pragma: no cover - invariant
-            raise RuntimeError("canonical OHLCV dtype does not match <5dq>")
-        source_rows = _np.empty(source_n, dtype=dt)
-        for name in ("open", "high", "low", "close", "volume"):
-            source_rows[name] = a[:, col[name]] if source_n else []
-        source_rows["timestamp"] = (
-            a[:, col["timestamp"]].astype("<i8") if source_n else [])
-        feed_hasher = _new_source_feed_hasher()
-        feed_hasher.update(memoryview(source_rows))
-        source_feed_sha256 = feed_hasher.hexdigest()
-
-        rows = source_rows
-        if a.size and (ohlcv_start_ms is not None or ohlcv_end_ms is not None):
-            ts = a[:, col["timestamp"]]
-            keep = _np.ones(len(a), dtype=bool)
-            if ohlcv_start_ms is not None:
-                keep &= ts >= ohlcv_start_ms
-            if ohlcv_end_ms is not None:
-                keep &= ts <= ohlcv_end_ms
-            rows = source_rows[keep]
-        n = len(rows)
-        bars = (BarC * n).from_buffer_copy(rows.tobytes()) if n else (BarC * 0)()
-        return bars, n, source_feed_sha256
-    # Fallback (no numpy): explicit parse + per-bar build.
     rows: list[tuple[float, float, float, float, float, int]] = []
     feed_hasher = _new_source_feed_hasher()
     with csv_path.open(newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            ts = int(row["timestamp"])
+        if _np is not None:
+            source_rows = _numpy_ohlcv(_np, f, warn_empty=True)
+            if source_rows is not None:
+                if source_rows.dtype.itemsize != _SOURCE_FEED_RECORD.size:  # pragma: no cover
+                    raise RuntimeError("canonical OHLCV dtype does not match <5dq>")
+                feed_hasher.update(memoryview(source_rows))
+                selected = source_rows
+                if ohlcv_start_ms is not None or ohlcv_end_ms is not None:
+                    keep = _ohlcv_timestamp_mask(
+                        _np, source_rows["timestamp"], ohlcv_start_ms, ohlcv_end_ms)
+                    selected = source_rows[keep]
+                n = len(selected)
+                bars = (BarC * n).from_buffer_copy(selected.tobytes()) if n else (BarC * 0)()
+                return bars, n, feed_hasher.hexdigest()
+
+        for row, ts in _ohlcv_dict_rows(f, csv_path):
             parsed = (float(row["open"]), float(row["high"]), float(row["low"]),
                       float(row["close"]), float(row["volume"]), ts)
             _update_source_feed_hash(feed_hasher, parsed)
@@ -3448,50 +3541,33 @@ def _load_aux_bars_snapshot(
     with csv_path.open("rb") as handle:
         snapshot = handle.read()
     source_file_sha256 = hashlib.sha256(snapshot).hexdigest()
-    lines = snapshot.splitlines()
-    if not lines:
+    if not snapshot:
         raise ValueError(
             f"auxiliary request.security OHLCV export is empty: {csv_path}")
-    header = lines[0].decode("utf-8-sig").strip().split(",")
-    col = {name: header.index(name)
-           for name in ("open", "high", "low", "close", "volume", "timestamp")}
 
     try:
         import numpy as _np
     except ImportError:
         _np = None
-    if _np is not None:
-        if any(line.strip() for line in lines[1:]):
-            data = _np.loadtxt(
-                io.BytesIO(snapshot), delimiter=",", skiprows=1, ndmin=2)
-        else:
-            data = _np.empty((0, len(header)), dtype="<f8")
-        count = len(data)
-        dtype = _np.dtype([
-            ("open", "<f8"), ("high", "<f8"), ("low", "<f8"),
-            ("close", "<f8"), ("volume", "<f8"), ("timestamp", "<i8"),
-        ])
-        rows = _np.empty(count, dtype=dtype)
-        for name in ("open", "high", "low", "close", "volume"):
-            rows[name] = data[:, col[name]] if count else []
-        rows["timestamp"] = (
-            data[:, col["timestamp"]].astype("<i8") if count else [])
-        canonical = _new_source_feed_hasher()
-        canonical.update(memoryview(rows))
-        bars = ((BarC * count).from_buffer_copy(rows.tobytes())
-                if count else (BarC * 0)())
-        return bars, count, canonical.hexdigest(), source_file_sha256
-
-    parsed_rows: list[tuple[float, float, float, float, float, int]] = []
     canonical = _new_source_feed_hasher()
-    reader = csv.DictReader(io.StringIO(snapshot.decode("utf-8-sig")))
-    for row in reader:
-        parsed = (
-            float(row["open"]), float(row["high"]), float(row["low"]),
-            float(row["close"]), float(row["volume"]), int(row["timestamp"]),
-        )
-        _update_source_feed_hash(canonical, parsed)
-        parsed_rows.append(parsed)
+    parsed_rows: list[tuple[float, float, float, float, float, int]] = []
+    with io.TextIOWrapper(io.BytesIO(snapshot), newline="", encoding="utf-8-sig") as f:
+        if _np is not None:
+            rows = _numpy_ohlcv(_np, f)
+            if rows is not None:
+                count = len(rows)
+                canonical.update(memoryview(rows))
+                bars = ((BarC * count).from_buffer_copy(rows.tobytes())
+                        if count else (BarC * 0)())
+                return bars, count, canonical.hexdigest(), source_file_sha256
+
+        for row, ts in _ohlcv_dict_rows(f, csv_path):
+            parsed = (
+                float(row["open"]), float(row["high"]), float(row["low"]),
+                float(row["close"]), float(row["volume"]), ts,
+            )
+            _update_source_feed_hash(canonical, parsed)
+            parsed_rows.append(parsed)
     count = len(parsed_rows)
     bars = (BarC * count)()
     for index, (open_, high, low, close, volume, timestamp) in enumerate(
@@ -3585,9 +3661,7 @@ def _load_window_ms(csv_path: Path) -> tuple[int, int]:
     first: int | None = None
     last: int | None = None
     with csv_path.open(newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            ts = int(row["timestamp"])
+        for _, ts in _ohlcv_dict_rows(f, csv_path):
             if first is None:
                 first = ts
             last = ts
@@ -3662,14 +3736,33 @@ def _tv_metrics_path(strategy_dir: Path, meta: dict, tv_path: Path) -> Path:
     return tv_path.parent / "metrics.json"
 
 
-def _metrics_range_provenance(metrics: dict) -> tuple[dict | None, str | None]:
-    """The rangeProvenance dict and its member name, or (None, None)."""
+def _metrics_range_provenance(metrics: dict,
+                              side: str | None = None) -> tuple[object, str | None]:
+    """The tape's range record and its member name, or (None, None).
+
+    The one place that knows how a metrics.json spells that record. The
+    older records come first and are handed back as found. The ``range``
+    record is handed back with its two sides also under the older records'
+    names for them, so a reader takes one spelling whichever the tape has.
+
+    With ``side`` (``requested`` or ``returned``): that side as found, and
+    the key path it was read from. A side is ``{"from", "to"}`` in ms UTC
+    and means the same in either record. Nothing else of a record is read:
+    the runner does not judge coverage."""
     if not isinstance(metrics, dict):
         return None, None
+    older = {"requested": "requestedRange", "returned": "returnedRange"}
     for member in ("rangeProvenance", "wsProvenance"):
         provenance = metrics.get(member)
         if isinstance(provenance, dict):
-            return provenance, member
+            if side is None:
+                return provenance, member
+            return provenance.get(older[side]), f"{member}.{older[side]}"
+    record = metrics.get("range")
+    if isinstance(record, dict):
+        if side is None:
+            return {**record, **{older[name]: record.get(name) for name in older}}, "range"
+        return record.get(side), f"range.{side}"
     return None, None
 
 
@@ -3687,13 +3780,11 @@ def _tv_metrics_range_end(metrics: dict) -> tuple[int, str] | None:
     range (a hand-made metrics.json, or none)."""
     if not isinstance(metrics, dict):
         return None
-    provenance, member = _metrics_range_provenance(metrics)
-    if isinstance(provenance, dict):
-        requested = provenance.get("requestedRange")
-        if isinstance(requested, dict):
-            to_ms = requested.get("to")
-            if isinstance(to_ms, int) and not isinstance(to_ms, bool):
-                return int(to_ms), f"metrics.json {member}.requestedRange.to"
+    requested, key = _metrics_range_provenance(metrics, "requested")
+    if isinstance(requested, dict):
+        to_ms = requested.get("to")
+        if isinstance(to_ms, int) and not isinstance(to_ms, bool):
+            return int(to_ms), f"metrics.json {key}.to"
     to_date = str(metrics.get("to", "") or "").strip()
     if to_date:
         try:
@@ -3927,21 +4018,27 @@ def _trim_ohlcv_csv(ohlcv_path: Path, start_ms: int | None, end_ms: int | None) 
     downstream). The caller unlinks the file."""
     if start_ms is None and end_ms is None:
         return None
-    import tempfile
-    fd, p = tempfile.mkstemp(suffix=".csv", prefix="pf_ohlcv_")
-    out = Path(p)
-    with ohlcv_path.open(newline="", encoding="utf-8") as fin, \
-            os.fdopen(fd, "w", newline="") as fout:
-        r = csv.DictReader(fin)
-        w = csv.DictWriter(fout, fieldnames=r.fieldnames)
-        w.writeheader()
-        for row in r:
-            ts = int(row["timestamp"])
-            if start_ms is not None and ts < int(start_ms):
-                continue
-            if end_ms is not None and ts > int(end_ms):
-                continue
-            w.writerow(row)
+    out = None
+    try:
+        with ohlcv_path.open(newline="", encoding="utf-8") as fin, \
+                tempfile.NamedTemporaryFile(mode="w", newline="", suffix=".csv",
+                                            prefix="pf_ohlcv_", delete=False) as fout:
+            out = Path(fout.name)
+            r = csv.DictReader(fin)
+            w = csv.DictWriter(fout, fieldnames=r.fieldnames)
+            w.writeheader()
+            for row in r:
+                ts = _ohlcv_timestamp_at(row["timestamp"], ohlcv_path, r.reader.line_num)
+                if start_ms is not None and ts < int(start_ms):
+                    continue
+                if end_ms is not None and ts > int(end_ms):
+                    continue
+                w.writerow(row)
+    except BaseException:
+        if out is not None:
+            with suppress(OSError):
+                out.unlink()
+        raise
     return out
 
 
@@ -4147,28 +4244,20 @@ def _feed_timestamps(csv_path: Path, *, ohlcv_start_ms: int | None = None,
         import numpy as _np
     except ImportError:
         _np = None
-    if _np is not None:
-        import warnings
-        with csv_path.open(newline="", encoding="utf-8") as f:
-            header = f.readline().strip().split(",")
-        with warnings.catch_warnings():
-            # An empty feed: _load_bars already warns once for the run.
-            warnings.filterwarnings("ignore", message="loadtxt: input contained no data")
-            ts = _np.loadtxt(csv_path, delimiter=",", skiprows=1,
-                             usecols=header.index("timestamp"), ndmin=1).astype("<i8")
-        keep = _np.ones(len(ts), dtype=bool)
-        if ohlcv_start_ms is not None:
-            keep &= ts >= int(ohlcv_start_ms)
-        if ohlcv_end_ms is not None:
-            keep &= ts <= int(ohlcv_end_ms)
-        return [int(t) for t in ts[keep]]
+    start_ms = int(ohlcv_start_ms) if ohlcv_start_ms is not None else None
+    end_ms = int(ohlcv_end_ms) if ohlcv_end_ms is not None else None
     out: list[int] = []
     with csv_path.open(newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            ts_row = int(row["timestamp"])
-            if ohlcv_start_ms is not None and ts_row < int(ohlcv_start_ms):
+        if _np is not None:
+            # _load_bars already warns about an empty feed for the run.
+            ts = _numpy_ohlcv(_np, f, timestamps_only=True)
+            if ts is not None:
+                return ts[_ohlcv_timestamp_mask(_np, ts, start_ms, end_ms)].tolist()
+
+        for _, ts_row in _ohlcv_dict_rows(f, csv_path):
+            if start_ms is not None and ts_row < start_ms:
                 continue
-            if ohlcv_end_ms is not None and ts_row > int(ohlcv_end_ms):
+            if end_ms is not None and ts_row > end_ms:
                 continue
             out.append(ts_row)
     return out
@@ -4176,7 +4265,10 @@ def _feed_timestamps(csv_path: Path, *, ohlcv_start_ms: int | None = None,
 
 def _tv_first_bar(strategy_dir: Path, meta: dict) -> tuple[int, str] | None:
     """TradingView's first computed chart bar for the tape (UTC ms), with
-    where it was read: metrics.json ``rangeProvenance.returnedRange.from``.
+    where it was read: metrics.json ``rangeProvenance.returnedRange.from``,
+    or the same field of the other provenance record that
+    _metrics_range_provenance reads. The ``range`` record carries the same
+    bar as ``range.returned.from``.
 
     TradingView's deep backtest in a recorded reference run computes the
     script from the first chart bar at or after the requested ``from`` and
@@ -4205,12 +4297,114 @@ def _tv_first_bar(strategy_dir: Path, meta: dict) -> tuple[int, str] | None:
             metrics = json.load(f)
     except (OSError, ValueError):
         return None
-    provenance, member = _metrics_range_provenance(metrics)
-    returned = provenance.get("returnedRange") if isinstance(provenance, dict) else None
+    returned, key = _metrics_range_provenance(metrics, "returned")
     first = returned.get("from") if isinstance(returned, dict) else None
     if isinstance(first, bool) or not isinstance(first, int) or first <= 0:
         return None
-    return int(first), f"metrics.json {member}.returnedRange.from"
+    return int(first), f"metrics.json {key}.from"
+
+
+# The engine's syminfo metadata keys of the two warm-up contexts
+# (docker/README.md, "Instrument metadata").
+SERIES_ORIGIN_KEY = "series_origin_ms"
+CHART_EMA_WARMUP_KEY = "chart_ema_na_warmup"
+SECURITY_RANGE_START_KEY = "security_range_start_na_warmup"
+
+
+class SeriesOriginPlan(NamedTuple):
+    """What main() declares to the engine as the reference series' origin
+    (_series_origin_plan)."""
+    declared: bool           # the driver wrote series_origin_ms
+    detail: str              # the one line main() logs
+    metadata: dict | None    # the run's syminfo metadata, in the order it is applied
+
+
+def _series_origin_plan(metadata: dict | None, tv_first_bar: tuple[int, str] | None,
+                        feed_ts: list[int], *,
+                        chart_only: bool = False,
+                        same_symbol_daily_feed: bool = False) -> SeriesOriginPlan:
+    """The reference series' origin a TV tape run declares to the engine, as
+    the run's syminfo metadata in the order Strategy.run applies it.
+
+    TradingView computes a script from its first chart bar (_tv_first_bar)
+    and from no earlier one. When the tape records that bar, ``tv_first_bar``,
+    it is declared to the engine as the run's ``series_origin_ms``. The chart
+    ta.ema seeding does not hang on the declaration: the engine's default is
+    TradingView's rule with nothing declared (na for length - 1 bars, then
+    the simple average of the first length values), and the driver never
+    writes ``chart_ema_na_warmup``. What the declaration settles is which bar
+    the origin is:
+
+    * It is the reference's bar and nothing else: not the bar the trading
+      window opens on (_tv_entry_emit_window), not the loaded feed's first
+      bar, not the probe's ``ohlcv_start_ms``. A tape that records none (a
+      date-only export, whose backtest computed bars before its ``from``)
+      declares nothing.
+    * The loaded feed, ``feed_ts``, is not touched. Bars loaded before the
+      origin stay loaded, and the chart ta.ema warm-up starts on the first of
+      them. A feed that starts after the origin lacks bars the reference
+      computed, and nothing recovers them: its ta.ema is na for its first
+      length - 1 loaded bars, where the reference's was already running.
+      ``detail`` says which of the three the run is.
+    * The engine's ``series_origin_ms`` also enables the request.security
+      range-start warm-up. If the chart feed starts on ``tv_first_bar``, the
+      driver lets the engine derive that warm-up for a chart-only run or a
+      run with just one same-symbol daily request feed. Other declared runs
+      follow the origin with ``security_range_start_na_warmup`` = 0. A
+      probe's explicit ``security_range_start_na_warmup`` always wins.
+    * The probe's own metadata is applied after the origin, so its
+      ``chart_ema_na_warmup`` (0 selects the first-value seed on purpose, the
+      choice for a feed without the reference's earlier bars) and its
+      ``security_range_start_na_warmup`` win: the engine's last writer. A
+      probe that sets ``series_origin_ms`` itself has declared its origin, and
+      its metadata is passed on as written."""
+    if tv_first_bar is None:
+        return SeriesOriginPlan(False, (
+            "not declared: the tape records no first computed bar (metrics.json "
+            "rangeProvenance.returnedRange.from); the chart ta.ema default (na for "
+            "length - 1 bars, then their simple average) does not depend on it"), metadata)
+    origin_ms, source = tv_first_bar
+    probe = metadata if isinstance(metadata, dict) else {}
+    if SERIES_ORIGIN_KEY in probe:
+        return SeriesOriginPlan(False, (
+            f"the probe's own {SERIES_ORIGIN_KEY} {probe[SERIES_ORIGIN_KEY]} is kept "
+            f"(TV's first computed bar: {_fmt_utc_ms(origin_ms)}, {source})"), metadata)
+    declared: dict = {SERIES_ORIGIN_KEY: int(origin_ms)}
+    probe_sets_security = SECURITY_RANGE_START_KEY in probe
+    feed_starts_at_origin = bool(feed_ts) and feed_ts[0] == origin_ms
+    security_from_origin = (
+        (chart_only or same_symbol_daily_feed)
+        and feed_starts_at_origin and not probe_sets_security
+    )
+    if not probe_sets_security and not security_from_origin:
+        declared[SECURITY_RANGE_START_KEY] = 0
+    declared.update(probe)
+    detail = f"declared {_fmt_utc_ms(origin_ms)} = TV's first computed bar ({source})"
+    if not feed_ts:
+        detail += "; the loaded feed has no bar in the run's bounds"
+    elif feed_ts[0] == origin_ms:
+        detail += ", where the loaded feed starts"
+    elif feed_ts[0] < origin_ms:
+        earlier = sum(1 for ts in feed_ts if ts < origin_ms)
+        detail += (f"; the loaded feed starts {earlier} bar(s) earlier, at "
+                   f"{_fmt_utc_ms(feed_ts[0])}: they stay loaded, and the chart ta.ema "
+                   "warm-up starts on the first of them")
+    else:
+        detail += (f"; the loaded feed starts later, at {_fmt_utc_ms(feed_ts[0])}, without "
+                   "the reference's earlier bars: chart ta.ema is na for its first "
+                   f"length - 1 loaded bars ({CHART_EMA_WARMUP_KEY}=0 in the probe selects "
+                   "the first-value seed)")
+    if CHART_EMA_WARMUP_KEY in probe:
+        detail += (f"; the probe's {CHART_EMA_WARMUP_KEY}={probe[CHART_EMA_WARMUP_KEY]} "
+                   "is applied after it and wins")
+    if probe_sets_security:
+        detail += ("; request.security warm-up as the probe sets it "
+                   f"({SECURITY_RANGE_START_KEY}={probe[SECURITY_RANGE_START_KEY]})")
+    elif security_from_origin:
+        detail += "; request.security warm-up is the engine's own, from the declared origin"
+    else:
+        detail += f"; request.security warm-up left off ({SECURITY_RANGE_START_KEY}=0)"
+    return SeriesOriginPlan(True, detail, declared)
 
 
 class TvEntryWindow(NamedTuple):
@@ -4346,9 +4540,7 @@ def _describe_tv_entry_window(w: TvEntryWindow) -> str:
 def _infer_bar_interval_ms(csv_path: Path) -> int:
     prev: int | None = None
     with csv_path.open(newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            ts = int(row["timestamp"])
+        for _, ts in _ohlcv_dict_rows(f, csv_path):
             if prev is not None:
                 return max(1, ts - prev)
             prev = ts
@@ -4366,9 +4558,9 @@ MAGNIFIER_FEED_SHA256_ENV = "PINEFORGE_RUN_MAGNIFIER_FEED_SHA256"
 
 
 def _tf_seconds(tf: str) -> int:
-    """tf_to_seconds (src/timeframe.cpp) for a Pine timeframe string: minutes
-    for a bare number, n * 86400 / 604800 for "nD" / "nW", n for "nS", -1 for a
-    calendar month ("nM"), 0 for an empty or unreadable string."""
+    """Seconds for feed scheduling, using the engine clock convention.
+    A bare count means minutes; D, W and S count days, weeks and seconds.
+    Months use -1; empty or unreadable strings use 0."""
     tf = str(tf or "").strip()
     if not tf:
         return 0
@@ -4420,8 +4612,8 @@ def _daily_bars_rebuilt(chart_ohlcv: Path, feed: Path,
     earlier bar to step its last minute from), does not rebuild it."""
     chart: dict[int, tuple[float, ...]] = {}
     with chart_ohlcv.open(newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            chart[int(float(row["timestamp"]))] = tuple(
+        for row, ts in _ohlcv_dict_rows(f, chart_ohlcv):
+            chart[ts] = tuple(
                 float(row[k] or 0.0) for k in ("open", "high", "low", "close", "volume"))
     stamps = list(chart_ts)
     if not stamps:
@@ -4439,7 +4631,10 @@ def _daily_bars_rebuilt(chart_ohlcv: Path, feed: Path,
         cols = [header.index(name) for name in
                 ("timestamp", "open", "high", "low", "close", "volume")]
         for rec in reader:
-            ts = int(float(rec[cols[0]]))
+            if not rec:
+                continue
+            cell = rec[cols[0]] if len(rec) > cols[0] else None
+            ts = _ohlcv_timestamp_at(cell, feed, reader.line_num)
             if ts < stamps[0]:
                 continue
             while k + 1 < len(stamps) and ts >= stamps[k + 1]:
@@ -4638,7 +4833,9 @@ def _declared_magnifier_plan(params: dict, chart_ohlcv: Path, run_kwargs: dict,
 # --- docker runner (pineforge-release image) ---------------------------
 
 def _run_via_docker(strategy_dir: Path, ohlcv_path: Path, params: dict,
-                    run_kwargs: dict, trade_start_ms, image) -> dict:
+                    run_kwargs: dict, trade_start_ms, image, *,
+                    strict_metadata: bool = False,
+                    metadata_warning_state: dict | None = None) -> dict:
     """Run the COMMITTED generated.cpp through the pineforge-release container and
     return a report dict shaped like Strategy.run / _report_to_dict, so the
     host-side emit-window filter + write_engine_trades_csv work UNCHANGED.
@@ -4674,29 +4871,53 @@ def _run_via_docker(strategy_dir: Path, ohlcv_path: Path, params: dict,
     if dist.upper() == "VOLUME_WEIGHTED":
         dist = "ENDPOINTS"
 
-    # syminfo from runtime_overrides. apply_syminfo covers mintick/pointvalue/
-    # timezone/session; syminfo_metadata (fundamentals, and the lane's
-    # syminfo.mincontract) is NOT covered, nor is a declared bar magnifier (the
-    # image runs generated.cpp, so the library's export is never read) --
-    # documented gaps, which main() prints when the environment names either.
+    # Keep the validated lot fields in the form older images understand.
+    # Other numeric names may coincide with catalog fields (e.g. "mintick").
+    # Preserve their order: raw warm-up settings after a series origin win.
     syminfo: dict = {}
+    metadata = run_kwargs.get("syminfo_metadata") or {}
+    for key in ("qty_step", "mincontract"):
+        if metadata.get(key) is not None:
+            syminfo[key] = metadata[key]
+    raw_metadata = {}
+    for key, value in metadata.items():
+        if key in ("qty_step", "mincontract"):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        raw_metadata[str(key)] = number if math.isfinite(number) else str(number)
+    if raw_metadata:
+        syminfo["syminfo_metadata"] = raw_metadata
+    runner_syminfo = {}
+    if run_kwargs.get("syminfo_type"):
+        runner_syminfo["type"] = str(run_kwargs["syminfo_type"])
+    runner_strings = {}
+    for skey, sval in (run_kwargs.get("syminfo_strings") or {}).items():
+        if sval is None or str(sval) == "":
+            continue
+        runner_strings[str(skey)] = str(sval)
+    if runner_strings:
+        runner_syminfo["strings"] = runner_strings
+    if runner_syminfo:
+        # This marker distinguishes explicit runner settings from a full
+        # instrument record, whose extra fields have always been ignored.
+        syminfo["_pineforge_runner_syminfo"] = runner_syminfo
     if run_kwargs.get("syminfo_timezone"):
         syminfo["timezone"] = run_kwargs["syminfo_timezone"]
     if run_kwargs.get("syminfo_session"):
         syminfo["session"] = run_kwargs["syminfo_session"]
-    if run_kwargs.get("syminfo_type"):
-        syminfo["type"] = run_kwargs["syminfo_type"]
-    for skey, sval in (run_kwargs.get("syminfo_strings") or {}).items():
-        syminfo[skey] = sval
     if run_kwargs.get("syminfo_mintick") is not None:
         syminfo["mintick"] = run_kwargs["syminfo_mintick"]
     if run_kwargs.get("syminfo_pointvalue") is not None:
         syminfo["pointvalue"] = run_kwargs["syminfo_pointvalue"]
 
-    # Overrides as Strategy.run passes them (str), the strings run_json.py takes
-    # as given; it refuses a JSON boolean or null it would otherwise receive.
+    # Match Strategy.run's wire text. run_json.py requires string or numeric
+    # values here and passes these strings through to the generated setter.
     overrides_for_image = {
-        str(k): str(v) for k, v in (run_kwargs.get("strategy_overrides") or {}).items()
+        str(k): _strategy_override_text(v)
+        for k, v in (run_kwargs.get("strategy_overrides") or {}).items()
     }
     kw = dict(
         overrides=overrides_for_image,
@@ -4717,6 +4938,10 @@ def _run_via_docker(strategy_dir: Path, ohlcv_path: Path, params: dict,
         kw["inputs"] = corpus_input_values(params)
     if image:
         kw["image"] = image
+    if strict_metadata:
+        kw["strict_metadata"] = True
+    if metadata_warning_state is not None:
+        kw["metadata_warning_state"] = metadata_warning_state
     try:
         raw = _rel.run_release(generated_cpp, ohlcv_for_image, **kw)
     finally:
@@ -4859,6 +5084,10 @@ def main() -> int:
                          "generated.cpp through the pineforge-release image (no host "
                          "C++ toolchain) — same engine_trades.csv, verified by "
                          "verify_corpus.py tolerance tiers.")
+    ap.add_argument("--strict-metadata", action="store_true",
+                    help="With --runner docker, refuse requested type/string "
+                         "syminfo metadata when the image lacks its optional "
+                         "setter export or reader protocol; default: warn and run.")
     ap.add_argument("--image", default=None,
                     help="pineforge-release image for --runner docker (default: "
                          "$PINEFORGE_RELEASE_IMAGE or ghcr .../pineforge-release:latest).")
@@ -4875,6 +5104,36 @@ def main() -> int:
 
     with ExitStack() as resources:
         return _main_run(args, resources)
+
+
+# TradingView's minimum contract size for each ticker ID.
+_CORPUS_MINCONTRACTS = {
+    "BINANCE:ETHUSDT.P": 0.0001,
+    "BINANCE:BTCUSDT": 0.00001,
+    "OANDA:EURUSD": 0.01,
+    "OANDA:XAUUSD": 0.01,
+    "NASDAQ:AAPL": 1.0,
+    "NYSE:F": 1.0,
+    "NSE:NIFTY": 1.0,
+    "CME_MINI:ES1!": 1.0,
+    "CME_MINI:NQ1!": 1.0,
+}
+
+
+def _declare_corpus_mincontract(ohlcv_path: Path, run_kwargs: dict) -> None:
+    metadata = run_kwargs["syminfo_metadata"] or {}
+    if metadata.get("qty_step") is not None or metadata.get("mincontract") is not None:
+        return
+    strings = run_kwargs["syminfo_strings"] or {}
+    tickerid = strings.get("tickerid")
+    if tickerid is None and strings.get("ticker") in (None, "ETHUSDT.P"):
+        # The standard corpus feeds are all from BINANCE:ETHUSDT.P.
+        if ohlcv_path in (DERIVED_15M.resolve(), DERIVED_15M_WINDOW.resolve(),
+                          _derive_corpus_feeds.SOURCE_1M.resolve()):
+            tickerid = "BINANCE:ETHUSDT.P"
+    minimum = _CORPUS_MINCONTRACTS.get(tickerid)
+    if minimum is not None:
+        run_kwargs["syminfo_metadata"] = {**metadata, "mincontract": minimum}
 
 
 def _main_run(args, resources) -> int:
@@ -4902,6 +5161,8 @@ def _main_run(args, resources) -> int:
     ohlcv_path, run_kwargs = inputs_run_kwargs(
         params, strategy_dir, args.ohlcv.resolve(),
         default_chart_tz=args.chart_tz or "")
+    if os.environ.get("PINEFORGE_CORPUS_PARITY") == "1":
+        _declare_corpus_mincontract(ohlcv_path, run_kwargs)
     # Lane XSYM-D: the probe's pinned request data, when the case runner
     # pinned any (PINEFORGE_REQUESTS_ROOT). Unset or no manifest: nothing.
     try:
@@ -4921,6 +5182,11 @@ def _main_run(args, resources) -> int:
     # The signal-bar start, when the window opens earlier on TradingView's
     # first computed bar: the run falls back to it (_entered_before_tv).
     signal_start_ms: int | None = None
+    # Whether this run declares the tape's first computed bar to the engine
+    # as the series origin (_series_origin_plan): only with a tape in use.
+    origin_declared = False
+    tv_first_bar: tuple[int, str] | None = None
+    feed_ts: list[int] = []
     if args.no_trim_output:
         pass
     elif args.emit_window_ohlcv is not None:
@@ -4986,6 +5252,7 @@ def _main_run(args, resources) -> int:
             trade_start_ms = emit_window[0]
 
     run_ohlcv = ohlcv_path   # the feed the engine reads (a declared magnifier's 1m feed)
+    magnified_feed = False
     if args.runner == "docker":
         if args.trace_json is not None:
             sys.exit("error: --trace-json needs --emit-plots (deferred); not supported with --runner docker.")
@@ -5032,15 +5299,18 @@ def _main_run(args, resources) -> int:
                 "error: --runner docker does not support --dump-book; "
                 "use --runner ctypes with a freshly built strategy library.")
         strat = None
-        if (os.environ.get(MAGNIFIER_FEED_ENV) or os.environ.get(LANE_QTY_STEP_ENV)
-                or os.environ.get(SESSION_CALENDAR_ENV)):
-            print("note: --runner docker honours neither a declared bar magnifier nor "
-                  "syminfo_metadata (syminfo.mincontract, the session calendar); "
+        metadata_warning_state = {}
+        # Retire the origin/calendar notices once a published image carries
+        # the new reader. A declared magnifier still needs the ctypes runner.
+        if os.environ.get(MAGNIFIER_FEED_ENV) or os.environ.get(SESSION_CALENDAR_ENV):
+            print("note: --runner docker does not apply a declared bar magnifier or session calendar; "
                   "use --runner ctypes", file=sys.stderr)
 
         def run_engine(start_ms):
             return _run_via_docker(strategy_dir, ohlcv_path, params, run_kwargs,
-                                   start_ms, args.image)
+                                   start_ms, args.image,
+                                   strict_metadata=getattr(args, "strict_metadata", False),
+                                   metadata_warning_state=metadata_warning_state)
     else:
         so_path = find_strategy_lib(strategy_dir, args.so_name)
         strat = Strategy(so_path)
@@ -5095,6 +5365,7 @@ def _main_run(args, resources) -> int:
             # feed's (above); the engine's input may become the 1m feed.
             plan = _declared_magnifier_plan(params, ohlcv_path, run_kwargs)
             run_ohlcv, run_kwargs = plan.ohlcv_path, plan.run_kwargs
+            magnified_feed = plan.status == "declared"
             print(f"  magnifier: {plan.status}: {plan.detail}")
 
         def run_engine(start_ms):
@@ -5110,6 +5381,37 @@ def _main_run(args, resources) -> int:
             if isinstance(result, _SinkReport):
                 resources.callback(result.close)
             return result
+    if tv_window_used:
+        # The reference series' ORIGIN is TradingView's first computed bar when
+        # the tape records it: that bar is declared to the engine as
+        # series_origin_ms, whatever bar the window above opens on and wherever
+        # the loaded feed starts, and the feed is left as it is. Classify
+        # the request feeds after the magnifier plan: native and auxiliary
+        # feeds belong to the chart symbol, and a daily feed installed for
+        # magnification keeps its existing warm-up rule. The probe's own
+        # metadata wins (_series_origin_plan has the rule). Like the range
+        # end, only with a recorded run in use.
+        has_aux_feed = run_kwargs.get("aux_security_ohlcv_csv") is not None
+        native_feeds = run_kwargs.get("native_security_feeds") or {}
+        has_probe_requests = run_kwargs.get("probe_requests") is not None
+        same_symbol_daily_feed = (
+            not has_probe_requests and not magnified_feed
+            and ((has_aux_feed and not native_feeds
+                  and run_kwargs.get("aux_security_input_tf") in ("D", "1D"))
+                 or (not has_aux_feed and len(native_feeds) == 1
+                     and next(iter(native_feeds)) in ("D", "1D")))
+        )
+        origin_plan = _series_origin_plan(
+            run_kwargs.get("syminfo_metadata"), tv_first_bar, feed_ts,
+            chart_only=not (has_aux_feed or native_feeds or has_probe_requests),
+            same_symbol_daily_feed=same_symbol_daily_feed)
+        run_kwargs["syminfo_metadata"] = origin_plan.metadata
+        origin_declared = origin_plan.declared
+        print(f"  series-origin: {origin_plan.detail}")
+    if args.runner == "docker" and origin_declared:
+        print("note: --runner docker does not apply the declared series origin (the image "
+              "takes it only with the request.security warm-up); use --runner ctypes",
+              file=sys.stderr)
     report = run_engine(trade_start_ms)
     if (signal_start_ms is not None and trade_start_ms is not None
             and trade_start_ms < signal_start_ms and report_window is not None):
@@ -5268,7 +5570,8 @@ def _main_run(args, resources) -> int:
         try:
             cpp_path = strategy_dir / "generated.cpp"
             overrides_applied = {
-                str(k): str(v) for k, v in (run_kwargs.get("strategy_overrides") or {}).items()
+                str(k): _strategy_override_text(v)
+                for k, v in (run_kwargs.get("strategy_overrides") or {}).items()
             }
             runtime_kwargs = dict(run_kwargs)
             if report.get("aux_security_source_feed_sha256"):
@@ -5347,9 +5650,10 @@ def _dump_harness_sink_json(document, destination):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except RuntimeError as error:
-        # The engine's run-failure code, before the traceback: the traceback's
-        # last line stays the engine's text, as before.
+    except _OhlcvTimestampError as error:
+        sys.exit(f"error: {error}")
+    except (RuntimeError, LotGridError) as error:
+        # The run-failure code precedes the traceback; keep the original text.
         if getattr(error, "run_failure_code", None):
             print(f"run failure code: {error.run_failure_code}", file=sys.stderr)
         raise

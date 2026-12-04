@@ -1,62 +1,62 @@
 {
-  "event_id": "sha256:1f37c85fdd5a7781ca4ab6a835a0c7bfa51f1b3cbcdd9da0e40dcde7f1f7cea5",
+  "event_id": "sha256:4aba55f17504dca2a237105b1fa76c01dc714c618eca43ee2f73d085cf11d009",
   "facts": {
-    "commit": "5b71a6886f6e4da34f2d78b0586671921abf209a",
+    "commit": "9bc935d771d00390e75c908231c3398355f7e55f",
     "path": "facts/facts.json",
-    "release_key": "1.13.0",
-    "sha256": "601ad653c0e1123d9a9d8ac7796cddaf1a8a463117e3a34fab52d5e67bc6e77f"
+    "release_key": "1.15.0",
+    "sha256": "549bfb60754ade63e0c52a1d99439615e7a8f9bb3faeac2bd43627c929d9e4cf"
   },
-  "hub_commit": "5b71a6886f6e4da34f2d78b0586671921abf209a",
+  "hub_commit": "9bc935d771d00390e75c908231c3398355f7e55f",
   "image": {
-    "amd64_digest": "sha256:7f2a623ef70b9dee92ef71098f1c060c507d548fd5592363feda24f0b8134ed5",
-    "arm64_digest": "sha256:4f430fa60e824fedefa184186e370177d60dea3178b6aa21e26824125878b596",
-    "digest": "sha256:84e55d77b6a61467efd2543c31eac260b0802f7936091f00ed3d649f8fad2d93",
+    "amd64_digest": "sha256:69342b6d141eda3e3dccfc2268eaddc9c5df21c073b9d90614a67809041bfe16",
+    "arm64_digest": "sha256:163b5e8e036e13863fd00c88bd8fb520e7829ee81a58d6391a5c428548f501ad",
+    "digest": "sha256:fa1800ddbfeb6ee674be8224ba5606d532b83a8a56acd1bf132d55fd7a4e0512",
     "repository": "ghcr.io/pineforge-4pass/pineforge-release"
   },
   "manifest": {
     "asset": "release-manifest.json",
-    "sha256": "1f37c85fdd5a7781ca4ab6a835a0c7bfa51f1b3cbcdd9da0e40dcde7f1f7cea5"
+    "sha256": "4aba55f17504dca2a237105b1fa76c01dc714c618eca43ee2f73d085cf11d009"
   },
   "prerelease": false,
-  "release_version": "1.13.0",
-  "run_id": 44440397313,
+  "release_version": "1.15.0",
+  "run_id": 47362692847,
   "schema": "pineforge/release-ready/v1",
   "versions": {
     "codegen": {
-      "commit": "9880b5138b7fcfac0ce634d5243e72baf64f747f",
-      "npm_integrity": "sha512-HRbzfCexl5IC605mt7JODDg6tuQQf5ado7/VxLfQCyMCXl39NRoz2Y8dVkbhkUWwhbxOdCfRzXuikp8/OwNiuA==",
-      "npm_version": "1.13.0",
-      "pypi_version": "1.13.0",
-      "sdist_sha256": "1ef38ba18416f91b1f6f20c18e2b31da694d99ff4e86a9f5245b2850b5dc31b3",
-      "version": "1.13.0"
+      "commit": "679a524a10557c50526d991068939d89070712b7",
+      "npm_integrity": "sha512-AJqbWLYKJ7ivjnD6crBqYFeMZR071nqOyqWG/sNt6yg9t4l3dtEg2G1v4rMlvQhnInV+o+qfb9YSO1l1mJjt4A==",
+      "npm_version": "1.15.0",
+      "pypi_version": "1.15.0",
+      "sdist_sha256": "cfe7ea0cf5f44cb772c038aa2ca13330f61b6ee6438b4f79f0d48b67c8b29b4a",
+      "version": "1.15.0"
     },
     "engine": {
-      "commit": "438924f9b799f19eaee943ec68c2fd2879e899b7",
+      "commit": "f8ae926571a54890699209d3dfd67ba466d04e32",
       "parity": {
-        "descriptor_sha256": "a5b38dc822e861823e53ba7d5ec845d85b1e3b6a8034e1bb2bceeaa2b5f79551",
-        "engine_commit": "438924f9b799f19eaee943ec68c2fd2879e899b7",
+        "descriptor_sha256": "f9faafbfee5f7fe558215d9e132ddf8ec89b5fbb80550b70e2c71fda5e558284",
+        "engine_commit": "f8ae926571a54890699209d3dfd67ba466d04e32",
         "payload_sha256": {
           "derive_corpus_feeds.py": "4e611e68553affd9a777eccb5f66eda46019d4de46a8f1d108732958f499eae6",
           "parity_paths.py": "34f03af021990245187283230ba72bdfaa1f5618ff156b526cbd1468aa30f3e0",
-          "pf_release_run.py": "c49c87e35c421b90cc7e67e34589ffb5ddce0700e19718665737a038d13777b2",
+          "pf_release_run.py": "d4dea93db03f9b6043642c84c7f092471439d7dd9940e4620e29cbbb50fff16d",
           "run_parity_jailed.py": "afbb79772f6694a1b886a681cf2284f997a52416b551116949a30152a139fc28",
-          "run_strategy.py": "315532a4a689dbef23686e6e5500ca6407427a52bfa6307393701b5d2514db47",
-          "verify_corpus.py": "e4ef1c9f48585d5461301e9d49afcdb629b7f39379c4dcb44eb83f252b99d636"
+          "run_strategy.py": "488e9f9df56903ed93ddf7c6089e82ba2b46126d31d02c455a39d9bad0143a30",
+          "verify_corpus.py": "46c29380b3d43d4dc7e345877c9dbecb71380cbee65ac643e08f3da09eb36852"
         },
         "schema": "pineforge/parity-descriptor/v1",
         "source_manifest_sha256": "7b5d35dd87a45dfa46cb66abb536efd905e18e755f7cc76c2618c20668703566",
-        "sums_sha256": "f26dcdacd72766669a64584bca45e2e367e313bdacdd0b94ba87c9997b302670"
+        "sums_sha256": "4b5a30236f56c5eaad476b30abcdab73e3dc90b1cfa8d8b40c2167a6ab018f6a"
       },
-      "tag": "v1.13.0",
-      "version": "1.13.0"
+      "tag": "v1.15.0",
+      "version": "1.15.0"
     },
     "hpo": {
-      "commit": "b0c6010ded56d258d7de4f421d3d5e618b755689",
-      "package_version": "1.13.0",
-      "sdist_sha256": "dd80d33bcbd24242eca32d69530918eb4e2147fb94bec308224366f12a22b83b",
-      "tag": "v1.13.0",
-      "version": "1.13.0",
-      "wheel_sha256": "d3801d2ad75d9e2e7c4f1e61c755bd6da1b529a89b07913bfb02150f14fbc792"
+      "commit": "2ecb5480361646b644b310e27b9de47bf5d7d87f",
+      "package_version": "1.15.0",
+      "sdist_sha256": "96b4bfb478478cc521425b0a198343a59a93bfca7b13d03d5dfeaa94120e0464",
+      "tag": "v1.15.0",
+      "version": "1.15.0",
+      "wheel_sha256": "0dce2fe8fbcb64f5a9bc697295048d433acbfb8f3291f60f6522e2732c2c1844"
     }
   }
 }
