@@ -619,7 +619,7 @@ def hint_unmatched(t, side: str, edges: dict, better: dict | None, eng_by_better
         shift = better["shift_seconds"]
         for e in eng_by_better:
             if (e.direction == t.direction and abs(e.entry_time - (t.entry_time + shift)) <= vc.MATCH_WINDOW_SECONDS
-                    and abs(e.entry_price - t.entry_price) <= vc.ENTRY_PRICE_GATE):
+                    and abs(e.entry_price - t.entry_price) <= vc.entry_price_gate(t.entry_price)):
                 return f"Lines up with a PineForge trade when the times are read in {better['zone']}."
     return None
 
@@ -861,6 +861,8 @@ def grade(req: dict) -> dict:
         if code is None:
             raise UserError("timeout", "The backtest ran out of time.")
         if code != 0:
+            if "loop time limit exceeded" in run_log:
+                raise UserError("timeout", "The backtest ran out of time: " + last_lines(run_log, 1))
             raise UserError("backtest", "The backtest failed: " + last_lines(run_log, 8))
 
         result = vc.analyze_strategy(jail)
