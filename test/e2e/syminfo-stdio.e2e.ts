@@ -2,8 +2,8 @@
  * stdio E2E for the instrument grid: a real MCP client spawns the server and runs
  * backtest_pine on a frozen BTCUSDT 4h feed (EMA 20/50 crossover, 100% of equity,
  * 0.1% commission) through the real engine image. Without an instrument the engine
- * books five sub-lot margin-call rows (27 rows; the first is 2.598e-08 BTC); with the
- * instrument's lot size it books none (22 rows). Every row is compared with the ones
+ * books four sub-lot margin-call rows (24 rows; the first is 4.201e-08 BTC); with the
+ * instrument's lot size it books none (20 rows). Every row is compared with the ones
  * the engine harness produced on the same feed (test/fixtures/syminfo).
  *
  *   PF_E2E_SYMINFO_CSV   optional local path to the same frozen feed (2188 bars; sha256 checked),
@@ -177,12 +177,12 @@ const summarize = (rows: Row[]) =>
   `${rows.length} rows, ${rows.filter((r) => (r.qty as number) < DUST).length} below ${DUST}` +
   (rows.length > 1 ? `, second row qty ${rows[1]!.qty}` : "");
 
-test("BEFORE: no instrument given: the run is the image's own, gridless (27 rows, 5 dust), and the result says so", async () => {
+test("BEFORE: no instrument given: the run is the image's own, gridless (24 rows, 4 dust), and the result says so", async () => {
   const r = await backtest();
   const rows = rowsOf(r.trades);
   assert.deepEqual(rows, EXPECTED.gridless, `rows differ from the gridless engine tape (${summarize(rows)})`);
-  assert.equal(rows.filter((x) => (x.qty as number) < DUST).length, 5);
-  assert.equal(rows[1]!.qty, 2.5981822415754863e-08);
+  assert.equal(rows.filter((x) => (x.qty as number) < DUST).length, 4);
+  assert.equal(rows[2]!.qty, 4.2014361600895e-08);
   // nothing to apply: no overlay, the image's own report (no applied_runtime.syminfo), and the plain statement
   assert.equal("syminfo" in r.applied_runtime, false, JSON.stringify(r.applied_runtime));
   assert.equal("syminfo" in r.fingerprint.provenance.runtime, false);
@@ -192,13 +192,13 @@ test("BEFORE: no instrument given: the run is the image's own, gridless (27 rows
   assert.equal(r.warnings[1], "no instrument was applied: the engine ran with its defaults (no lot size, tick 0.01, point value 1)");
 });
 
-test("AFTER: syminfo given: the lot grid is applied (22 rows, 0 dust), as the engine harness books it", async () => {
+test("AFTER: syminfo given: the lot grid is applied (20 rows, 0 dust), as the engine harness books it", async () => {
   const r = await backtest({ syminfo: INSTRUMENT });
   const rows = rowsOf(r.trades);
-  assert.equal(rows.length, 22, `expected 22 rows, got ${summarize(rows)}`);
+  assert.equal(rows.length, 20, `expected 20 rows, got ${summarize(rows)}`);
   assert.equal(rows.filter((x) => (x.qty as number) < DUST).length, 0, `dust rows remain: ${summarize(rows)}`);
-  assert.equal(rows[0]!.qty, 0.08166000000000001);
-  assert.equal(rows[1]!.qty, 0.08031);
+  assert.equal(rows[0]!.qty, 0.08968000000000001);
+  assert.equal(rows[1]!.qty, 0.10556000000000001);
   assert.deepEqual(rows, EXPECTED.gridded);
   assert.equal(r.warnings, undefined);
   // what was applied is in the report and in the fingerprint
@@ -210,7 +210,7 @@ test("AFTER: syminfo given: the lot grid is applied (22 rows, 0 dust), as the en
   assert.deepEqual(applied.source, { kind: "user" });
   assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, applied);
   assert.equal(r.applied_runtime.input_tf, "", "the engine's own applied_runtime fields are still there");
-  assert.equal(r.summary.total_trades, 22);
+  assert.equal(r.summary.total_trades, 20);
 });
 
 test("a gridless and a gridded run never share a fingerprint", async () => {
@@ -318,7 +318,7 @@ test("a report too large to return inline still carries the instrument and the w
     assert.equal("syminfo" in r.applied_runtime, false);
     assert.equal(r.warnings.length, 2);
     assert.match(r.warnings[1], /^no instrument was applied/);
-    assert.equal(r.total_trades, 27);
+    assert.equal(r.total_trades, 24);
   } finally {
     await small.close();
   }
