@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gate, jobs, run } from "./chain-inputs.mjs";
 
 export const repo = "pineforge-4pass/pineforge-backtest-mcp";
 const hub = "pineforge-4pass/pineforge-release";
@@ -173,5 +174,69 @@ export function openRerelease(s, root) {
   writeFileSync(join(root, "event.json"), JSON.stringify({ workflow_run: {
     id: 300, path: ".github/workflows/pineforge-release.yml", head_sha: main, conclusion: "success",
   } }));
+  return s;
+}
+
+export function landedRelease(s, root) {
+  openRerelease(s, root);
+  const pr = s.newPR;
+  const tag = "v0.9.42";
+  s.api[openRoute] = [[]];
+  s.api[`repos/${repo}/pulls/${pr.number}`] = pr;
+  s.api[`repos/${repo}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100`] = [[s.oldPR, pr]];
+  s.api[`repos/${repo}/actions/workflows/release-pr.yml/runs?event=workflow_dispatch&head_sha=${newMerge}&per_page=100`] = [{ workflow_runs: [] }];
+  s.api[`repos/${repo}/commits/${newMerge}`] = { parents: [{ sha: main }] };
+  gitResult(s, ["show", "origin/main:VERSION"], "0.9.42\n");
+  gitResult(s, ["merge-base", "--is-ancestor", newMerge, "origin/main"]);
+  gitResult(s, ["tag", "-l", tag]);
+  gitResult(s, ["tag", "-a", tag, newMerge, "-m", `Release ${tag}\n\nrelease=1.6.3\nevent_id=${s.lock.event_id}`]);
+  gitResult(s, ["push", "origin", `refs/tags/${tag}`]);
+
+  const inventoryBytes = readFileSync(new URL("./runtime-inventory.json", import.meta.url));
+  const inventory = JSON.parse(inventoryBytes);
+  mkdirSync(join(root, "test/fixtures/release"), { recursive: true });
+  writeFileSync(join(root, "test/fixtures/release/runtime-inventory.json"), inventoryBytes);
+  const ciRun = { ...run, head_sha: pr.head.sha };
+  const package_integrity = sri("candidate packed package fixture\n");
+  s.api[`repos/${repo}/actions/workflows/test.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=100`] = [{ workflow_runs: [ciRun] }];
+  s.api[`repos/${repo}/actions/runs/${ciRun.id}/attempts/${ciRun.run_attempt}/jobs?per_page=100`] = [{ jobs }];
+  s.api[`repos/${repo}/actions/runs/${ciRun.id}/artifacts?per_page=100`] = [{
+    artifacts: [{ name: `offline-gate-${ciRun.id}-${ciRun.run_attempt}`, expired: false }],
+  }];
+  s.downloads[ciRun.id] = {
+    ...gate, pr: pr.number, head_sha: pr.head.sha, source_sha: pr.head.sha, base_sha: main,
+    event_id: s.lock.event_id, facts: s.lock.facts,
+    package: { integrity: package_integrity, version: "0.9.42", run_id: ciRun.id, attempt: ciRun.run_attempt },
+    runtime: ["amd64", "arm64"].flatMap((arch) => ["npm", "image"].map((mode) => ({
+      arch, mode, source_sha: pr.head.sha, run_id: ciRun.id, artifact_attempt: ciRun.run_attempt,
+      package_integrity, event_id: s.lock.event_id, hub_image: `${s.lock.image.repository}@${s.lock.image.digest}`,
+      image_id: `sha256:${"7".repeat(64)}`,
+      suites: Object.entries(inventory.suites).map(([suite, expected]) => ({
+        suite, expected, passed: expected, skipped: 0, result: "success",
+      })),
+    }))),
+  };
+  writeFileSync(join(root, "event.json"), JSON.stringify({ workflow_run: ciRun }));
+  return s;
+}
+
+export function landedPublisher(s, root) {
+  landedRelease(s, root);
+  const current = {
+    ...publisher(), id: 202, head_sha: newMerge, head_branch: "v0.9.42",
+    display_title: "Offline publish v0.9.42",
+  };
+  const tagged = "ffffffffffffffffffffffffffffffffffffffff";
+  s.api[`repos/${repo}/git/ref/tags/${current.head_branch}`] = { object: { type: "tag", sha: tagged } };
+  s.api[`repos/${repo}/git/tags/${tagged}`] = {
+    object: { type: "commit", sha: newMerge }, message: `Release ${current.head_branch}\n\nevent_id=${s.lock.event_id}`,
+  };
+  s.api[`repos/${repo}/commits/${newMerge}/pulls`] = [s.newPR];
+  s.api[`repos/${repo}/actions/runs/${current.id}`] = current;
+  gitResult(s, ["fetch", "origin", newMerge]);
+  gitResult(s, ["tag", "-l", current.head_branch], `${current.head_branch}\n`);
+  gitResult(s, ["rev-list", "-n", "1", current.head_branch], newMerge);
+  gitResult(s, ["tag", "-l", "v*"], "v0.9.40\nv0.9.41\nv0.9.42\n");
+  writeFileSync(join(root, "event.json"), JSON.stringify({ workflow_run: current }));
   return s;
 }
