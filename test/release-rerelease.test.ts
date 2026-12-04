@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 // @ts-ignore CI wire fixtures, independent of the code under test.
-import { rereleaseState, openRerelease, repo, bot, source, candidate, newMerge, annotation, npmURL, openRoute, runsRoute, publisher, gitResult } from "./fixtures/release/rerelease-inputs.mjs";
+import { rereleaseState, openRerelease, landedRelease, landedPublisher, repo, bot, source, candidate, newMerge, annotation, npmURL, openRoute, runsRoute, publisher, gitResult } from "./fixtures/release/rerelease-inputs.mjs";
 
 type Change = (state: any, root: string) => void;
 function invoke(name = "receive", change: Change = () => {}) {
@@ -229,6 +229,62 @@ function advanceRefused(change: Change, error: RegExp) {
   assert.equal(actual.state.calls.filter((c: any) => c.tool === "git" && c.args[0] === "commit").length, 0);
   assert.ok(!existsSync(join(actual.root, ".release-ci/release-receipt.json")));
 }
+function withMaintainerCommit(s: any) {
+  s.api[`repos/${repo}/pulls/42/commits?per_page=100`].push({ author: { login: "release-maintainer" } });
+  s.api[`repos/${repo}/pulls/42/files?per_page=100`].push({ filename: "test/e2e/parity-stdio.e2e.ts", status: "modified" });
+}
+const annotatedTags = (s: any) => s.calls.filter((c: any) => c.tool === "git" && c.args[0] === "tag" && c.args[1] === "-a");
+
+test("landed release PR with maintainer commits: advance tags and pushes the merged commit", () => {
+  const actual = invoke("advance", (s, root) => {
+    landedRelease(s, root);
+    withMaintainerCommit(s);
+  });
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  assert.deepEqual(annotatedTags(actual.state).map((c: any) => c.args), [
+    ["tag", "-a", "v0.9.42", newMerge, "-m", `Release v0.9.42\n\nrelease=1.6.3\nevent_id=${actual.state.lock.event_id}`],
+  ]);
+  assert.deepEqual(pushes(actual.state).map((c: any) => c.args), [["push", "origin", "refs/tags/v0.9.42"]]);
+  assert.match(actual.result.stderr, /Landed release PR #42: 1 non-bot commit/);
+  const receipt = JSON.parse(readFileSync(join(actual.root, ".release-ci/release-receipt.json"), "utf8"));
+  assert.equal(receipt.state, "deploying");
+  assert.equal(receipt.event_id, actual.state.lock.event_id);
+  assert.equal(receipt.pr.merge, newMerge);
+  assert.equal(receipt.pr.head, candidate);
+  assert.equal(receipt.ci.run_id, 101);
+});
+test("landed release PR with maintainer commits: advance refuses the same commits on an open PR", () => {
+  advanceRefused(withMaintainerCommit, /human\/unknown commits on bot branch; refusing to modify\/merge/);
+});
+test("landed release PR with maintainer commits: advance refuses a merge without a bot commit", () => {
+  const actual = invoke("advance", (s, root) => {
+    landedRelease(s, root);
+    withMaintainerCommit(s);
+    s.api[`repos/${repo}/pulls/42/commits?per_page=100`].shift();
+  });
+  assert.equal(actual.result.status, 1);
+  assert.match(actual.output.error, /human\/unknown commits on bot branch/);
+  assert.equal(annotatedTags(actual.state).length, 0);
+  assert.equal(pushes(actual.state).length, 0);
+  assert.ok(!existsSync(join(actual.root, ".release-ci/release-receipt.json")));
+});
+test("landed release PR with maintainer commits: current publisher failure writes its receipt", () => {
+  const actual = invoke("advance", (s, root) => {
+    landedPublisher(s, root);
+    withMaintainerCommit(s);
+  });
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  assert.equal(actual.output.error, undefined);
+  assert.doesNotMatch(actual.result.stderr, /human\/unknown commits on bot branch/);
+  assert.match(actual.result.stderr, /Landed release PR #42: 1 non-bot commit/);
+  const receipt = JSON.parse(readFileSync(join(actual.root, ".release-ci/release-receipt.json"), "utf8"));
+  assert.equal(receipt.event_id, actual.state.lock.event_id);
+  assert.equal(receipt.state, "failed");
+  assert.equal(receipt.attempt, 400);
+  assert.equal(receipt.sequence, 1);
+  assert.equal(annotatedTags(actual.state).length, 0);
+  assert.equal(pushes(actual.state).length, 0);
+});
 test("MCP-136: advance refuses a human opener on an otherwise valid App-authored re-release", () => {
   advanceRefused((s) => {
     // Keep the open inventory valid; only the fetched full PR names a human.

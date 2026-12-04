@@ -503,3 +503,51 @@ for (const [label, options] of [
     assert.match(actual.output.error, /Expected values/);
   });
 }
+
+const chainPublishedTagRef = "repos/pineforge-4pass/pineforge-backtest-mcp/git/ref/tags/v0.9.40";
+const chainPublishedTagObject = `repos/pineforge-4pass/pineforge-backtest-mcp/git/tags/${otherHead}`;
+const chainPublishedSourceLock = `repos/pineforge-4pass/pineforge-backtest-mcp/contents/release-lock.json?ref=${head}`;
+function chainPublishedPrevious(root: string) {
+  const s: any = packageState(root, { modern: true });
+  delete s.responses["https://registry.npmjs.org/@pineforge%2fbacktest-mcp/0.9.40"].json.gitHead;
+  const lock = JSON.parse(Buffer.from(s.api[chainPublishedSourceLock].content, "base64").toString("utf8"));
+  s.api[chainPublishedTagRef] = { object: { type: "tag", sha: otherHead } };
+  s.api[chainPublishedTagObject] = {
+    object: { type: "commit", sha: head }, message: `Release v0.9.40\n\nevent_id=${lock.event_id}`,
+  };
+  return s;
+}
+
+test("chain-published previous release without gitHead: uses the annotated tag source", () => {
+  const actual = invoke("previousIdentity", chainPublishedPrevious);
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  assert.equal(actual.output.value.source, head);
+  assert.deepEqual(actual.output.value, actual.state.full);
+  assert.ok(!Object.hasOwn(actual.output, "image_revision"));
+  assert.deepEqual(actual.state.calls.filter((c: any) => c.tool === "gh" && c.args[0] === "api").map((c: any) => c.args.at(-1)), [
+    chainPublishedTagRef, chainPublishedTagObject, chainPublishedSourceLock,
+  ]);
+});
+for (const [label, mutate, error] of [
+  ["a lightweight tag", (s: any) => {
+    s.api[chainPublishedTagRef].object = { type: "commit", sha: head };
+  }, /previous release must have an annotated tag/],
+  ["a tag event_id mismatch", (s: any) => {
+    s.api[chainPublishedTagObject].message = `Release v0.9.40\n\nevent_id=sha256:${"0".repeat(64)}`;
+  }, /previous release tag and packed lock disagree/],
+  ["a different source lock", (s: any) => {
+    const lock = JSON.parse(Buffer.from(s.api[chainPublishedSourceLock].content, "base64").toString("utf8"));
+    lock.run_id += 1;
+    s.api[chainPublishedSourceLock].content = Buffer.from(JSON.stringify(lock)).toString("base64");
+  }, /previous package\/source lock differs/],
+] as Array<[string, (s: any) => void, RegExp]>) {
+  test(`chain-published previous release without gitHead: refuses ${label}`, () => {
+    const actual = invoke("previousIdentity", (root) => {
+      const s = chainPublishedPrevious(root);
+      mutate(s);
+      return s;
+    });
+    assert.equal(actual.result.status, 1);
+    assert.match(actual.output.error, error);
+  });
+}

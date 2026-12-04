@@ -154,24 +154,34 @@ function identity() {
   git("config", "user.email", `${user.id}+${login}@users.noreply.github.com`);
   return login;
 }
-function safePR(p) {
+function safePR(p, { landed = false } = {}) {
   assert.equal(p.base.ref, "main");
   assert.equal(p.head.repo.full_name, REPO);
   assert.ok(p.head.ref.startsWith(PREFIX));
   const m = marker(p.body);
   const commits = api(`repos/${REPO}/pulls/${p.number}/commits?per_page=100`);
   assert.ok(commits.length > 0 && commits.length < 100, "unexpected commit inventory");
-  for (const c of commits) assert.equal(c.author?.login, process.env.RELEASE_BOT_LOGIN, "human/unknown commits on bot branch; refusing to modify/merge");
+  let nonBotCommits = 0;
+  if (landed) {
+    assert.ok(p.merged_at, "landed release PR must be merged");
+    nonBotCommits = commits.filter((c) => c.author?.login !== process.env.RELEASE_BOT_LOGIN).length;
+    assert.ok(nonBotCommits < commits.length, "human/unknown commits on bot branch; no release bot commit on landed PR");
+  } else {
+    for (const c of commits) assert.equal(c.author?.login, process.env.RELEASE_BOT_LOGIN, "human/unknown commits on bot branch; refusing to modify/merge");
+  }
   const files = api(`repos/${REPO}/pulls/${p.number}/files?per_page=100`);
   git("fetch", "origin", p.head.sha);
   assert.equal(git("rev-parse", "FETCH_HEAD"), p.head.sha);
   const lock = lockAt("FETCH_HEAD"); validateReady(lock);
-  const allowed = allowedFiles(lock);
-  assert.ok(files.length > 0 && files.length <= allowed.length);
-  for (const f of files) { assert.ok(allowed.includes(f.filename), `unexpected PR file ${f.filename}`); assert.notEqual(f.status, "removed"); }
+  if (!landed) {
+    const allowed = allowedFiles(lock);
+    assert.ok(files.length > 0 && files.length <= allowed.length);
+    for (const f of files) { assert.ok(allowed.includes(f.filename), `unexpected PR file ${f.filename}`); assert.notEqual(f.status, "removed"); }
+  }
   assert.equal(lock.event_id, m.event_id, "PR marker and committed lock disagree");
   assert.equal(lock.release_version, m.release_version);
   verifyManifest(lock, Buffer.from(execFileSync("git", ["show", "FETCH_HEAD:release-manifest.json"])));
+  if (nonBotCommits) console.log(`Landed release PR #${p.number}: ${nonBotCommits} non-bot commit(s)`);
   return lock;
 }
 function trustedPublisher(publisher) {
@@ -199,7 +209,7 @@ function trustedPublisher(publisher) {
   const pr = api(`repos/${REPO}/pulls/${row.number}`);
   assert.equal(pr.merged, true);
   assert.equal(pr.merge_commit_sha, publisher.head_sha);
-  assert.deepEqual(safePR(pr), lock);
+  assert.deepEqual(safePR(pr, { landed: true }), lock);
   verifyManifest(lock, Buffer.from(execFileSync("git", ["show", `${publisher.head_sha}:release-manifest.json`])));
   return { lock, version, tag, pr };
 }
@@ -440,7 +450,7 @@ async function tagLanded() {
   git("merge-base", "--is-ancestor", source, "origin/main");
   assert.equal(lockAt(source).event_id, lock.event_id);
   assert.equal(git("show", `${source}:VERSION`), version);
-  assert.deepEqual(safePR(pr), lock);
+  assert.deepEqual(safePR(pr, { landed: true }), lock);
   if (preserveVerifiedReport(source)) return;
   const gate = latestGate(pr);
   assert.ok(gate, "merged candidate lacks its original successful PR CI/E2E");

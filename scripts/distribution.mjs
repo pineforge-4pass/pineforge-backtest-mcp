@@ -143,7 +143,6 @@ export async function previousIdentity(version, consumerImage, ch, observation =
   const pkg = await npmMetadata(version);
   assert.equal(pkg?.name, NPM);
   assert.equal(pkg.version, version);
-  assert.match(pkg?.gitHead ?? "", /^[0-9a-f]{40}$/, "previous npm distribution lacks source provenance");
   const url = new URL(pkg.dist.tarball);
   assert.equal(url.origin, "https://registry.npmjs.org");
   const response = await fetch(url);
@@ -157,8 +156,20 @@ export async function previousIdentity(version, consumerImage, ch, observation =
   const lock = legacy ? null : validateReady(JSON.parse(cmd("tar", "-xOf", file, "package/release-lock.json")));
   const packed = JSON.parse(cmd("tar", "-xOf", file, "package/package.json"));
   assert.equal(packed.version, version);
+  let source = pkg.gitHead;
+  // Tarball publication can omit gitHead; only a packed release lock can bind
+  // the previous version's annotated tag to the released manifest.
+  if (!legacy && source === undefined) {
+    const tag = api(`repos/${REPO}/git/ref/tags/v${version}`).object;
+    assert.equal(tag.type, "tag", "previous release must have an annotated tag");
+    const annotated = api(`repos/${REPO}/git/tags/${tag.sha}`);
+    assert.equal(annotated.object.type, "commit", "previous release tag must name a commit");
+    source = annotated.object.sha;
+    assert.ok(annotated.message.split("\n").includes(`event_id=${lock.event_id}`), "previous release tag and packed lock disagree");
+  }
+  assert.match(source ?? "", /^[0-9a-f]{40}$/, "previous npm distribution lacks source provenance");
   if (!legacy) {
-    const sourceLock = api(`repos/${REPO}/contents/release-lock.json?ref=${pkg.gitHead}`);
+    const sourceLock = api(`repos/${REPO}/contents/release-lock.json?ref=${source}`);
     assert.deepEqual(JSON.parse(Buffer.from(sourceLock.content, "base64")), lock, "previous package/source lock differs");
     verifyManifest(lock, downloadManifest(lock));
     const facts = await fetch(`https://raw.githubusercontent.com/${HUB}/${lock.facts.commit}/${lock.facts.path}`);
@@ -197,7 +208,7 @@ export async function previousIdentity(version, consumerImage, ch, observation =
       if (legacyRevisions.length) assert.equal(revision, legacyRevisions[0], "legacy image revision differs between architectures");
       legacyRevisions.push(revision);
     } else {
-      assert.equal(config.config.Labels["org.opencontainers.image.revision"], pkg.gitHead);
+      assert.equal(config.config.Labels["org.opencontainers.image.revision"], source);
       assert.equal(config.config.Labels["io.pineforge.release.image"], `${lock.image.repository}@${lock.image.digest}`);
     }
   }
@@ -207,7 +218,7 @@ export async function previousIdentity(version, consumerImage, ch, observation =
     observation.image_revision = legacyRevisions[0];
     return identity;
   }
-  return servedIdentity(lock, pkg.gitHead, { version, integrity: pkg.dist.integrity, image: fixedImage, channel: ch });
+  return servedIdentity(lock, source, { version, integrity: pkg.dist.integrity, image: fixedImage, channel: ch });
 }
 async function prepare() {
   const lock = readLock("release-lock.json", { ready: true });
