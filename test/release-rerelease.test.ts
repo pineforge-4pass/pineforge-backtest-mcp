@@ -229,9 +229,9 @@ function advanceRefused(change: Change, error: RegExp) {
   assert.equal(actual.state.calls.filter((c: any) => c.tool === "git" && c.args[0] === "commit").length, 0);
   assert.ok(!existsSync(join(actual.root, ".release-ci/release-receipt.json")));
 }
-function withMaintainerCommit(s: any) {
-  s.api[`repos/${repo}/pulls/42/commits?per_page=100`].push({ author: { login: "release-maintainer" } });
-  s.api[`repos/${repo}/pulls/42/files?per_page=100`].push({ filename: "test/e2e/parity-stdio.e2e.ts", status: "modified" });
+function withMaintainerCommit(s: any, _root?: string, number = 42) {
+  s.api[`repos/${repo}/pulls/${number}/commits?per_page=100`].push({ author: { login: "release-maintainer" } });
+  s.api[`repos/${repo}/pulls/${number}/files?per_page=100`].push({ filename: "test/e2e/parity-stdio.e2e.ts", status: "modified" });
 }
 const annotatedTags = (s: any) => s.calls.filter((c: any) => c.tool === "git" && c.args[0] === "tag" && c.args[1] === "-a");
 
@@ -283,6 +283,43 @@ test("landed release PR with maintainer commits: current publisher failure write
   assert.equal(receipt.attempt, 400);
   assert.equal(receipt.sequence, 1);
   assert.equal(annotatedTags(actual.state).length, 0);
+  assert.equal(pushes(actual.state).length, 0);
+});
+test("landed release PR with maintainer commits: failed current publication opens a re-release", () => {
+  const actual = invoke("receive", (s, root) => {
+    withMaintainerCommit(s, root, s.oldPR.number);
+  });
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  assert.match(actual.result.stderr, /Landed release PR #38: 1 non-bot commit/);
+  assert.equal(opened(actual.state).length, 1);
+  const pr = opened(actual.state)[0].input;
+  assert.match(pr.head, /^bot\/pineforge-release\/main\/stable\/1\.6\.3-[0-9a-f]{12}-r0\.9\.42$/);
+  assert.equal(pr.head, actual.state.branch);
+  assert.equal(pr.base, "main");
+  assert.equal(pr.title, "chore(release): PineForge 1.6.3");
+  assert.equal(readFileSync(join(actual.root, "VERSION"), "utf8"), "0.9.42\n");
+  assert.deepEqual(readFileSync(join(actual.root, "release-lock.json")), Buffer.from(actual.state.lockBytes));
+  assert.deepEqual(readFileSync(join(actual.root, "release-manifest.json")), Buffer.from(actual.state.manifest));
+  assert.deepEqual(pushes(actual.state).map((c: any) => c.args), [["push", "origin", `HEAD:refs/heads/${actual.state.branch}`]]);
+  assert.ok(actual.state.calls.some((c: any) => c.args.at(-1) === runsRoute));
+  assert.ok(actual.state.network.includes(npmURL));
+});
+test("landed release PR with maintainer commits: advance accepts the open re-release of the failed publication", () => {
+  const actual = invoke("advance", (s, root) => {
+    openRerelease(s, root);
+    withMaintainerCommit(s, root, s.oldPR.number);
+  });
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  assert.match(actual.result.stderr, /Landed release PR #38: 1 non-bot commit/);
+  assert.ok(actual.state.calls.some((c: any) => c.args.at(-1) === runsRoute));
+  assert.ok(actual.state.network.includes(npmURL));
+  assert.ok(actual.state.calls.some((c: any) => c.args.at(-1) === `repos/${repo}/compare/main...${candidate}`));
+  const receipt = JSON.parse(readFileSync(join(actual.root, ".release-ci/release-receipt.json"), "utf8"));
+  assert.equal(receipt.event_id, actual.state.lock.event_id);
+  assert.equal(receipt.state, "pending");
+  assert.equal(receipt.attempt, 400);
+  assert.equal(receipt.sequence, 1);
+  assert.equal(opened(actual.state).length, 0);
   assert.equal(pushes(actual.state).length, 0);
 });
 test("MCP-136: advance refuses a human opener on an otherwise valid App-authored re-release", () => {
