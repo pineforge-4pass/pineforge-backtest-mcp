@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import re
 import sys
 from collections import Counter
@@ -37,7 +38,7 @@ from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from math import isfinite
 from pathlib import Path
@@ -346,7 +347,14 @@ class VerificationResult:
     trim_bars: int = 0
     warmup_bars: int = 0
     bounds: tuple[int, int] | None = None
+    # Where the common comparison window starts (_common_window_ms):
+    # "served_range" at the start of the range TradingView served, as the
+    # reference records it (tv_served_range_ms); "first_match" at the first
+    # pair's entry, the fallback without a recorded range. None when nothing
+    # paired and the two lists are compared whole.
+    common_window_start: str | None = None
     count_ok: bool = False
+    qty_ok: bool = field(default=True, repr=False)
     entry_ok: bool = False
     exit_ok: bool = False
     pnl_ok: bool = False
@@ -376,6 +384,7 @@ class VerificationResult:
     exit_deltas: list[float] = field(default_factory=list, repr=False)
     pnl_deltas: list[float] = field(default_factory=list, repr=False)
     qty_deltas: list[float] = field(default_factory=list, repr=False)
+    qty_mismatches: list[dict[str, float | int]] = field(default_factory=list, repr=False)
     pnlpct_deltas: list[float] = field(default_factory=list, repr=False)
     # Applied profile policy; early returns never reach the metric gates.
     grading_policy: dict | None = field(default=None, repr=False)
@@ -405,7 +414,7 @@ class VerificationResult:
             "exit": len(self.exit_deltas),
             "pnl": len(self.pnl_deltas),
         }
-        return {
+        row = {
             "slug": self.strategy_dir.name,
             "rel": self.rel,
             "tier": self.label,
@@ -435,7 +444,13 @@ class VerificationResult:
             "no_aligned_trades": self.no_aligned_trades,
             "notes": self.notes,
             "eng_common_window_trimmed_count": self.eng_common_window_trimmed_count,
+            "common_window_start": self.common_window_start,
         }
+        if self.qty_mismatches:
+            row["qty_ok"] = self.qty_ok
+            row["qty_mismatch_count"] = len(self.qty_mismatches)
+            row["qty_mismatches"] = deepcopy(self.qty_mismatches)
+        return row
 
 
 def tv_tzinfo(meta: dict):
@@ -1148,21 +1163,127 @@ def entry_price_gate(tv_entry_price: Fraction | float) -> Fraction | float:
     return ratio * abs(tv_entry_price)
 
 
+def _declared_qty_step(meta: dict) -> Decimal | None:
+    """Return a positive finite declared quantity step from inputs.json, if any."""
+    raw = meta.get("qty_step")
+    if raw is None and isinstance(meta.get("syminfo"), dict):
+        raw = meta["syminfo"].get("qty_step")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        step = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+    if not step.is_finite() or step <= 0:
+        return None
+    return step
+
+
+def _qty_within_tolerance(
+    tv_qty: float,
+    eng_qty: float,
+    *,
+    qty_step: Decimal | None = None,
+) -> bool:
+    """Return whether a matched pair's quantities agree within tolerance.
+
+    Honors exact equality, sub-step differences below a declared symbol
+    ``qty_step``, and the ``QTY_NORM_BAND`` relative tolerance already used
+    by qty-normalized P&L comparison.
+    """
+    if not (isfinite(tv_qty) and isfinite(eng_qty)):
+        return False
+    if tv_qty == eng_qty:
+        return True
+    tv_dec, eng_dec = Decimal(str(tv_qty)), Decimal(str(eng_qty))
+    if (
+        qty_step is not None
+        and tv_qty > 0
+        and eng_qty > 0
+        and abs(tv_dec - eng_dec) < qty_step
+    ):
+        return True
+    if tv_qty > 1e-9 and eng_qty > 1e-9:
+        return abs(tv_dec - eng_dec) <= Decimal(str(QTY_NORM_BAND)) * eng_dec
+    return False
+
+
+def _unequal_entry_groups(
+    tv: Iterable[TradePair],
+    eng: Iterable[TradePair],
+) -> set[tuple[str, int]]:
+    """Return the same-bar entry groups, keyed by (direction, entry time),
+    in which the two sides hold a different number of entries."""
+    tv_counts = Counter((t.direction, t.entry_time) for t in tv)
+    eng_counts = Counter((e.direction, e.entry_time) for e in eng)
+    return {
+        key
+        for key in tv_counts.keys() | eng_counts.keys()
+        if tv_counts[key] != eng_counts[key]
+    }
+
+
+def _find_qty_mismatches(
+    pairs: list[tuple[TradePair, TradePair]],
+    *,
+    qty_step: Decimal | None = None,
+    unequal_groups: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+) -> list[dict[str, float | int]]:
+    """Return quantity mismatches for matched pairs after consolidation.
+
+    A pair counts only when its same-bar entry group (direction, entry time)
+    holds the same number of entries on both sides. In a group whose counts
+    differ, the entries left over already count as unmatched, and the pairing
+    may have joined entries of different sizes, so a quantity difference
+    there is not a mismatch of one trade.
+    """
+    mismatches: list[dict[str, float | int]] = []
+    for idx, (tv_trade, eng_trade) in enumerate(pairs):
+        if (tv_trade.direction, tv_trade.entry_time) in unequal_groups:
+            continue
+        if not _qty_within_tolerance(
+            tv_trade.qty, eng_trade.qty, qty_step=qty_step
+        ):
+            mismatches.append({
+                "pair_index": idx,
+                "tv_qty": tv_trade.qty,
+                "eng_qty": eng_trade.qty,
+            })
+    return mismatches
+
+
+def _format_qty_mismatches(
+    mismatches: list[dict[str, float | int]],
+    *,
+    limit: int = 5,
+) -> str:
+    items = [
+        f"pair {m['pair_index']} (tv={m['tv_qty']:g}, eng={m['eng_qty']:g})"
+        for m in mismatches[:limit]
+    ]
+    if len(mismatches) > limit:
+        items.append(f"+{len(mismatches) - limit} more")
+    return ", ".join(items)
+
+
 def align_by_time(tv: list[TradePair], eng: list[TradePair]) -> list[tuple[TradePair, TradePair]]:
     """Pair entries at the same time and in the same direction, in TV order.
-    Among unused rows inside the price gate, take the nearest price, then list order.
+    Among unused rows inside the price gate, take the nearest price; among equal
+    price gaps, the equal quantity, then the nearest quantity, then list order.
     """
     matched: list[tuple[TradePair, TradePair]] = []
     used_eng: set[int] = set()
     j_start = 0
     for tv_t in tv:
         tv_quote = _decimal_entry_price(tv_t.entry_price)
+        # Quantities are compared as printed, like prices.
+        tv_qty = _decimal_entry_price(tv_t.qty)
         price_limit = entry_price_gate(tv_quote)
         # Advance the engine cursor to the first plausibly-matching candidate.
         while j_start < len(eng) and eng[j_start].entry_time < tv_t.entry_time:
             j_start += 1
         best_j = -1
-        best_price_gap = None
+        best_gaps = None
         for j in range(j_start, len(eng)):
             if j in used_eng:
                 continue
@@ -1174,8 +1295,9 @@ def align_by_time(tv: list[TradePair], eng: list[TradePair]) -> list[tuple[Trade
             price_gap = abs(_decimal_entry_price(e.entry_price) - tv_quote)
             if price_gap > price_limit:
                 continue
-            if best_price_gap is None or price_gap < best_price_gap:
-                best_price_gap = price_gap
+            gaps = (price_gap, abs(_decimal_entry_price(e.qty) - tv_qty))
+            if best_gaps is None or gaps < best_gaps:
+                best_gaps = gaps
                 best_j = j
         if best_j >= 0:
             matched.append((tv_t, eng[best_j]))
@@ -1183,18 +1305,53 @@ def align_by_time(tv: list[TradePair], eng: list[TradePair]) -> list[tuple[Trade
     return matched
 
 
+def _common_window_ms(
+    matched: list[tuple[TradePair, TradePair]],
+    served_range_ms: tuple[int, int] | None = None,
+) -> tuple[int, int, str]:
+    """The common comparison window bounds in UTC ms, and its start.
+
+    Without a recorded served range the window runs from the first pair's
+    entry through one hour after the last pair's entry, and its start is
+    ``first_match``. A recorded served range (_tv_served_range_ms) is the
+    run TradingView made, so the window covers all of it, its last bar too:
+    a trade either side entered there is compared even before the first pair
+    or after the last pair's hour. A pair before the recorded start keeps its
+    place; the window then starts at that pair. trim_to_common_match_window
+    ends the window at the served range's last bar, inclusive.
+    """
+    lo = min(t.entry_time for t, _ in matched) * 1000
+    hi = (max(max(t.entry_time, e.entry_time) for t, e in matched)
+          + MATCH_WINDOW_SECONDS) * 1000
+    if served_range_ms is None:
+        return lo, hi, "first_match"
+    served_lo, served_hi = served_range_ms
+    start = "served_range" if served_lo <= lo else "first_match"
+    return min(lo, served_lo), max(hi, served_hi), start
+
+
 def trim_to_common_match_window(
     tv: list[TradePair],
     eng: list[TradePair],
     matched: list[tuple[TradePair, TradePair]],
+    served_range_ms: tuple[int, int] | None = None,
 ) -> tuple[list[TradePair], list[TradePair]]:
-    """Keep entries from the first pair through one hour after the last, inclusive."""
+    """Keep entries inside the common comparison window (_common_window_ms).
+
+    A recorded served range ends at its ``to`` bar, the last bar TradingView
+    served, inclusive on both sides. Range-end marks have already been
+    removed from both lists before this function and remain paired separately.
+    """
     if not matched:
         return tv, eng
-    lo = min(t.entry_time for t, _ in matched)
-    hi = max(max(t.entry_time, e.entry_time) for t, e in matched) + MATCH_WINDOW_SECONDS
-    tv_trim = [t for t in tv if lo <= t.entry_time <= hi]
-    eng_trim = [e for e in eng if lo <= e.entry_time <= hi]
+    lo, hi, _ = _common_window_ms(matched, served_range_ms)
+    if served_range_ms is None:
+        tv_trim = [t for t in tv if lo <= t.entry_time * 1000 <= hi]
+        eng_trim = [e for e in eng if lo <= e.entry_time * 1000 <= hi]
+    else:
+        served_hi = served_range_ms[1]
+        tv_trim = [t for t in tv if lo <= t.entry_time * 1000 <= served_hi]
+        eng_trim = [e for e in eng if lo <= e.entry_time * 1000 <= served_hi]
     return tv_trim, eng_trim
 
 
@@ -1222,6 +1379,205 @@ def percentile(xs: list[float], p: float) -> float:
     return s[f] * (c - k) + s[c] * (k - f)
 
 
+# Grids measured on TradingView with owned scripts. Map (slots, points) to
+# (chart milliseconds, lower seconds, required input seconds) for magnified bars.
+_HISTORY_TICK_GRIDS = {
+    (0, 4): None,
+    (6, 24): (60_000, 10, 10),
+    (7, 29): (900_000, 120, 60),
+    (8, 33): (900_000, 120, 60),
+}
+
+
+def _declares_history_ticks(source):
+    with source.open(encoding="utf-8") as stream:
+        content = stream.read()
+    if "calc_on_every_history_tick" not in content:
+        return False
+    clean = _PINE_NON_CODE_PATTERN.sub(" ", content)
+    for decl in re.finditer(r"(?m)^\s*strategy\s*\(", clean):
+        depth = 1
+        for end in range(decl.end(), len(clean)):
+            depth += (clean[end] == "(") - (clean[end] == ")")
+            if not depth:
+                if re.search(r"\bcalc_on_every_history_tick\s*=\s*true\b", clean[decl.end():end]):
+                    return True
+                break
+    return False
+
+
+def _history_tick_verdict(strategy_dir, meta):
+    """Check the run's own input and execution record before reading either CSV."""
+    has_reference = "tv_history_tick_reference" in meta
+    reference = meta.get("tv_history_tick_reference")
+    declared = False
+    if not has_reference:
+        source = strategy_dir / "strategy.pine"
+        if source.is_file():
+            declared = _declares_history_ticks(source)
+            if not declared:
+                return None
+    path = strategy_dir / "engine_history_tick_coverage.json"
+    has_report = path.exists()
+    # No reference and no run record: the coverage rule does not apply, so base grading proceeds.
+    if not has_reference and not has_report:
+        return None
+    try:
+        if has_report:
+            with path.open(encoding="utf-8") as stream:
+                document = json.load(stream)
+        else:
+            document = {}
+    except (ValueError, OSError) as error:
+        return "NOT COMPARED", f"invalid engine history coverage: required=chart rows; actual={error}"
+    if not isinstance(document, dict):
+        return "NOT COMPARED", f"malformed history coverage; required=run document; actual={document!r}"
+    actual = document.get("bars")
+    if has_report and document.get("reference") != reference:
+        return ("NOT COMPARED", f"reference changed since run; required={reference!r}; "
+                f"actual={document.get('reference')!r}")
+    if actual is None and not declared and not has_reference and not document.get("reason"):
+        return None  # no request for history ticks and no run evidence
+
+    def length(value):
+        return len(value) if isinstance(value, list) else "unavailable"
+    def clock_seconds(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,9}[sm]", value):
+            return 0
+        return int(value[:-1]) * (60 if value[-1] == "m" else 1)
+
+    def field(row, name):
+        value = row.get(name)
+        return value if value is not None else "unavailable"
+
+    def summary(ref, run):
+        bodies = field(run, "bodies") if run.get("bodies") is not None else "not run"
+        return (f"required_input_clock={field(ref, 'required_input_clock')}; "
+                f"actual_input_clock={field(run, 'actual_input_clock')}; "
+                f"lower_slots={field(run, 'actual_slots')}/{field(ref, 'required_slots')}; "
+                f"required_points={field(ref, 'required_points')}; actual_points={field(run, 'actual_points')} "
+                f"({field(run, 'path_kind')}); bodies={bodies}")
+
+    def labels(rows):
+        return [row.get("chart_open_ms") if isinstance(row, dict) else None for row in rows]
+
+    if ((has_reference and (not isinstance(reference, list) or not reference))
+            or not isinstance(actual, list) or not actual):
+        reason = "missing history coverage or reference" if has_reference else "missing history coverage"
+        required_rows = length(reference) if has_reference else "at least 1"
+        notes = [f"{document.get('reason') or reason}; "
+                 f"required_rows={required_rows}; actual_rows={length(actual)}"]
+        if isinstance(actual, list):
+            for row in actual:
+                if isinstance(row, dict):
+                    notes.append(f"bar={field(row, 'chart_open_ms')} NOT COMPARED: "
+                                 f"{row.get('reason') or 'reference unavailable'}; {summary({}, row)}")
+        return "NOT COMPARED", "\n".join(notes)
+
+    actual_labels = labels(actual)
+    expected_labels = labels(reference) if has_reference else None
+    if (any(type(x) is not int for x in actual_labels)
+            or any(a >= b for a, b in zip(actual_labels, actual_labels[1:]))
+            or (has_reference and (expected_labels != actual_labels
+                                   or any(type(x) is not int for x in expected_labels)))):
+        expected = expected_labels if has_reference else "strictly increasing integer chart opens"
+        notes = [f"chart alignment; required={expected}; actual={actual_labels}"]
+        for row in actual:
+            if isinstance(row, dict) and row.get("reason"):
+                notes.append(f"bar={row.get('chart_open_ms')} NOT COMPARED: {row['reason']}; "
+                             + summary({} if has_reference else row, row))
+        return "NOT COMPARED", "\n".join(notes)
+
+    def valid_count(x):
+        return type(x) is int and x >= 0
+
+    def price(x):
+        return ((type(x) is float and isfinite(x))
+                or (type(x) is int and abs(x) <= sys.float_info.max))
+
+    notes = []
+    failed = False
+    for index, run in enumerate(actual):
+        required = reference[index] if has_reference else run
+        label = f"bar={run['chart_open_ms']}"
+        info = summary(required, run)
+        wanted = required.get("required_points")
+        slots = required.get("required_slots")
+        need_clock = clock_seconds(required.get("required_input_clock"))
+        got_clock = clock_seconds(run.get("actual_input_clock"))
+        reason = run.get("reason") or document.get("reason")
+        if not reason and (type(required.get("chart_end_ms")) is not int
+                           or required["chart_end_ms"] <= required["chart_open_ms"]
+                           or not all(isinstance(required.get(k), str) and required[k]
+                                      for k in ("session", "timezone"))):
+            reason = (f"invalid reference interval; required={required}; actual={run}" if has_reference
+                      else f"invalid chart interval; required=end after open, session and timezone; actual={run}")
+        if not reason and has_reference:
+            for key in ("chart_end_ms", "session", "timezone", "required_input_clock",
+                        "required_slots", "required_points"):
+                if required.get(key) is None or required[key] != run.get(key):
+                    reason = f"{key} required={field(required, key)} actual={field(run, key)}"
+                    break
+        shape = (slots, wanted)
+        if not reason and (not valid_count(slots) or not valid_count(wanted) or shape not in _HISTORY_TICK_GRIDS):
+            reason = "unmeasured input shape"
+        if not reason and not has_reference and slots:
+            grid = (run["chart_end_ms"] - run["chart_open_ms"],
+                    clock_seconds(run.get("lower_clock")) or "unavailable", need_clock or "unavailable")
+            if grid != _HISTORY_TICK_GRIDS[shape]:
+                reason = (f"unmeasured input shape (chart ms, lower s, input s); "
+                          f"required={_HISTORY_TICK_GRIDS[shape]}; actual={grid}")
+        clock = required.get("required_input_clock")
+        if not slots and isinstance(clock, str) and re.fullmatch(r"[1-9][0-9]{0,9}[DWM]", clock):
+            # A chart walked on its own daily, weekly or monthly bars ("1D", "1W", "1M"): the same clock.
+            clock_differs = run.get("actual_input_clock") != clock
+        else:
+            clock_differs = not need_clock or not got_clock or need_clock % got_clock
+        if not reason and (clock_differs
+                           or not valid_count(run.get("actual_slots")) or run["actual_slots"] != slots
+                           or not valid_count(run.get("actual_points")) or run["actual_points"] != wanted
+                           or run.get("path_kind") != ("retained lower" if slots else "chart OHLC only")):
+            reason = "input coverage differs"
+        if not reason and (type(run.get("available_from_ms")) is not int
+                           or type(run.get("available_to_ms")) is not int
+                           or run["available_from_ms"] > required["chart_open_ms"]
+                           or run["available_to_ms"] < required["chart_end_ms"]):
+            reason = (f"required_interval=[{required['chart_open_ms']},{required['chart_end_ms']}); "
+                      f"available_interval=[{field(run, 'available_from_ms')},{field(run, 'available_to_ms')})")
+        missing = ""
+        if run.get("missing_from_ms") is not None or run.get("missing_to_ms") is not None:
+            missing = f"; missing_interval=[{field(run, 'missing_from_ms')},{field(run, 'missing_to_ms')})"
+        if reason or missing or run.get("bodies") is None:
+            notes.append(f"{label} NOT COMPARED: {reason or 'incomplete history execution'}; {info}{missing}")
+            continue
+        if not valid_count(run.get("bodies")) or run["bodies"] != wanted:
+            if has_reference:
+                failed = True
+                notes.append(f"{label} FAIL: execution count; {info}; point prices NOT COMPARED")
+            else:
+                notes.append(f"{label} NOT COMPARED: execution count; {info}")
+            continue
+        if not has_reference or "quotes" not in required:
+            continue
+        quotes, observed = required["quotes"], run.get("observations")
+        if (not isinstance(quotes, list) or not isinstance(observed, list)
+                or len(quotes) != wanted or len(observed) != wanted):
+            notes.append(f"{label} NOT COMPARED: ordered quotes; required={length(quotes)}; "
+                         f"actual={length(observed)}; {info}")
+            continue
+        if (not all(price(q) for q in quotes)
+                or not all(isinstance(p, list) and len(p) == 2 and type(p[0]) is int
+                           and p[0] > 0 and price(p[1]) for p in observed)
+                or any(a[0] >= b[0] for a, b in zip(observed, observed[1:]))):
+            notes.append(f"{label} NOT COMPARED: invalid ordered observations; required={quotes}; actual={observed}")
+            continue
+        for i, (q, (_, value)) in enumerate(zip(quotes, observed), 1):
+            if q != value:
+                failed = True
+                notes.append(f"{label} execution={i} FAIL: required_quote={q}; actual_quote={value}")
+    return (("FAIL" if failed else "NOT COMPARED"), "\n".join(notes)) if notes else None
+
+
 def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     """Analyze one strategy using the canonical parity rubric.
 
@@ -1234,6 +1590,11 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     meta = load_strategy_metadata(strategy_dir)
     tv_path = strategy_dir / str(meta.get("tv_trades_csv", "tv_trades.csv"))
     eng_path = strategy_dir / "engine_trades.csv"
+    history = _history_tick_verdict(strategy_dir, meta)
+    if history:
+        return VerificationResult(strategy_dir=strategy_dir, rel=rel, label=history[0], notes=history[1],
+                                  tv_path=tv_path, eng_path=eng_path, tv_exists=tv_path.exists(),
+                                  eng_exists=eng_path.exists())
     if not tv_path.exists() or not eng_path.exists():
         return VerificationResult(
             strategy_dir=strategy_dir,
@@ -1282,18 +1643,17 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     # open at the range's end are its trailing edge, and a TV trade closed
     # between the last interior match and those lots stays in the window,
     # unmatched, as it did when the marks paired through the matcher.
-    tv_cmp, eng_cmp = trim_to_common_match_window(tv, eng, matched + mark_pairs)
-    matched = align_by_time(tv_cmp, eng_cmp)
-
-    # Restore clipped entries only to the engine count. Keep the common-window
-    # lists for pairing, identity checks and the FIFO exit schedule.
-    served_extras = []
+    # The range TradingView served, when the reference records it, is in the
+    # window too (_common_window_ms): an engine trade there that TradingView
+    # never had counts as an extra, and a TradingView trade there that the
+    # engine never had counts as missing, before the first pair as well. Its
+    # last bar is in the window on both sides (trim_to_common_match_window).
+    window_pairs = matched + mark_pairs
     served_range = _tv_served_range_ms(meta)
-    if served_range is not None and len(eng_cmp) < len(eng):
-        kept_ids = {id(e) for e in eng_cmp}
-        lo_ms, hi_ms = served_range
-        served_extras = [e for e in eng if id(e) not in kept_ids
-                         and lo_ms <= e.entry_time * 1000 <= hi_ms]
+    window_start = (_common_window_ms(window_pairs, served_range)[2]
+                    if window_pairs else None)
+    tv_cmp, eng_cmp = trim_to_common_match_window(tv, eng, window_pairs, served_range)
+    matched = align_by_time(tv_cmp, eng_cmp)
 
     # Optional interior trim: drop edge / warmup bars from the headline stats.
     trim_bars = int(meta.get("trim_bars", 0) or 0)
@@ -1335,6 +1695,7 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
             trim_bars=trim_bars,
             warmup_bars=warmup_bars,
             bounds=bounds,
+            common_window_start=window_start,
             coverage_tv_count=closed_tv,
             unmatched_total=closed_tv,
             unmatched_in_window=max(tv_gate_n, eng_gate_n),
@@ -1375,8 +1736,7 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     gate_marks = _split_interior(mark_pairs)
     n_gate_marks = len(gate_marks)
     tv_gate_n = len(tv_gate) + n_gate_marks
-    eng_gate_n = (len(eng_gate) + n_gate_marks
-                  + sum(is_interior(e.entry_time * 1000, bounds) for e in served_extras))
+    eng_gate_n = len(eng_gate) + n_gate_marks
 
     net_count_abs_delta = abs(tv_gate_n - eng_gate_n)
     # Each unmatched gated trade counts, even when the two list sizes agree.
@@ -1545,7 +1905,9 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
 
     # Coverage: matched fraction of ALL closed TV trades (interior-trimmed when
     # declared), NOT of the self-selected common match window — the
-    # anti-window-collapse gate.
+    # anti-window-collapse gate. A recorded served range is not self-selected:
+    # the window covers that whole range, so coverage reads the windowed list
+    # the matcher paired, and a pair on the range's last bar is in both counts.
     # VARIANT: drop STILL-OPEN TV trades from the coverage denominator ONLY
     # when they are UNMATCHED (no engine trade opened at that entry). A matched
     # open row (engine opened AND closed the position for real past window) is
@@ -1554,13 +1916,14 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     _matched_tv_ids = {id(t) for t, _ in matched}
     def _is_dropped_open(t):
         return t.open_mark and id(t) not in _matched_tv_ids
+    tv_cov_pool = tv if served_range is None else tv_cmp
     if bounds is not None:
-        tv_cov_denom = [t for t in tv
+        tv_cov_denom = [t for t in tv_cov_pool
                         if is_interior(t.entry_time * 1000, bounds) and not _is_dropped_open(t)]
         cov_matched = count_matched_n
         cov_denom_n = len(tv_cov_denom) + n_gate_marks
     else:
-        tv_cov_denom = [t for t in tv if not _is_dropped_open(t)]
+        tv_cov_denom = [t for t in tv_cov_pool if not _is_dropped_open(t)]
         cov_matched = len(matched) + len(mark_pairs)
         cov_denom_n = len(tv_cov_denom) + len(mark_pairs)
     unmatched_total = max(cov_denom_n - cov_matched, 0)
@@ -1569,25 +1932,48 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     cov_strong    = coverage >= COVERAGE_STRONG
     cov_moderate  = coverage >= COVERAGE_MODERATE
 
+    # Quantities are compared only in same-bar groups with as many entries on
+    # each side; the gated pools and the mark pairs make up those groups.
+    qty_mismatches = _find_qty_mismatches(
+        gating_matched + gate_marks,
+        qty_step=_declared_qty_step(meta),
+        unequal_groups=_unequal_entry_groups(
+            tv_gate + [t for t, _ in gate_marks],
+            eng_gate + [e for _, e in gate_marks],
+        ),
+    )
+    qty_mismatch_count = len(qty_mismatches)
+    qty_ok = qty_mismatch_count == 0
+    tier_unmatched_count = count_abs_delta + qty_mismatch_count
+    tier_count_delta = tier_unmatched_count / max(tv_gate_n, eng_gate_n, 1)
+    tier_matched_n = max(count_matched_n - qty_mismatch_count, 0)
+    tier_cov_matched = max(cov_matched - qty_mismatch_count, 0)
+    tier_coverage = (tier_cov_matched / cov_denom_n) if cov_denom_n else 1.0
+    tier_cov_excellent = tier_coverage >= COVERAGE_EXCELLENT
+    tier_cov_strong    = tier_coverage >= COVERAGE_STRONG
+    tier_cov_moderate  = tier_coverage >= COVERAGE_MODERATE
+
     all_ok = (
         count_ok
+        and qty_ok
         and entry_ok
         and exit_ok
         and pnl_ok
         and cov_excellent
+        and tier_cov_excellent
         and distinct_entry_identity_ok
     )
     if all_ok:
         label = "excellent"
     elif (
-        cov_strong
-        and count_delta < STRONG_COUNT_DELTA
+        tier_cov_strong
+        and tier_count_delta < STRONG_COUNT_DELTA
         and entry_p90 < STRONG_ENTRY_DELTA
         and exit_p90 < STRONG_EXIT_DELTA
         and pnl_p90 < STRONG_PNL_DELTA
     ):
         label = "strong"
-    elif cov_moderate and count_matched_n / max(tv_gate_n, 1) >= 0.90:
+    elif tier_cov_moderate and tier_matched_n / max(tv_gate_n, 1) >= 0.90:
         label = "moderate"
     elif matched or mark_pairs:
         label = "weak"
@@ -1606,6 +1992,11 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
             failures = []
             if not count_ok:
                 failures.append(f"count Δ {count_delta*100:.2f}%")
+            if not qty_ok:
+                failures.append(
+                    f"qty mismatches {qty_mismatch_count}: "
+                    f"{_format_qty_mismatches(qty_mismatches)}"
+                )
             if not entry_ok:
                 failures.append(f"entry p90 {entry_p90*100:.4f}%")
             if not exit_ok:
@@ -1629,7 +2020,7 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
         tv_path=tv_path,
         eng_path=eng_path,
         tv_count=len(tv_cmp) + len(mark_pairs),
-        eng_count=len(eng_cmp) + len(mark_pairs) + len(served_extras),
+        eng_count=len(eng_cmp) + len(mark_pairs),
         tv_raw_count=len(tv) + len(mark_pairs),
         eng_raw_count=len(eng) + len(mark_pairs),
         matched_count=len(matched) + len(mark_pairs),
@@ -1649,7 +2040,9 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
         trim_bars=trim_bars,
         warmup_bars=warmup_bars,
         bounds=bounds,
+        common_window_start=window_start,
         count_ok=count_ok,
+        qty_ok=qty_ok,
         entry_ok=entry_ok,
         exit_ok=exit_ok,
         pnl_ok=pnl_ok,
@@ -1673,12 +2066,16 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
         exit_deltas=exit_deltas,
         pnl_deltas=pnl_deltas,
         qty_deltas=qty_deltas,
+        qty_mismatches=qty_mismatches,
         pnlpct_deltas=pnlpct_deltas,
         grading_policy=grading_policy,
     )
 
 
 def _print_verification(result: VerificationResult, *, show_diffs: int = 0) -> None:
+    if result.label in {"NOT COMPARED", "FAIL"}:
+        print(f"{result.rel} {result.label}: {result.notes}")
+        return
     if result.label == "missing":
         print(
             f"{result.rel}\n"
@@ -1706,6 +2103,13 @@ def _print_verification(result: VerificationResult, *, show_diffs: int = 0) -> N
             f"matched={result.gating_matched_count} "
             f"(trim_bars={result.trim_bars}, warmup_bars={result.warmup_bars})\n"
         )
+    qty_line = ""
+    if result.qty_mismatches:
+        qty_suffix = f"; {_format_qty_mismatches(result.qty_mismatches)}"
+        qty_line = (
+            f"  Qty mismatches:        {len(result.qty_mismatches):8d}   "
+            f"({check(result.qty_ok)}{qty_suffix})\n"
+        )
     print(
         f"{result.rel}\n"
         f"  Profile:       {result.profile}\n"
@@ -1718,6 +2122,7 @@ def _print_verification(result: VerificationResult, *, show_diffs: int = 0) -> N
         f"  Exit-price  p90 delta: {result.exit_p90   * 100:8.4f}%  ({check(result.exit_ok)})\n"
         f"  PnL         p90 delta: {result.pnl_p90    * 100:8.4f}%  ({check(result.pnl_ok)})\n"
         f"  Coverage:              {result.coverage * 100:8.1f}%  ({check(result.coverage_ok)}; unmatched={result.unmatched_total} of {result.coverage_tv_count} TV)\n"
+        f"{qty_line}"
         f"  -- report-only (not gated; MAE/MFE are intrabar-path-limited) --\n"
         f"  Entry/Exit  p99 delta:  {percentile(result.entry_deltas,0.99)*100:.4f}% / {percentile(result.exit_deltas,0.99)*100:.4f}%\n"
         f"  Entry/Exit/PnL p100:   {result.entry_p100*100:.4f}% / {result.exit_p100*100:.4f}% / {result.pnl_p100*100:.4f}%\n"
@@ -1759,6 +2164,8 @@ def verify_one(strategy_dir: Path, *, verbose: bool = True, show_diffs: int = 0)
     result = analyze_strategy(strategy_dir)
     if verbose:
         _print_verification(result, show_diffs=show_diffs)
+    elif result.label in {"NOT COMPARED", "FAIL"}:
+        print(f"{result.rel} {result.label}: {result.notes}")
     return result.label
 
 
