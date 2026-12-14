@@ -74,7 +74,7 @@ jobs:
           retention-days: 90
       - name: Mint a separate hub-only signal token
         id: hub
-        if: always() && steps.receipt.outcome == 'success'
+        if: always() && github.event_name != 'schedule' && steps.receipt.outcome == 'success'
         uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.PINEFORGE_APP_ID }}
@@ -83,7 +83,7 @@ jobs:
           repositories: pineforge-release
           permission-contents: write
       - name: Wake the hub after successful artifact upload
-        if: always() && steps.receipt.outcome == 'success' && steps.hub.outcome == 'success'
+        if: always() && github.event_name != 'schedule' && steps.receipt.outcome == 'success' && steps.hub.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.hub.outputs.token }}
         run: node scripts/release-receipt.mjs signal
