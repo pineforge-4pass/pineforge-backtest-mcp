@@ -30,6 +30,8 @@ jobs:
   gates:
     if: inputs.action != 'restore'
     uses: ./.github/workflows/test.yml
+    secrets:
+      PINEFORGE_CORPUS_READ_KEY: ${{ secrets.PINEFORGE_CORPUS_READ_KEY }}
 
   prepare:
     needs: gates

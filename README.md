@@ -167,7 +167,7 @@ claude mcp add pineforge-backtest \
 
 **Graded release 2.0.0 — dated measured scoreboard.** The 2026-12-25 registry baseline `pineforge-parity-baseline-20261225-release-tag-35a6e3c9` records **11,080 graded probes on 11 markets, all 11,080 excellent, and 0 recorded engine errors**, with 18 further probes excluded as TradingView-side anomalies. Its pair is engine `442bd7608f2921b8138213ea15e5c9d03843e359` / codegen `a58dc62326cd85cdced83403c2f937473701af70`; its snapshot SHA-256 is `35a6e3c9cefe812b5d609ac0900137786162b28d56e7b0c4c85207b5e834adb7`. The source is `releases["2.0.0"].scoreboard` in the release hub's [facts](https://github.com/pineforge-4pass/pineforge-release/blob/v2.0.0/facts/facts.json). These are recorded grading outcomes for that population and date, not a promise that every script succeeds.
 
-Anyone can reproduce the part of it that is the open corpus [`pineforge-corpus`](https://github.com/pineforge-4pass/pineforge-corpus). *Excellent* and the tiers below it are defined [further down](#check_tradingview_parity--grade-your-tradingview-results).
+*Excellent* and the tiers below it are defined [further down](#check_tradingview_parity--grade-your-tradingview-results).
 
 **A PineScript backtest is computed external data, not stable knowledge** — it depends on the user's strategy source and their OHLCV, and it must be reproducible. That is a tool call, not a recall task.
 
@@ -449,11 +449,10 @@ is not a native-engine parity proof.
 
 The harness CLI prints the engine failure code, but the parity tool does not yet return that code.
 
-**Checked against the open [`pineforge-corpus`](https://github.com/pineforge-4pass/pineforge-corpus)**
-at `11ef0350`, the commit engine v2.0.0 pins, on release 2.0.1 (2026-12-25): called over
-stdio with only the inputs below, the tool returns the published tier, *excellent*, for all
-283 of its 312 strategies that these inputs can express. Every release repeats this for a
-stratified sample of 30.
+**Checked against 312 strategies with TradingView's own trade lists**, on release 2.0.1
+(2026-12-25): called over stdio with only the inputs below, the tool returns the recorded
+tier, *excellent*, for all 283 of them that these inputs can express. Every release repeats
+this for a stratified sample of 30.
 
 ```jsonc
 {

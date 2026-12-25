@@ -3,7 +3,12 @@ name: Test
 on:
   pull_request:
   workflow_call:
+    secrets:
+      PINEFORGE_CORPUS_READ_KEY:
+        required: true
 
+# PINEFORGE_CORPUS_READ_KEY reads one repository, pineforge-corpus, and writes nowhere. The two
+# runtime jobs below take their strategies and prices from there.
 permissions:
   contents: read
   actions: read
@@ -101,6 +106,7 @@ jobs:
           ref: 11ef0350f60a27245f400b669a6edb329a1dfca6
           path: .release-ci/corpus
           lfs: true
+          ssh-key: ${{ secrets.PINEFORGE_CORPUS_READ_KEY }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -161,6 +167,7 @@ jobs:
           ref: 11ef0350f60a27245f400b669a6edb329a1dfca6
           path: .release-ci/corpus
           lfs: true
+          ssh-key: ${{ secrets.PINEFORGE_CORPUS_READ_KEY }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
