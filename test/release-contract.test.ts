@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 // @ts-ignore JavaScript workflow helpers are tested directly by CI.
-import { validateReady, verifyManifest, normalizedVersion, sha256, readLock } from "../scripts/release-contract.mjs";
+import { validateReady, verifyManifest, normalizedVersion, parityPayload, sha256, readLock } from "../scripts/release-contract.mjs";
 // @ts-ignore JavaScript workflow helper.
-import { decision, marker } from "../scripts/release-consumer.mjs";
+import { allowedFiles, checkReleaseFiles, decision, droppedFiles, marker } from "../scripts/release-consumer.mjs";
 import { DEFAULT_IMAGE, DockerRunner } from "../src/engine.js";
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/release/release-ready-v1.json", import.meta.url), "utf8"));
 const manifest = readFileSync(new URL("./fixtures/release/manifest-v1.json", import.meta.url));
@@ -53,6 +53,43 @@ test("pre-cutoff HPO must be explicitly null", () => {
   p.facts.release_key = "1.5.1"; p.versions.hpo = null;
   assert.doesNotThrow(() => validateReady(p));
   delete p.versions.hpo; assert.throws(() => validateReady(p));
+});
+
+// A release's own number goes with its optimizer; the engine and the converter share theirs, and the facts are filed under it.
+function numbered(release: string, engine: string) {
+  const p = clone();
+  p.release_version = release; p.prerelease = release.includes("-");
+  Object.assign(p.versions.engine, { version: engine, tag: `v${engine}` });
+  Object.assign(p.versions.codegen, { version: engine, pypi_version: engine, npm_version: engine });
+  Object.assign(p.versions.hpo, { version: release, package_version: release, tag: `v${release}` });
+  p.facts.release_key = engine;
+  return p;
+}
+
+test("a release may stand on an engine of the same X.Y that is not newer than it, and on no other", () => {
+  assert.equal(validateReady(numbered("1.6.1", "1.6.0")).versions.engine.version, "1.6.0");
+  assert.doesNotThrow(() => validateReady(numbered("1.6.3", "1.6.3")));
+  assert.doesNotThrow(() => validateReady(numbered("1.6.0-rc.1", "1.6.0-rc.1")));
+  for (const [release, engine] of [["1.7.0", "1.6.0"], ["1.6.0", "0.6.0"], ["1.6.0", "1.6.1"], ["1.6.1", "1.6.0-rc.1"],
+    ["1.6.1-rc.1", "1.6.0"], ["1.6.0-rc.2", "1.6.0-rc.1"]] as const) {
+    assert.throws(() => validateReady(numbered(release, engine)), /engine lockstep mismatch/, `${release} on ${engine}`);
+  }
+  const facts = numbered("1.6.1", "1.6.0"); facts.facts.release_key = "1.6.1";
+  assert.throws(() => validateReady(facts), /facts release_key mismatch/);
+  const converter = numbered("1.6.1", "1.6.0"); Object.assign(converter.versions.codegen, { version: "1.6.1", pypi_version: "1.6.1", npm_version: "1.6.1" });
+  assert.throws(() => validateReady(converter), /codegen lockstep mismatch/);
+  const optimizer = numbered("1.6.1", "1.6.0"); Object.assign(optimizer.versions.hpo, { version: "1.6.0", package_version: "1.6.0", tag: "v1.6.0" });
+  assert.throws(() => validateReady(optimizer), /HPO lockstep mismatch/);
+});
+
+// The hub's own 2.0.1 manifest, byte for byte.
+test("the real 2.0.1 passes: a new optimizer on the engine, the converter and the facts of 2.0.0", () => {
+  const bytes = readFileSync(new URL("./fixtures/release/hub-2.0.1-release-manifest.json", import.meta.url)), sum = sha256(bytes);
+  const p = { ...JSON.parse(bytes.toString()), event_id: `sha256:${sum}`, manifest: { asset: "release-manifest.json", sha256: sum } };
+  const { release_version, versions, facts } = validateReady(p);
+  assert.deepEqual([release_version, versions.engine.version, versions.codegen.version, versions.hpo.version, facts.release_key],
+    ["2.0.1", "2.0.0", "2.0.0", "2.0.1", "2.0.0"]);
+  assert.equal(verifyManifest(p, bytes).release_version, "2.0.1");
 });
 
 test("replays reuse identity, immutable conflicts fail and newer desired PRs supersede older ones", () => {
@@ -208,16 +245,36 @@ refused("a null sums_sha256", "malformed engine parity sums_sha256", (e) => { e.
 for (const name of PAYLOAD_NAMES) for (const [label, spell] of spellings) {
   refused(`${label} payload digest of ${name}`, `malformed engine parity payload digest ${name}`, (e) => { e.parity.payload_sha256[name] = spell(e.parity.payload_sha256[name]); });
 }
-for (const name of PAYLOAD_NAMES) {
-  refused(`payload without ${name}`, "engine parity payload: unexpected/missing fields", (e) => { delete e.parity.payload_sha256[name]; bind(e.parity); });
+// The engine says which files it ships. Its two hashes bind the names too, so a list is good exactly when they were made over it.
+for (const [label, names] of [
+  ["five files", PAYLOAD_NAMES.filter((name) => name !== "pf_release_run.py")],
+  ["six files", PAYLOAD_NAMES],
+  ["seven files", [...PAYLOAD_NAMES, "program_route.py"]],
+] as Array<[string, string[]]>) {
+  test(`a payload of ${label} passes when the bindings were made over it`, () => {
+    const p = hubPayload(), { parity } = p.versions.engine;
+    parity.payload_sha256 = Object.fromEntries(names.map((name) => [name, digestOf(name)]));
+    bind(parity);
+    assert.deepEqual(parityPayload(validateReady(p).versions.engine), [...names].sort());
+  });
 }
-refused("payload with an added file", "engine parity payload: unexpected/missing fields", (e) => { e.parity.payload_sha256["added_tool.py"] = digestOf("added"); bind(e.parity); });
-refused("payload with a renamed file", "engine parity payload: unexpected/missing fields", (e) => {
+for (const name of PAYLOAD_NAMES) {
+  refused(`payload without ${name}, taken out after the bindings were made`, "engine parity descriptor hash mismatch", (e) => { delete e.parity.payload_sha256[name]; });
+}
+refused("payload with a file added after the bindings were made", "engine parity descriptor hash mismatch", (e) => { e.parity.payload_sha256["added_tool.py"] = digestOf("added"); });
+refused("payload with a file renamed after the bindings were made", "engine parity descriptor hash mismatch", (e) => {
   const name = PAYLOAD_NAMES[0] as string;
   e.parity.payload_sha256[name.toUpperCase()] = e.parity.payload_sha256[name];
   delete e.parity.payload_sha256[name];
-  bind(e.parity);
 });
+refused("a payload of no files", "engine parity payload: no files", (e) => { e.parity.payload_sha256 = {}; bind(e.parity); });
+// Each name becomes a file of parity/vendor beside the generated SHA256SUMS, and a part of a URL.
+for (const name of ["", ".hidden.py", "-tool.py", "..", "a..b", "../pf_parity.py", "sub/tool.py", "sub\\tool.py", "tool py", "tool.py\n", "SHA256SUMS", "PARITY-MANIFEST.json", "PARITY-SHA256SUMS"]) {
+  refused(`a payload file named ${JSON.stringify(name)}`, `engine parity payload: not a plain file name ${JSON.stringify(name)}`, (e) => {
+    e.parity.payload_sha256[name] = digestOf("added");
+    bind(e.parity);
+  });
+}
 for (const [label, value] of [["null", null], ["an array", []], ["a string", "digests"]] as Array<[string, unknown]>) {
   refused(`parity given as ${label}`, "engine parity: expected object", (e) => { e.parity = value; });
   refused(`payload_sha256 given as ${label}`, "engine parity payload: expected object", (e) => { e.parity.payload_sha256 = value; });
@@ -259,11 +316,32 @@ refused("a sums hash that omits the descriptor line", "engine parity sums hash m
   e.parity.sums_sha256 = digestOf(lines(e.parity, PAYLOAD_NAMES));
 });
 
+// A release's request may touch what its update writes, and take away the parity files that main's release shipped and this one does not.
+test("a release request holds its own files and the removal of dropped parity files, nothing else", () => {
+  const main = hubPayload(), next = hubPayload(), payload = next.versions.engine.parity.payload_sha256;
+  payload["program_route.py"] = digestOf("added");
+  delete payload["pf_release_run.py"];
+  assert.deepEqual(droppedFiles(main, next), ["parity/vendor/pf_release_run.py"]);
+  assert.deepEqual(droppedFiles(main, main), []);
+  assert.ok(allowedFiles(next).includes("parity/vendor/program_route.py") && !allowedFiles(main).includes("parity/vendor/program_route.py"));
+  assert.deepEqual(allowedFiles({ release_version: "1.5.0" }), ["VERSION", "package.json", "package-lock.json", "server.json", "release-lock.json", "release-manifest.json"]);
+  const all = [...allowedFiles(next).map((filename: string) => ({ filename, status: "modified" })), { filename: "parity/vendor/pf_release_run.py", status: "removed" }];
+  assert.doesNotThrow(() => checkReleaseFiles(all, next, main));
+  for (const [filename, status, error] of [
+    ["src/index.ts", "modified", "unexpected PR file src/index.ts"],
+    ["parity/vendor/pf_release_run.py", "modified", "unexpected PR file parity/vendor/pf_release_run.py"],
+    ["parity/vendor/verify_corpus.py", "removed", "unexpected removed PR file parity/vendor/verify_corpus.py"],
+    ["VERSION", "removed", "unexpected removed PR file VERSION"],
+    ["README.md", "removed", "unexpected removed PR file README.md"],
+  ] as const) refusesWith(() => checkReleaseFiles([{ filename, status }], next, main), error);
+  for (const files of [[], [...all, all[0]!]]) refusesWith(() => checkReleaseFiles(files, next, main), "unexpected number of PR files");
+});
+
 // Nothing else about the engine object loosens.
 refused("an extra field beside parity in the engine object", "engine: unexpected/missing fields", (e) => { e.extra = "x"; });
 refused("an engine object without its tag", "engine: unexpected/missing fields", (e) => { delete e.tag; });
 refused("an engine tag that is not v<version>", "engine tag mismatch", (e) => { e.tag = "v1.12.1"; });
-refused("an engine version that is not the release", "engine lockstep mismatch", (e) => { e.version = "1.12.1"; e.tag = "v1.12.1"; });
+refused("an engine version that is not the facts' own", "facts release_key mismatch", (e) => { e.version = "1.12.1"; e.tag = "v1.12.1"; });
 
 test("an unknown engine field is refused below 1.11.0 as well", () => {
   const p = clone();

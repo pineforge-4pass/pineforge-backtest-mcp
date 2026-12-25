@@ -1,15 +1,18 @@
 // Release receiver input: immutable engine scripts, checked against the hub's
 // byte-verified manifest. No vendor writes until the entire input is verified.
-import { readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PARITY_PAYLOAD, sha256, validateReady, verifyManifest } from "./release-contract.mjs";
+import { parityPayload, sha256, validateReady, verifyManifest } from "./release-contract.mjs";
 import { compareVersions } from "./release-version.mjs";
 
-export const PARITY_FILES = [
-  ...PARITY_PAYLOAD.map((name) => `parity/vendor/${name}`),
+/** The parity files that an update to this release writes. */
+export const parityFiles = (lock) => lock.versions?.engine?.parity ? [
+  ...parityPayload(lock.versions.engine).map((name) => `parity/vendor/${name}`),
   "parity/vendor/SHA256SUMS", "parity/pf_parity.py", "parity/README.md",
-];
+] : [];
+// parity/pf_parity.py loads these two by name; a payload without them cannot grade.
+const DRIVER_NEEDS = ["run_strategy.py", "verify_corpus.py"];
 const fail = (code, detail) => { throw new Error(`${code}: ${detail}`); };
 function identity(lock, manifest) {
   try {
@@ -21,7 +24,10 @@ function identity(lock, manifest) {
   }
   // Historical events predate the payload contract. Modern events cannot take
   // this branch: validateReady requires their complete parity identity.
-  return compareVersions(lock.release_version, "1.11.0") < 0 ? null : lock.versions.engine;
+  if (compareVersions(lock.release_version, "1.11.0") < 0) return null;
+  const engine = lock.versions.engine;
+  for (const name of DRIVER_NEEDS) if (!parityPayload(engine).includes(name)) fail("PARITY_PAYLOAD_MISSING", name);
+  return engine;
 }
 function verifyBytes(name, bytes, expected) {
   if (bytes === undefined || bytes === null) fail("PARITY_PAYLOAD_MISSING", name);
@@ -44,7 +50,7 @@ export async function prepareParityUpdate(lock, manifest, fetchBytes = async (ur
   const engine = identity(lock, manifest);
   if (!engine) return null;
   const files = {};
-  for (const name of PARITY_PAYLOAD) {
+  for (const name of parityPayload(engine)) {
     const url = `https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/${engine.commit}/scripts/${name}`;
     let bytes;
     try { bytes = await fetchBytes(url, name); }
@@ -59,7 +65,14 @@ export async function prepareParityUpdate(lock, manifest, fetchBytes = async (ur
 }
 function sumsText(engine) {
   return `# pineforge-engine ${engine.tag} commit ${engine.commit}; scripts/ payload verified against release-manifest.json\n` +
-    PARITY_PAYLOAD.map((name) => `${engine.parity.payload_sha256[name]}  ${name}\n`).join("");
+    parityPayload(engine).map((name) => `${engine.parity.payload_sha256[name]}  ${name}\n`).join("");
+}
+/** The files that the installed release brought and this one no longer names, read from the list the last update wrote. */
+function dropped(engine, root) {
+  const list = join(root, "parity/vendor/SHA256SUMS");
+  if (!existsSync(list)) return [];
+  const names = [...readFileSync(list, "utf8").matchAll(/^[0-9a-f]{64} {2}([A-Za-z0-9_][A-Za-z0-9_.-]*)$/gm)].map((line) => line[1]);
+  return names.filter((name) => !parityPayload(engine).includes(name));
 }
 function driverProvenance(engine) {
   return [
@@ -204,7 +217,8 @@ export function installParityUpdate(plan, root = ".") {
   if (!plan) return;
   if (!Buffer.isBuffer(plan.manifest)) fail("PARITY_MANIFEST_INVALID", "release manifest bytes are required");
   const engine = identity(plan.lock, plan.manifest);
-  for (const name of PARITY_PAYLOAD) verifyBytes(name, plan.files[name], engine.parity.payload_sha256[name]);
+  const names = parityPayload(engine);
+  for (const name of names) verifyBytes(name, plan.files[name], engine.parity.payload_sha256[name]);
   // Prepare generated provenance before writing even the first vendor byte.
   const driverPath = join(root, "parity/pf_parity.py");
   let driver = readProvenance(root, "parity/pf_parity.py");
@@ -218,7 +232,8 @@ export function installParityUpdate(plan, root = ".") {
   readmeSource(readme);
   const updatedReadme = readme.replace(readmePattern, readmeProvenance(plan.lock, engine));
   mkdirSync(join(root, "parity/vendor"), { recursive: true });
-  for (const name of PARITY_PAYLOAD) writeFileSync(join(root, "parity/vendor", name), plan.files[name]);
+  for (const name of dropped(engine, root)) rmSync(join(root, "parity/vendor", name), { force: true });
+  for (const name of names) writeFileSync(join(root, "parity/vendor", name), plan.files[name]);
   writeFileSync(join(root, "parity/vendor/SHA256SUMS"), sumsText(engine));
   writeFileSync(driverPath, driver);
   writeFileSync(readmePath, updatedReadme);
@@ -226,9 +241,9 @@ export function installParityUpdate(plan, root = ".") {
 export function verifyParityVendor(lock, root = ".") {
   const engine = identity(lock);
   if (!engine) return;
-  // Driver/README provenance lives outside vendor; only these seven regular
-  // files belong inside it. Reject directories and symlinks as well as extras.
-  const expected = [...PARITY_PAYLOAD, "SHA256SUMS"];
+  // Driver/README provenance lives outside vendor; only the release's own files
+  // and their sums belong inside it. Reject directories and symlinks as well as extras.
+  const names = parityPayload(engine), expected = [...names, "SHA256SUMS"];
   let entries;
   try { entries = readdirSync(join(root, "parity/vendor"), { withFileTypes: true }); }
   catch { fail("PARITY_INVENTORY_INVALID", "cannot read parity/vendor"); }
@@ -243,7 +258,7 @@ export function verifyParityVendor(lock, root = ".") {
   try { sums = readFileSync(join(root, "parity/vendor/SHA256SUMS"), "utf8"); }
   catch { fail("PARITY_PAYLOAD_MISSING", "SHA256SUMS"); }
   if (sums !== sumsText(engine)) fail("PARITY_MANIFEST_SUMS_MISMATCH", "local SHA256SUMS disagrees with release manifest");
-  for (const name of PARITY_PAYLOAD) {
+  for (const name of names) {
     let bytes;
     try { bytes = readFileSync(join(root, "parity/vendor", name)); }
     catch { fail("PARITY_PAYLOAD_MISSING", name); }
@@ -272,7 +287,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     } catch (error) { fail("PARITY_MANIFEST_INVALID", error.message); }
     if (process.argv[2] === "update") {
       const plan = await prepareParityUpdate(lock, manifest);
-      if (!plan) fail("PARITY_MANIFEST_INVALID", "pinned release predates the six-file payload contract");
+      if (!plan) fail("PARITY_MANIFEST_INVALID", "pinned release predates the parity payload contract");
       installParityUpdate(plan);
     } else if (process.argv[2] !== "verify") throw new Error("expected update or verify");
     verifyParityVendor(lock);

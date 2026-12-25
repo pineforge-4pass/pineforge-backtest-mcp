@@ -443,12 +443,12 @@ the top 10 in `top_results`, `results_truncated` and `report_path`.
 Give it a Pine v6 script and TradingView's own Strategy Tester export for it. It
 runs the script on the same market and window and grades the two trade lists
 trade by trade with the engine's vendored `scripts/verify_corpus.py`.
-Release updates with an engine parity identity fetch the six-file payload from
-the pinned engine commit and verify every file against the release manifest's
-`engine.parity.payload_sha256` before replacing any vendor byte. Missing files,
+Release updates with an engine parity identity fetch the files that the release
+manifest's `engine.parity.payload_sha256` names from the pinned engine commit and
+verify every one against it before replacing any vendor byte. Missing files,
 failed fetches, malformed manifests and digest disagreements fail closed.
 The offline driver continues to use the local grader, harness and feed derivation;
-all six release files are recorded in `parity/vendor/SHA256SUMS` after refresh.
+all the release's files are recorded in `parity/vendor/SHA256SUMS` after refresh.
 See [the source statement and update contract](parity/README.md#vendored-files)
 for this checkout's installed state and refresh status. Payload identity alone
 is not a native-engine parity proof.
