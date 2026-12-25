@@ -82,7 +82,10 @@ test("a magnifier-declaring corpus probe fetches chart and 1-minute bars from Bi
   const variants: Array<[string, string]> = [
     ["ordinary title", String(request.pine)],
     ["multiline triple-quoted title", String(request.pine).replace(title, '"""PF barstate-magnifier probe 01a\nisconfirmed ON"""')],
+    // Set through a constant: the text does not show it, the compiled strategy says it.
+    ["a constant that is true", String(request.pine).replace("use_bar_magnifier=true", "use_bar_magnifier=fine").replace(/^strategy\(/m, "fine = true\nstrategy(")],
   ];
+  assert.ok(variants[2]![1].includes("fine = true\nstrategy(") && variants[2]![1].includes("use_bar_magnifier=fine"));
   const client = await connect();
   try {
     const tiers: unknown[] = [];
@@ -97,7 +100,7 @@ test("a magnifier-declaring corpus probe fetches chart and 1-minute bars from Bi
       console.log(`LIVE ${p.slug} (${label}, first 5 complete trades): tier ${out.data?.tier}, matched ${out.data?.matched}; ` +
         `${out.data?.bars_source}; magnifier ${out.data?.magnifier_bars_source}; ${harnessLog(out.data)}`);
     }
-    assert.deepEqual(tiers[1], tiers[0]);
+    assert.deepEqual(tiers, [tiers[0], tiers[0], tiers[0]]);
   } finally {
     await client.close();
   }

@@ -27,6 +27,7 @@ import {
   declaresMagnifier,
   magnifiesChart,
   exportSpan,
+  magnifierNotRun,
   magnifierWindow,
   formatParityResult,
   formatWall,
@@ -369,13 +370,13 @@ export async function checkParity(
     // the harness then runs without it, so no 1-minute feed is fetched or budgeted.
     // Only chart timeframes the harness magnifies (coarser than 1 minute, at most 1 day) need the feed.
     const chartTf = String(s.runtime.script_tf || s.timeframe);
-    if (!magnifier && bars.fetched && s.runtime.bar_magnifier !== false && magnifiesChart(chartTf) &&
-        declaresMagnifier(args.pine)) {
-      const duration = timeframeMs(chartTf);
-      const window = magnifierWindow(bars.fetched.firstOpenMs, bars.fetched.lastOpenMs, duration);
+    const chart = bars.fetched;
+    const mayMagnify = !magnifier && s.runtime.bar_magnifier !== false && magnifiesChart(chartTf);
+    const fetchMinutes = async (feed: NonNullable<Bars["fetched"]>): Promise<Bars> => {
+      const window = magnifierWindow(feed.firstOpenMs, feed.lastOpenMs, timeframeMs(chartTf));
       const need = Math.floor((window.endMs - window.startMs) / 60_000) + 1;
-      if (bars.fetched.bars + need > MAX_FETCH_BARS) {
-        throw noBars(`The range needs ${bars.fetched.bars} chart bars plus ${need} 1-minute magnifier bars; ` +
+      if (feed.bars + need > MAX_FETCH_BARS) {
+        throw noBars(`The range needs ${feed.bars} chart bars plus ${need} 1-minute magnifier bars; ` +
           `the Binance fetch limit is ${MAX_FETCH_BARS} bars in total. Shorten the range or pass both feeds.`);
       }
       const t = parseTicker(s.symbol!);
@@ -388,9 +389,10 @@ export async function checkParity(
       }
       const path = join(work, "magnifier_ohlcv.csv");
       await writeBars(path, fine.csv, docker);
-      magnifier = { path, source: `Binance ${market === "spot" ? "spot" : "USDT-M perpetual"} ${t.symbol} 1m klines ` +
+      return { path, source: `Binance ${market === "spot" ? "spot" : "USDT-M perpetual"} ${t.symbol} 1m klines ` +
         `(${fine.bars} bars, fetched from the public API)` };
-    }
+    };
+    if (chart && mayMagnify && declaresMagnifier(args.pine)) magnifier = await fetchMinutes(chart);
     const instrument = await parityInstrument(args, s.symbol, bars.origin, deps, bars.snapshot);
     const request: Record<string, unknown> = {
       pine: args.pine,
@@ -405,7 +407,15 @@ export async function checkParity(
       max_mismatches: args.max_mismatches ?? 10,
       ...(instrument ? { instrument: coreInstrument(instrument.instrument) } : {}),
     };
-    const response = await runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier?.path });
+    let response = await runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier?.path });
+    // The text shows only `use_bar_magnifier = true` itself. A script that sets it another way, with a constant for
+    // example, declares it all the same, and the compiled strategy says so: then its minute bars are brought and it
+    // runs once more, so that the grade never depends on how the setting is written.
+    const harnessLog = (response.window as { harness_log?: unknown } | undefined)?.harness_log;
+    if (chart && mayMagnify && !magnifier && magnifierNotRun(harnessLog) !== null) {
+      magnifier = await fetchMinutes(chart);
+      response = await runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier.path });
+    }
     notes.push(`Bars: ${bars.source}.`);
     if (instrument) notes.push(`Instrument: ${describeInstrument(instrument.instrument)}`);
     if (magnifier) notes.push(`Magnifier bars: ${magnifier.source}.`);
@@ -450,6 +460,14 @@ export async function parityToolResult(runner: EngineRunner, args: ParityToolArg
       : { ok: false, error: "internal", message: e instanceof Error ? e.message : String(e) };
   }
   const text = formatParityResult(response, { retention: RETENTION_LOCAL, notes });
+  // The text has a sentence of its own for a script that declares the magnifier and ran without one. Whoever reads the
+  // JSON finds it in the list of warnings, with the harness's reason.
+  const notRun = magnifierNotRun((response.window as { harness_log?: unknown } | undefined)?.harness_log);
+  if (notRun !== null) {
+    response.warnings = [...(Array.isArray(response.warnings) ? response.warnings : []),
+      `The script declares the bar magnifier (use_bar_magnifier = true), but this run had none (${notRun}); ` +
+        "fills inside bars may differ from TradingView's."];
+  }
   return {
     content: [
       { type: "text" as const, text },
