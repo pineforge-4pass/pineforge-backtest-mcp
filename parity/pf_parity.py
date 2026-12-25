@@ -38,8 +38,8 @@ sys.path.insert(0, str(VENDOR))
 import verify_corpus as vc  # noqa: E402
 from run_strategy import _VALIDATION_META_KEYS  # noqa: E402
 
-GRADER_SHA256 = "15e96daad63d12e12a6f7f953741942a7949617858ef27e5dd8a2833b92c2830"
-GRADER_SOURCE = "pineforge-engine v1.16.0 commit 3c492b1139e4f709e3f23d7ad69842650038997f scripts/verify_corpus.py"
+GRADER_SHA256 = "f10f4f3cb0015313c19459e6e05be7c85cedb00bdba81c830cce888d26e9f276"
+GRADER_SOURCE = "pineforge-engine v2.0.0 commit 442bd7608f2921b8138213ea15e5c9d03843e359 scripts/verify_corpus.py"
 
 PREFIX = Path(os.environ.get("PINEFORGE_PREFIX", "/opt/pineforge"))
 DEFAULT_TIMEOUT_MS = 600_000
