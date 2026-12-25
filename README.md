@@ -547,7 +547,7 @@ entry within one hour and an entry price within 0.15 %. If most matched trades s
 same non-zero offset, or another timezone matches clearly more trades, the result says
 so; the tier stays the one under the timezone you gave.
 
-**Tiers**, as `verify_corpus.py` of v2.0.0 grades them. Count Δ is the trades that only one
+**Tiers**, as `verify_corpus.py` of v2.1.0 grades them. Count Δ is the trades that only one
 side has, over the longer list; the p90 values are 90th percentiles over matched trades;
 coverage is matched trades over all closed TradingView trades. A trade of another size
 (more than half a lot apart) counts like a missing one, in count Δ and in coverage. Prices
@@ -555,16 +555,19 @@ are judged in ticks, and a profit in what a tick is worth for the trade's size.
 
 | tier | rule |
 |---|---|
-| excellent | no trade on one side only and none of another size; entry price, exit price and P&L p90 at most half a tick; where TradingView shows several entries at one time and price, PineForge has as many |
+| excellent | the same trades on the same bars, with the same side, the same entry and exit price and the same size, none missing and none extra; each profit to half a cent; where TradingView shows several entries at one time and price, PineForge has as many |
 | strong | coverage ≥ 95 %; count Δ < 6 %; entry price p90 at most 5 ticks; exit price p90 at most 25 ticks; P&L p90 at most 50 ticks |
 | moderate | coverage ≥ 75 % and at least 90 % of TradingView's trades matched |
 | weak | at least one trade matched |
 | minimal | no trade matched |
 
+The check `every trade` says how many trades differ and names the first of them. With an engine
+before 2.1.0 there is no such check: for excellent no trade could be missing, extra or of another
+size, but the prices and the profit had to agree in nine trades out of ten only, to half a tick.
+
 Where the lot size, the tick size or the point value is not known, sizes have to be equal and
-prices and profits are judged as shares: < 0.01 %, < 0.01 % and < 1 % for excellent, < 0.1 %,
-< 0.5 % and < 100 % for strong. Each result names the rule it used, check by check.
-Method: <https://pineforge.dev/en/methodology/>.
+prices and profits are judged as shares: < 0.1 %, < 0.5 % and < 100 % for strong. Each result names
+the rule it used, check by check. Method: <https://pineforge.dev/en/methodology/>.
 
 **Retention.** Everything runs on your machine; market data is fetched from Binance
 only when you do not pass bars. The script and the trade list, and bars that had to
