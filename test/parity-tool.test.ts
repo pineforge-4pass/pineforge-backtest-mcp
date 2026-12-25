@@ -5,7 +5,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { EngineRunner, ParityCall } from "../src/engine.js";
-import { parityToolResult, type ParityDeps } from "../src/parity-tool.js";
+import { parityToolResult, releaseWarning, type ParityDeps } from "../src/parity-tool.js";
 import { reportXlsx, SAMPLE_PROPERTIES } from "./fixtures/parity/xlsx.js";
 
 const CSV = readFileSync(new URL("./fixtures/parity/tv_trades.csv", import.meta.url), "utf8");
@@ -275,23 +275,27 @@ test("a declaring script on a chart the harness does not magnify (1 minute, week
   }
 });
 
-test("a run on an engine or codegen other than 2.0.0 carries a warning; 2.0.0 does not", async () => {
+test("a server on its own release never warns, whatever that release's number is; on another engine or codegen it does", async () => {
+  const { versions, image } = JSON.parse(readFileSync(new URL("../release-lock.json", import.meta.url), "utf8"));
+  const own: string = versions.engine.version;
+  assert.equal(own, versions.codegen.version, "the converter shares the engine's number");
+  assert.equal(releaseWarning({ engine: `v${own}`, codegen: own }), null, "the pinned release");
+  assert.equal(releaseWarning({ engine: "9.8.7", codegen: "9.8.7" }, "9.8.7"), null, "any later one, once it is pinned");
   const path = await barsFile("timestamp,open,high,low,close,volume\n1743379200000,1,1,1,1,1\n");
   const run = async (versions: Record<string, string>) => {
     const r = fakeRunner();
     const runner = { ...r, parity: async (call: ParityCall) => ({ ...(await r.parity(call)), versions }) } as EngineRunner;
     return parityToolResult(runner, { ...base, ohlcv_csv_path: path }, deps);
   };
-  const same = await run({ engine: "2.0.0", codegen: "2.0.0" });
-  assert.doesNotMatch(same.content[0]!.text, /not 2\.0\.0/);
+  const same = await run({ engine: own, codegen: own });
+  assert.doesNotMatch(same.content[0]!.text, /This check ran on/);
   assert.deepEqual(same.structuredContent.warnings, []);
-  const previous = await run({ engine: "1.16.0", codegen: "1.16.0" });
-  assert.match(String((previous.structuredContent.warnings as string[])[0]), /^This check ran on engine 1\.16\.0 and codegen 1\.16\.0, not 2\.0\.0/);
-  const newer = await run({ engine: "2.1.0", codegen: "v2.0.0" });
-  assert.match(String((newer.structuredContent.warnings as string[])[0]), /^This check ran on engine 2\.1\.0 and codegen 2\.0\.0, not 2\.0\.0/);
-  assert.match(newer.content[0]!.text, /Warnings:\n- This check ran on engine 2\.1\.0/);
-  assert.match(newer.content[0]!.text, /pineforge-release:2\.0\.0/);
-  const codegen = await run({ engine: "2.0.0", codegen: "1.16.0" });
-  assert.match(codegen.content[0]!.text, /codegen 1\.16\.0, not 2\.0\.0/);
+  for (const [engine, codegen] of [["1.16.0", "1.16.0"], ["99.0.0", own], [own, "1.16.0"]] as const) {
+    const other = await run({ engine, codegen: `v${codegen}` });
+    const said = `This check ran on engine ${engine} and codegen ${codegen}, not on ${own}, the release this server ships with, so the tier may differ. ` +
+      `Without PINEFORGE_IMAGE the server runs its own release: ${image.repository}@${image.digest}.`;
+    assert.equal((other.structuredContent.warnings as string[])[0], said);
+    assert.ok(other.content[0]!.text.includes(`Warnings:\n- ${said}`));
+  }
 });
 

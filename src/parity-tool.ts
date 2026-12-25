@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import type { EngineRunner, ParamMap, RuntimeArgsLike } from "./engine.js";
 import { copyBindInput, writeBindInput } from "./bind-input.js";
+import { HUB_ENGINE, HUB_IMAGE } from "./release.generated.js";
 import {
   NUMBER_KEYS,
   STRING_KEYS,
@@ -311,21 +312,17 @@ export function coreInstrument(i: Instrument): Record<string, unknown> {
   return out;
 }
 
-// The scoreboard that the tool texts name was measured for this engine/codegen pair. With npm the engine is
-// whatever image PINEFORGE_IMAGE names, so say when it is another release.
-const GRADED_RELEASE = "2.0.0";
-
-export function releaseWarning(versions: unknown): string | null {
+// The server's own release never warns: `own` is its engine's number, which the converter shares. With npm the engine
+// is whatever image PINEFORGE_IMAGE names, so say when it is another one.
+export function releaseWarning(versions: unknown, own = HUB_ENGINE): string | null {
   if (typeof versions !== "object" || versions === null) return null;
   const v = versions as Record<string, unknown>;
   const plain = (x: unknown) => String(x ?? "unknown").replace(/^v/, "");
   const engine = plain(v.engine);
   const codegen = plain(v.codegen);
-  if (engine === GRADED_RELEASE && codegen === GRADED_RELEASE) return null;
-  return `This check ran on engine ${engine} and codegen ${codegen}, not ${GRADED_RELEASE}: the graded-release ` +
-    `scoreboard was measured on the 2026-12-25 baseline for ${GRADED_RELEASE}, so the tier may differ. ` +
-    `To select ${GRADED_RELEASE}, use ` +
-    `ghcr.io/pineforge-4pass/pineforge-release:${GRADED_RELEASE} (PINEFORGE_IMAGE with npm).`;
+  if (engine === own && codegen === own) return null;
+  return `This check ran on engine ${engine} and codegen ${codegen}, not on ${own}, the release this server ships with, ` +
+    `so the tier may differ. Without PINEFORGE_IMAGE the server runs its own release: ${HUB_IMAGE}.`;
 }
 
 /** The core's response for one call; user problems come back as ok:false. */
