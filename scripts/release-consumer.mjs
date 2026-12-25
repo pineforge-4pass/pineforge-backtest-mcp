@@ -10,10 +10,20 @@ import { compareVersions, nextVersion } from "./release-version.mjs";
 import { chooseArtifact } from "./release-artifacts.mjs";
 import { verifyEvidence } from "./release-evidence.mjs";
 import { RECEIPT_POLICY, checkEvidence, servedIdentity, writeReceipt } from "./release-receipt.mjs";
-import { PARITY_FILES, prepareParityUpdate, installParityUpdate } from "./release-parity.mjs";
+import { parityFiles, prepareParityUpdate, installParityUpdate } from "./release-parity.mjs";
 
 export const ALLOWED = ["VERSION", "package.json", "package-lock.json", "server.json", "release-lock.json", "release-manifest.json"];
-const allowedFiles = (lock) => lock.versions?.engine?.parity ? [...ALLOWED, ...PARITY_FILES] : ALLOWED;
+export const allowedFiles = (lock) => [...ALLOWED, ...parityFiles(lock)];
+/** The parity files that `current` brought and `lock` no longer ships: its update takes them away. */
+export const droppedFiles = (current, lock) => parityFiles(current).filter((file) => !allowedFiles(lock).includes(file));
+export function checkReleaseFiles(files, lock, current) {
+  const allowed = allowedFiles(lock), dropped = droppedFiles(current, lock);
+  assert.ok(files.length > 0 && files.length <= allowed.length + dropped.length, "unexpected number of PR files");
+  for (const { filename, status } of files) {
+    if (status === "removed") assert.ok(dropped.includes(filename), `unexpected removed PR file ${filename}`);
+    else assert.ok(allowed.includes(filename), `unexpected PR file ${filename}`);
+  }
+}
 const PREFIX = "bot/pineforge-release/main/";
 let activeLock, priorSnapshot;
 const REPO = process.env.GITHUB_REPOSITORY ?? "pineforge-4pass/pineforge-backtest-mcp";
@@ -173,11 +183,7 @@ function safePR(p, { landed = false } = {}) {
   git("fetch", "origin", p.head.sha);
   assert.equal(git("rev-parse", "FETCH_HEAD"), p.head.sha);
   const lock = lockAt("FETCH_HEAD"); validateReady(lock);
-  if (!landed) {
-    const allowed = allowedFiles(lock);
-    assert.ok(files.length > 0 && files.length <= allowed.length);
-    for (const f of files) { assert.ok(allowed.includes(f.filename), `unexpected PR file ${f.filename}`); assert.notEqual(f.status, "removed"); }
-  }
+  if (!landed) checkReleaseFiles(files, lock, lockAt("origin/main"));
   assert.equal(lock.event_id, m.event_id, "PR marker and committed lock disagree");
   assert.equal(lock.release_version, m.release_version);
   verifyManifest(lock, Buffer.from(execFileSync("git", ["show", "FETCH_HEAD:release-manifest.json"])));
@@ -250,7 +256,7 @@ export async function receive() {
   writeFileSync("release-manifest.json", manifest);
   execFileSync("node", ["scripts/sync-version.mjs"], { stdio: "inherit" });
   if (rerelease) identicalRelease();
-  const allowed = allowedFiles(incoming);
+  const allowed = [...allowedFiles(incoming), ...droppedFiles(current, incoming)];
   git("add", ...allowed);
   for (const f of git("diff", "--cached", "--name-only").split("\n")) assert.ok(allowed.includes(f), `unexpected staged release file ${f}`);
   git("commit", "-m", `chore(release): ${next} on PineForge ${incoming.release_version}`);

@@ -88,20 +88,23 @@ fetches `scripts/<name>` from that immutable engine commit on GitHub. It checks
 each byte against `versions.engine.parity.payload_sha256` in the verified
 release manifest. It never fetches engine main.
 
-The six-file contract is `derive_corpus_feeds.py`, `parity_paths.py`,
-`pf_release_run.py`, `run_parity_jailed.py`, `run_strategy.py`, and
-`verify_corpus.py`. All six must verify before any vendor file is written.
+The manifest says which files there are, each by a plain file name: engines up to
+2.0.0 ship `derive_corpus_feeds.py`, `parity_paths.py`, `pf_release_run.py`,
+`run_parity_jailed.py`, `run_strategy.py`, and `verify_corpus.py`. All of them
+must verify before any vendor file is written, and a file that the new release
+no longer ships is taken away. A release without `run_strategy.py` or
+`verify_corpus.py`, which the driver loads by name, is refused.
 The receiver also generates `vendor/SHA256SUMS`, this source statement, and
 the driver's grader hash/source. The local driver still imports the grader
 and harness from `parity/vendor`; the harness imports the feed derivation.
-The other three files travel with the release payload even though the offline
+The other files travel with the release payload even though the offline
 driver does not directly invoke their entry points.
 
 <!-- parity-source:start -->
 Installed payload: pineforge-engine `v1.16.0`, commit `3c492b1139e4f709e3f23d7ad69842650038997f`, verified against release manifest SHA-256 `4885d8751ded6fe2cd806c4cf07ce9bd105e41b5df530a6e180929b1eb9600f0`.
 <!-- parity-source:end -->
 
-The complete local `vendor` inventory is exactly the six payload files plus
+The complete local `vendor` inventory is exactly the release's payload files plus
 `SHA256SUMS`; extra entries (including directories or symlinks) are rejected.
 The driver and this README remain outside `vendor`. Verification compares the
 installed driver's grader hash/source assignments and the exact README source

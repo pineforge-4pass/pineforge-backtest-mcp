@@ -28,8 +28,8 @@ function bind(lock: any) {
 }
 // Generated transport inputs only. These deliberately change every local byte
 // stream; they are NOT the engine's 1.12.0 payload or native ABI qualification.
-function wire(commit = "a".repeat(40)) {
-  const files: Record<string, Buffer> = Object.fromEntries(names.map((name) => [name,
+function wire(commit = "a".repeat(40), shipped = names) {
+  const files: Record<string, Buffer> = Object.fromEntries(shipped.map((name) => [name,
     existsSync(new URL(`../parity/vendor/${name}`, import.meta.url))
       ? Buffer.concat([bytesOf(`parity/vendor/${name}`), Buffer.from(`\n# transport unit test refresh ${commit}\n`)])
       : Buffer.from(`# transport unit test only: ${name} ${commit}\n`),
@@ -38,13 +38,13 @@ function wire(commit = "a".repeat(40)) {
   lock.versions.engine.commit = commit;
   const p = lock.versions.engine.parity;
   p.engine_commit = lock.versions.engine.commit;
-  p.payload_sha256 = Object.fromEntries(names.map((name) => [name, hash(files[name]!)]));
+  p.payload_sha256 = Object.fromEntries(shipped.map((name) => [name, hash(files[name]!)]));
   p.descriptor_sha256 = hash(canonical({
     schema: p.schema, source_manifest_sha256: p.source_manifest_sha256,
     engine_commit: p.engine_commit, payload_sha256: p.payload_sha256,
   }));
   p.sums_sha256 = hash(`${p.descriptor_sha256}  PARITY-MANIFEST.json\n` +
-    names.map((name) => `${p.payload_sha256[name]}  ${name}\n`).join(""));
+    [...shipped].sort().map((name) => `${p.payload_sha256[name]}  ${name}\n`).join(""));
   lock.manifest = { asset: "release-manifest.json", sha256: "" };
   return { files, lock, manifest: bind(lock) };
 }
@@ -76,9 +76,37 @@ async function prepare(w: ReturnType<typeof wire>) {
     requested.push(url);
     return w.files[name];
   });
-  assert.deepEqual(requested, names.map((name) =>
+  assert.deepEqual(requested, Object.keys(w.lock.versions.engine.parity.payload_sha256).sort().map((name) =>
     `https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/${w.lock.versions.engine.commit}/scripts/${name}`));
   return plan;
+}
+
+test("an update follows the release's own list: a seventh file comes, and what a later release no longer ships goes", async () => {
+  const root = checkout();
+  try {
+    installParityUpdate(await prepare(wire()), root);
+    const seven = wire("b".repeat(40), [...names, "program_route.py"]);
+    installParityUpdate(await prepare(seven), root);
+    verifyParityVendor(seven.lock, root);
+    assert.deepEqual(readFileSync(join(root, "parity/vendor/program_route.py")), seven.files["program_route.py"]);
+    const five = wire("c".repeat(40), names.filter((name) => name !== "pf_release_run.py"));
+    installParityUpdate(await prepare(five), root);
+    verifyParityVendor(five.lock, root);
+    assert.deepEqual(readdirSync(join(root, "parity/vendor")).sort(), ["SHA256SUMS", ...Object.keys(five.files)].sort());
+    // Only what the last update listed is taken away: a stranger stays, and the check refuses it.
+    writeFileSync(join(root, "parity/vendor/stranger.py"), "");
+    installParityUpdate(await prepare(wire()), root);
+    assert.throws(() => verifyParityVendor(wire().lock, root), { message: "PARITY_INVENTORY_INVALID: unexpected entry stranger.py" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+for (const name of ["run_strategy.py", "verify_corpus.py"]) {
+  test(`a release that does not ship ${name} is refused before any fetch: the driver loads it`, async () => {
+    const w = wire(undefined, names.filter((other) => other !== name));
+    let fetched = false;
+    await assert.rejects(() => prepareParityUpdate(w.lock, w.manifest, async () => { fetched = true; return Buffer.alloc(0); }),
+      { message: `PARITY_PAYLOAD_MISSING: ${name}` });
+    assert.equal(fetched, false);
+  });
 }
 
 test("matching six-file input refreshes vendor, provenance and the real driver's local imports", async () => {

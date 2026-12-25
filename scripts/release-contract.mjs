@@ -25,7 +25,11 @@ const keys = (x, expected, label) => {
 // identity; earlier releases keep the historical version/tag/commit fields.
 const PARITY_CAPABILITY_FROM = "1.11.0";
 const PARITY_SCHEMA = "pineforge/parity-descriptor/v1";
-export const PARITY_PAYLOAD = ["derive_corpus_feeds.py", "parity_paths.py", "pf_release_run.py", "run_parity_jailed.py", "run_strategy.py", "verify_corpus.py"];
+// The engine says which files it ships: descriptor_sha256 and sums_sha256 bind the names as well as the bytes. Each one is fetched
+// from the engine's scripts/ and written into parity/vendor, so it has to be a plain file name, and none that is generated.
+export const parityPayload = (engine) => Object.keys(engine.parity.payload_sha256).sort();
+const plainName = (x) => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(x) && !x.includes("..") &&
+  !["PARITY-MANIFEST.json", "PARITY-SHA256SUMS", "SHA256SUMS"].includes(x);
 // Keys sorted at every level, "," and ":" separators, non-ASCII left as it is, one trailing newline.
 const canonicalBytes = (value) => {
   const sorted = (x) => Array.isArray(x) ? x.map(sorted)
@@ -39,14 +43,19 @@ function validateParity(engine) {
   check(hex(engine.commit, 40) && hex(p.engine_commit, 40), "malformed engine parity commit");
   assert.equal(p.engine_commit, engine.commit, "engine parity commit mismatch");
   for (const k of ["source_manifest_sha256", "descriptor_sha256", "sums_sha256"]) check(hex(p[k], 64), `malformed engine parity ${k}`);
-  keys(p.payload_sha256, PARITY_PAYLOAD.join(" "), "engine parity payload");
-  for (const name of PARITY_PAYLOAD) check(hex(p.payload_sha256[name], 64), `malformed engine parity payload digest ${name}`);
+  check(object(p.payload_sha256), "engine parity payload: expected object");
+  const names = parityPayload(engine);
+  check(names.length > 0, "engine parity payload: no files");
+  for (const name of names) {
+    check(plainName(name), `engine parity payload: not a plain file name ${JSON.stringify(name)}`);
+    check(hex(p.payload_sha256[name], 64), `malformed engine parity payload digest ${name}`);
+  }
   const descriptor = sha256(canonicalBytes({
     schema: p.schema, source_manifest_sha256: p.source_manifest_sha256, engine_commit: p.engine_commit, payload_sha256: p.payload_sha256,
   }));
   assert.equal(descriptor, p.descriptor_sha256, "engine parity descriptor hash mismatch");
   // ASCII text: the descriptor line, then one line per payload file in sorted order, two spaces between digest and name.
-  const sums = [`${descriptor}  PARITY-MANIFEST.json\n`, ...[...PARITY_PAYLOAD].sort().map((name) => `${p.payload_sha256[name]}  ${name}\n`)].join("");
+  const sums = [`${descriptor}  PARITY-MANIFEST.json\n`, ...names.map((name) => `${p.payload_sha256[name]}  ${name}\n`)].join("");
   assert.equal(sha256(sums), p.sums_sha256, "engine parity sums hash mismatch");
 }
 export function normalizedVersion(x) {
@@ -79,7 +88,6 @@ export function validateReady(x) {
   keys(x.facts, "commit path sha256 release_key", "facts");
   check(hex(x.facts.commit, 40) && hex(x.facts.sha256, 64), "malformed facts identity");
   assert.equal(x.facts.path, "facts/facts.json", "unexpected facts source path");
-  assert.equal(x.facts.release_key, x.release_version, "facts release_key mismatch");
   keys(x.versions, "engine codegen hpo", "versions");
   const { engine, codegen, hpo } = x.versions;
   const withParity = compareVersions(x.release_version, PARITY_CAPABILITY_FROM) >= 0;
@@ -91,9 +99,15 @@ export function validateReady(x) {
     check(hex(c.commit, 40), "malformed component commit");
   }
   assert.equal(engine.tag, `v${engine.version}`, "engine tag mismatch");
+  // The facts are measured on the engine, so they are filed under its version.
+  assert.equal(x.facts.release_key, engine.version, "facts release_key mismatch");
   if (compareVersions(x.release_version, "1.0.0") >= 0) {
-    assert.equal(engine.version, x.release_version, "engine lockstep mismatch");
     assert.equal(codegen.version, engine.version, "codegen lockstep mismatch");
+    // A later release of the same X.Y may bring a new optimizer on an unchanged engine (2.0.1 on engine 2.0.0).
+    // A prerelease has one number for all of them.
+    const [r, e] = [version(x.release_version), version(engine.version)];
+    check(r.pre || e.pre ? x.release_version === engine.version
+      : r.major === e.major && r.minor === e.minor && r.patch >= e.patch, "engine lockstep mismatch");
   }
   assert.equal(normalizedVersion(codegen.pypi_version), codegen.version, "PyPI version mismatch");
   assert.equal(codegen.npm_version, codegen.version, "npm version mismatch");

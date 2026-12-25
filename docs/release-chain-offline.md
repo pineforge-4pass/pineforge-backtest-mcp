@@ -15,6 +15,11 @@ payload, extra/missing fields, contradictory types/versions, wrong source
 repositories, missing HPO after the cutoff, malformed hashes and circular
 manifest identities.
 
+The engine and codegen share one version, and the facts are filed under it. The
+release and HPO share theirs: the same `X.Y`, and a patch that is not below the
+engine's, because a release may bring a new optimizer on an unchanged engine
+(2.0.1 stands on engine 2.0.0). A prerelease has one version for all of them.
+
 The receiver downloads `release-manifest.json` from the fixed hub repository's
 `v<release_version>` release, hashes its original bytes, and compares the
 manifest's `release_version`, `prerelease`, `hub_commit`, `versions`, `image` and
@@ -34,13 +39,14 @@ bot/pineforge-release/main/<stable|next>/<version>-<manifest12>
 
 The PR changes `VERSION`, `package.json`, `package-lock.json`, `server.json`,
 `release-lock.json` and `release-manifest.json`. From hub release 1.11.0 onward,
-it also refreshes the six engine parity payload files in `parity/vendor`,
-`parity/vendor/SHA256SUMS`, the source statement in `parity/README.md`, and the
-grader hash/source in `parity/pf_parity.py`. The receiver checks every fetched
-byte from the pinned engine commit against the manifest before writing any
-vendor file. The strict PR allowlist includes exactly these additional paths
-for events carrying the validated parity identity. The independent package version
-uses the existing semver/patch-bump rules. The full event identity appears in a
+it also refreshes the engine parity payload files that the manifest names in
+`parity/vendor`, `parity/vendor/SHA256SUMS`, the source statement in
+`parity/README.md`, and the grader hash/source in `parity/pf_parity.py`, and
+removes the payload files that this release no longer ships. The receiver checks
+every fetched byte from the pinned engine commit against the manifest before
+writing any vendor file. The strict PR allowlist includes exactly these
+additional paths for events carrying the validated parity identity. The
+independent package version uses the existing semver/patch-bump rules. The full event identity appears in a
 machine-readable PR marker. The App pushes only this branch. Duplicate desired
 or applied events create no new PR or publication. Older events are superseded;
 a newer PR closes obsolete bot PRs while preserving their branches and commits.
