@@ -50,6 +50,7 @@ await writeFile(join(ROOT, "src", "release.generated.ts"),
   "// AUTO-GENERATED from release-lock.json by sync-version.mjs.\n" +
   `export const HUB_IMAGE = ${JSON.stringify(`${release.image.repository}@${release.image.digest}`)};\n` +
   `export const HUB_VERSION = ${JSON.stringify(release.release_version)};\n` +
+  `export const HUB_ENGINE = ${JSON.stringify(release.versions?.engine?.version ?? release.release_version)};\n` +
   `export const HUB_EVENT_ID = ${JSON.stringify(release.event_id ?? null)};\n`);
 
 const tsBody =
