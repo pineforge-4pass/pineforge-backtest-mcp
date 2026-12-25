@@ -198,6 +198,65 @@ test("the Binance limit counts both feeds and refuses before fetching too many m
   assert.equal(r.calls.length, 0);
 });
 
+test("the magnifier's minute bars come however the script sets it: the compiled strategy says that it is declared", async () => {
+  const start = Date.UTC(2025, 2, 31);
+  const head = "timestamp,open,high,low,close,volume\n";
+  // The harness logs one line for a script that declares the magnifier, and none for a script that doesn't.
+  const run = async (pine: string, declares: boolean, chartBars = 4, end = "2025-03-31T00:30:00Z") => {
+    const r = fakeRunner();
+    const plain = r.parity;
+    r.parity = async (call) => ({
+      ...(await plain(call)),
+      tier: call.magnifierBarsPath || !declares ? "excellent" : "moderate",
+      window: { harness_log: !declares ? [] : [call.magnifierBarsPath
+        ? "magnifier: declared: run on the 1m feed" : "magnifier: declared-not-run: no magnifier feed"] },
+    });
+    const fetched: unknown[][] = [];
+    const out = await parityToolResult(r, { ...base, pine, symbol: "BINANCE:ETHUSDT.P", range_end: end }, {
+      ...deps,
+      async fetchBinanceCsv(...a) {
+        fetched.push(a);
+        return { csv: head + [0, 15, 30, 45].map((m) => `${start + m * 60_000},1,1,1,1,1\n`).join(""), bars: chartBars };
+      },
+    });
+    return { out, fetched: fetched.map((a) => a[2]), runs: r.calls.map((c) => c.magnifierBarsPath !== undefined) };
+  };
+  const word = await run('strategy("x", use_bar_magnifier=true)', true);
+  assert.deepEqual([word.out.structuredContent.tier, word.fetched, word.runs], ["excellent", ["15m", "1m"], [true]]);
+  const constant = await run('fine = true\nstrategy("x", use_bar_magnifier=fine)', true);
+  assert.deepEqual([constant.out.structuredContent.tier, constant.fetched, constant.runs], ["excellent", ["15m", "1m"], [false, true]]);
+  assert.match(String(constant.out.structuredContent.magnifier_bars_source), /Binance.*1m/);
+  assert.doesNotMatch(constant.out.content[0]!.text, /ran without one/);
+  assert.deepEqual(constant.out.structuredContent.warnings, word.out.structuredContent.warnings, "the run had its bars, so no warning");
+  assert.doesNotMatch(JSON.stringify(constant.out.structuredContent.warnings ?? []), /magnifier/);
+  // A constant that is false, or no setting at all: one run, no minute bars.
+  for (const pine of ['fine = false\nstrategy("x", use_bar_magnifier=fine)', 'strategy("x")']) {
+    const off = await run(pine, false);
+    assert.deepEqual([off.out.structuredContent.tier, off.fetched, off.runs], ["excellent", ["15m"], [false]], pine);
+  }
+  // Too long a range is refused in the same words, whichever way it is written.
+  const long = new Date(start + 70 * 86_400_000).toISOString();
+  const refused = [];
+  for (const pine of ['strategy("x", use_bar_magnifier=true)', 'fine = true\nstrategy("x", use_bar_magnifier=fine)']) {
+    refused.push((await run(pine, true, 99_990, long)).out.structuredContent.message);
+  }
+  assert.match(String(refused[0]), /1-minute magnifier bars.*100000 bars in total/);
+  assert.equal(refused[1], refused[0]);
+});
+
+test("a run without the magnifier that the script declares says so in the JSON's warnings, too, and once in the text", async () => {
+  const r = fakeRunner();
+  const plain = r.parity;
+  r.parity = async (call) => ({ ...(await plain(call)), warnings: ["The core's own warning."],
+    window: { harness_log: ["magnifier: declared-not-run: no magnifier feed"] } });
+  const own = "timestamp,open,high,low,close,volume\n1743379200000,1,1,1,1,1\n";
+  const out = await parityToolResult(r, { ...base, pine: 'strategy("x", use_bar_magnifier=true)', ohlcv_csv: own }, deps);
+  assert.deepEqual(out.structuredContent.warnings, ["The core's own warning.",
+    "The script declares the bar magnifier (use_bar_magnifier = true), but this run had none (no magnifier feed); fills inside bars may differ from TradingView's."]);
+  assert.deepEqual(JSON.parse(out.content[1]!.text), out.structuredContent);
+  assert.equal(out.content[0]!.text.match(/fills inside bars may differ/g)?.length, 1);
+});
+
 test("supplied magnifier feeds share the chart formats and do not cause a network fetch", async () => {
   const r = fakeRunner();
   const own = "timestamp,open,high,low,close,volume\n1743379200000,1,1,1,1,1\n";
