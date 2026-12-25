@@ -1,16 +1,27 @@
 // What check_tradingview_parity says of a grade must be what the grader held against: prices and profits in ticks where
 // the instrument is known, as shares where it is not, and the size of each trade. The real grader (parity/vendor) grades
-// TradingView's list of test/fixtures/parity against the same list with one thing changed; the driver's answer is read.
+// a made list in TradingView's form against the same list with one thing changed; the driver's answer is read.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseCsv, toCsv } from "../src/parity/csv.js";
+import { formatParityResult } from "../src/parity/format.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const TV = readFileSync(new URL("./fixtures/parity/tv_trades.csv", import.meta.url), "utf8").replace(/^﻿/, "");
+const EXIT = 2031.5;
+/** Five made trades, one closing bar. */
+const TV = toCsv([
+  ["Trade number", "Type", "Date and time", "Signal", "Price USDT", "Size (qty)", "Net PnL USDT"],
+  ...([["08:15", 2000], ["09:15", 1990], ["10:15", 2010], ["11:15", 2005.5], ["12:15", 1995.25]] as const).flatMap(([time, price], i) => [
+    [`${i + 1}`, "Exit long", "2025-04-01 08:00", "close all", `${EXIT}`, "1", `${EXIT - price}`],
+    [`${i + 1}`, "Entry long", `2025-03-31 ${time}`, "add", `${price}`, "1", `${EXIT - price}`],
+  ]),
+]);
 const UNITS = { mintick: 0.01, pointvalue: 1, qty_step: 0.001 };
+/** Since engine 2.1.0 the grader compares every trade, and that alone decides "excellent". */
+const EVERY_TRADE = readFileSync(new URL("../parity/vendor/verify_corpus.py", import.meta.url), "utf8").includes("\ndef compare_every_trade(");
 
 const GRADE = `
 import json, sys, tempfile
@@ -31,7 +42,7 @@ with tempfile.TemporaryDirectory() as folder:
     print(json.dumps({"tier": r.label, "checks": {c["name"]: c for c in pf.build_checks(r, thresh)}, "items": items, "counts": counts}))
 `;
 
-/** The grade of TradingView's list against itself with `change` made to every row of the other side. */
+/** The grade of the list against itself with `change` made to every row of the other side. */
 function grade(change: (row: Record<string, number>) => Record<string, number>, units: Record<string, number> = UNITS) {
   const rows = parseCsv(TV);
   const at = (name: string) => rows[0]!.indexOf(name);
@@ -78,9 +89,22 @@ test("entries one tick off: the check says one tick against half a tick, and the
 
 test("without the instrument's units the checks are shares, as the grader judged them", () => {
   const g = grade((row) => ({ ...row, price: row.price! + 0.01 * row.entry! }), {});
-  assert.equal(g.tier, "excellent");
-  const { ticks, excellent, strong } = g.checks["entry price p90"];
-  assert.deepEqual([ticks, excellent, strong], [undefined, "< 0.01%", "< 0.1%"]);
+  const { ticks, excellent, strong, pass_excellent } = g.checks["entry price p90"];
+  assert.deepEqual([ticks, excellent, strong, pass_excellent], [undefined, "< 0.01%", "< 0.1%", true]);
+});
+
+test("where the grader compares every trade, a check says how many differ and names the first, in the grader's words", () => {
+  const check = (value: string, different: number) =>
+    EVERY_TRADE ? { name: "every trade", value, different, of: 5, excellent: "the same trades", pass_excellent: different === 0 } : undefined;
+  const same = grade((row) => row);
+  assert.deepEqual([same.tier, same.checks["every trade"]],
+    ["excellent", check("all 5 trades of TradingView's list are in ours, with the same bars, prices and sizes, and no other", 0)]);
+  // One tick is within every other limit where nobody says how large a tick is: this check alone tells why the list isn't excellent.
+  const off = grade((row) => ({ ...row, price: row.price! + 0.01 * row.entry! }), {});
+  const said = "5 of 5 trades differ. The first: TradingView's trade 1, long, entered 2025-03-31 08:15: entry price 2000, ours 2000.01";
+  assert.deepEqual([off.tier, off.checks["every trade"]], [EVERY_TRADE ? "strong" : "excellent", check(said, 5)]);
+  const text = formatParityResult({ ok: true, tier: off.tier, checks: Object.values(off.checks) }, { retention: "" });
+  assert.equal(text.includes(`| every trade | ${said} | the same trades | - | - | below excellent |`), EVERY_TRADE, text);
 });
 
 test("a run that traded before TradingView did says that the range starts too early", () => {

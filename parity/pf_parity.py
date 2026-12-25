@@ -728,6 +728,16 @@ UNMEASURED_WITHOUT_ALIGNMENT = (
 NOT_MEASURED = "not measured: no trade lined up"
 
 
+def every_trade_check(r) -> list[dict]:
+    """Both lists trade by trade, which decides "excellent" since engine 2.1.0. `value` is the grader's own sentence: how
+    many trades differ, and the first of them. No row from a grader that doesn't compare so."""
+    compared = getattr(r, "every_trade", None)
+    if compared is None:
+        return []
+    return [{"name": "every trade", "value": compared.said(), "different": len(compared.differences), "of": compared.tv_rows,
+             "excellent": "the same trades", "pass_excellent": not compared.differences}]
+
+
 def build_checks(r, thresh: dict) -> list[dict]:
     if r.no_aligned_trades:
         # The grader's no-alignment branch fills tv_count / eng_count (its common
@@ -750,6 +760,7 @@ def build_checks(r, thresh: dict) -> list[dict]:
 
     other_size = len(r.qty_mismatches)
     return [
+        *every_trade_check(r),
         {"name": "trade count", "tradingview": r.tv_gate_count, "pineforge": r.eng_gate_count,
          "value": r.count_delta, "abs": r.count_abs_delta,
          "excellent": "exact (0)", "strong": f"< {pct(vc.STRONG_COUNT_DELTA)}",
@@ -933,6 +944,7 @@ def grade(req: dict) -> dict:
         window_log = [ln.strip() for ln in run_log.splitlines()
                       if ln.strip().startswith(("range-end:", "emit-window:", "magnifier:"))]
         warnings += early_start_warnings(window_log)
+        warnings += getattr(result, "range_hints", [])  # why whole parts of the lists differ, in the grader's words
         report_start = first_entry_ms - (bars["interval_ms"] or 0)
         last_entry_ms = max(int(datetime.strptime(r["time"], TV_TIME_FORMAT)
                                 .replace(tzinfo=grader_tz).timestamp()) * 1000 for r in rows if r["entry"])
