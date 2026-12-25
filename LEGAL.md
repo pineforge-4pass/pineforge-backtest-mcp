@@ -18,7 +18,7 @@ Fully local. The server bridges an MCP client to the user's **own** Docker daemo
 
 ## Third-party components
 
-Node dependencies are declared in `package.json` and carry their own upstream licenses (MIT/BSD/Apache-style per package). Binance public market data is factual price/volume data.
+Node dependencies are declared in `package.json` and carry their own upstream licenses (MIT/BSD/Apache-style per package).
 
 ## Trademarks and affiliation
 
