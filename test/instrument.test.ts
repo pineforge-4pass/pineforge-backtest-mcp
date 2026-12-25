@@ -18,7 +18,6 @@ import {
   describeInstrument,
   defaultLotWarning,
   exchangeLotWarning,
-  hasApplicableField,
   instrumentFromBinance,
   instrumentFromTable,
   layerUserSyminfo,
@@ -29,6 +28,7 @@ import {
   resolveInstrument,
   settleInstrument,
   sidecarPath,
+  syminfoFile,
   unresolvedInstrument,
   unresolvedWarning,
   writeSidecar,
@@ -711,7 +711,7 @@ test("a symbol neither the table nor Binance has: unresolved, warned, never refu
   assert.equal(got.warnings.length, 1);
   assert.ok(got.warnings[0]!.startsWith(
     "instrument grid unavailable for Binance spot NOPEUSDT (NOPEUSDT is not in Binance spot exchangeInfo): " +
-    "order quantity is not floored to a lot size, so the run can contain sub-lot margin-call rows that TradingView does not book"));
+    "order quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from TradingView's. "));
 });
 
 test("Binance unreachable for a symbol the table lacks: unresolved with fixed reason, error text in the warning only", async () => {
@@ -938,8 +938,8 @@ test("settleInstrument: the provenance warning follows the lot size of a user-la
 
 test("the warning text is the contract's", () => {
   assert.ok(unresolvedWarning("Binance spot FOO", "why").startsWith(
-    "instrument grid unavailable for Binance spot FOO (why): order quantity is not floored to a lot size, " +
-    "so the run can contain sub-lot margin-call rows that TradingView does not book"));
+    "instrument grid unavailable for Binance spot FOO (why): order quantity is not floored to a lot size " +
+    "but cut down to six significant digits, so trades can differ from TradingView's. "));
 });
 
 test("reasons are printable ASCII of at most 200 characters", () => {
@@ -950,48 +950,52 @@ test("reasons are printable ASCII of at most 200 characters", () => {
 
 // ─── what the engine says it applied ──────────────────────────────────────
 
-test("appliedWarnings: silent when the engine applied what was asked", () => {
+// What release 2.0.0 writes into applied_runtime.syminfo for BTCUSDT: no tick, no point value, nothing of ours.
+const BTC_RECORD = { qty_step: 0.00001, mincontract: 0.00001, type: "crypto", currency: "USDT", basecurrency: "BTC" };
+
+test("appliedWarnings: silent when the engine's record shows every value it keeps one of", () => {
   const asked = instrumentFromBinance(spot("BTCUSDT"), "spot");
-  assert.deepEqual(appliedWarnings(asked, { applied_runtime: { syminfo: { resolved: true, qty_step: 0.00001 } } }), []);
-  // an unresolved instrument was asked for and is reported as such: nothing more to say
-  assert.deepEqual(appliedWarnings(unresolvedInstrument("x"), { applied_runtime: { syminfo: { resolved: false } } }), []);
+  assert.deepEqual(appliedWarnings(asked, { applied_runtime: { syminfo: BTC_RECORD } }), []);
+  // the tick and the point value have no record, so their absence says nothing
+  assert.deepEqual(appliedWarnings({ ...unresolvedInstrument("x"), mintick: 0.5, pointvalue: 2 }, { applied_runtime: {} }), []);
 });
 
-test("appliedWarnings: an image that reports no instrument is named", () => {
+test("appliedWarnings: an image whose report shows no instrument is named", () => {
   const asked = instrumentFromBinance(spot("BTCUSDT"), "spot");
   for (const report of [{}, { applied_runtime: {} }, { applied_runtime: { syminfo: null } }, null, "x"]) {
-    const w = appliedWarnings(asked, report);
-    assert.equal(w.length, 1, JSON.stringify(report));
-    assert.match(w[0]!, /did not report the instrument it applied.*too old.*lot grid was probably not applied/);
+    assert.deepEqual(appliedWarnings(asked, report), [
+      "the engine's report does not show qty_step, mincontract, type, currency, basecurrency of the instrument as applied " +
+      "(applied_runtime.syminfo): its image may be too old to take them, so the lot size was probably not applied",
+    ], JSON.stringify(report));
   }
 });
 
-test("appliedWarnings: a resolved instrument the engine did not apply, and what it could not set", () => {
+test("appliedWarnings: a value that is missing from the record, or differs there, is named", () => {
   const asked = instrumentFromBinance(spot("BTCUSDT"), "spot");
-  const refused = appliedWarnings(asked, { applied_runtime: { syminfo: { resolved: false, reason: "the engine library cannot set the lot grid", skipped: ["qty_step", "mincontract"] } } });
-  assert.deepEqual(refused, [
-    "the engine did not apply the instrument's lot grid (the engine library cannot set the lot grid)",
-    "the engine library could not set qty_step, mincontract from the instrument",
+  const { currency, ...noCurrency } = BTC_RECORD;
+  assert.deepEqual(appliedWarnings(asked, { applied_runtime: { syminfo: noCurrency } }), [
+    "the engine's report does not show currency of the instrument as applied (applied_runtime.syminfo): its image may be too old to take them",
   ]);
-  const partial = appliedWarnings(asked, { applied_runtime: { syminfo: { resolved: true, skipped: ["currency"] } } });
-  assert.deepEqual(partial, ["the engine library could not set currency from the instrument"]);
+  assert.match(appliedWarnings(asked, { applied_runtime: { syminfo: { ...BTC_RECORD, qty_step: 0.001 } } })[0]!,
+    /does not show qty_step of the instrument as applied .*so the lot size was probably not applied$/);
 });
 
-// ─── nothing to apply ─────────────────────────────────────────────────────
+// ─── the file the engine reads ────────────────────────────────────────────
 
-test("hasApplicableField: any value the engine can be given; an unresolved instrument with none has nothing to apply", () => {
-  assert.equal(hasApplicableField(unresolvedInstrument("why")), false);
-  assert.equal(hasApplicableField({ ...unresolvedInstrument("why"), source: { kind: "exchange", market: "spot", symbol: "X" } }), false);
+test("syminfoFile: the known values in one flat object and nothing else; nothing known is no file", () => {
+  assert.equal(syminfoFile(instrumentFromBinance(spot("BTCUSDT"), "spot", 0.00001)),
+    '{"qty_step":0.00001,"mincontract":0.00001,"mintick":0.01,"pointvalue":1,"type":"crypto","currency":"USDT","basecurrency":"BTC"}\n');
+  assert.equal(syminfoFile(unresolvedInstrument("why")), undefined);
+  assert.equal(syminfoFile({ ...unresolvedInstrument("why"), source: { kind: "exchange", market: "spot", symbol: "X" } }), undefined);
   for (const field of [{ qty_step: 1 }, { mincontract: 1 }, { mintick: 0.5 }, { pointvalue: 2 }, { type: "crypto" }, { currency: "USDT" }, { basecurrency: "BTC" }]) {
-    assert.equal(hasApplicableField({ ...unresolvedInstrument("why"), ...field }), true, JSON.stringify(field));
+    assert.deepEqual(JSON.parse(syminfoFile({ ...unresolvedInstrument("why"), ...field })!), field);
   }
-  assert.equal(hasApplicableField(instrumentFromBinance(spot("BTCUSDT"), "spot", 0.00001)), true);
   assert.equal(NOT_APPLIED_WARNING, "no instrument was applied: the engine ran with its defaults (no lot size, tick 0.01, point value 1)");
 });
 
 // ─── what the engine's trades show ────────────────────────────────────────
 
-const reportWith = (qtys: Array<number | { qty: number; open_at_end?: boolean }>, applied: Record<string, unknown> = { resolved: true, qty_step: 0.00001 }) => ({
+const reportWith = (qtys: Array<number | { qty: number; open_at_end?: boolean }>, applied: Record<string, unknown> = BTC_RECORD) => ({
   applied_runtime: { syminfo: applied },
   trades: qtys.map((q) => (typeof q === "number" ? { qty: q } : q)),
 });
@@ -1020,14 +1024,14 @@ test("appliedWarnings: tolerance is 1e-6 of a step (or float rounding of a large
   assert.deepEqual(appliedWarnings(askedBtc, reportWith([0.0816600000001])), [], "1e-13 off, 1e-8 of a step");
   assert.equal(appliedWarnings(askedBtc, reportWith([0.08166 + 2e-11])).length, 1, "2e-6 of a step is off the grid");
   const tiny = { ...askedBtc, qty_step: 1e-12 };
-  assert.deepEqual(appliedWarnings(tiny, reportWith([0.1, 123.456], { resolved: true, qty_step: 1e-12 })), [], "float rounding of the quantity is not a mismatch");
-  assert.deepEqual(appliedWarnings(askedBtc, { applied_runtime: { syminfo: { resolved: true, qty_step: 0.00001 } } }), []);
-  assert.deepEqual(appliedWarnings(askedBtc, { applied_runtime: { syminfo: { resolved: true, qty_step: 0.00001 } }, trades: [{}, { qty: "x" }, null, { qty: NaN }] }), []);
+  assert.deepEqual(appliedWarnings(tiny, reportWith([0.1, 123.456], { ...BTC_RECORD, qty_step: 1e-12 })), [], "float rounding of the quantity is not a mismatch");
+  assert.deepEqual(appliedWarnings(askedBtc, { applied_runtime: { syminfo: BTC_RECORD } }), []);
+  assert.deepEqual(appliedWarnings(askedBtc, { applied_runtime: { syminfo: BTC_RECORD }, trades: [{}, { qty: "x" }, null, { qty: NaN }] }), []);
 });
 
 test("appliedWarnings: no check when the engine did not report a lot size applied, or when told to skip", () => {
-  assert.deepEqual(appliedWarnings(askedBtc, reportWith([1e-8], { resolved: false, reason: "r" })).filter((w) => /multiples/.test(w)), []);
-  assert.deepEqual(appliedWarnings(askedBtc, reportWith([1e-8], { resolved: true })), []);
+  assert.deepEqual(appliedWarnings(askedBtc, reportWith([1e-8], {})).filter((w) => /multiples/.test(w)), []);
+  assert.deepEqual(appliedWarnings({ ...unresolvedInstrument("x"), mintick: 0.5 }, reportWith([1e-8], {})), []);
   assert.deepEqual(appliedWarnings(askedBtc, reportWith([1e-8]), false), []);
   assert.equal(appliedWarnings(askedBtc, reportWith([1e-8]), true).length, 1);
 });

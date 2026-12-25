@@ -248,6 +248,8 @@ test("result text: tier, checks, counts, mismatches, timezone, versions, methodo
       { name: "trade count", tradingview: 5, pineforge: 5, value: 0, abs: 0, excellent: "exact (0)", strong: "< 6%", pass_excellent: true, pass_strong: true },
       { name: "coverage", value: 1, unmatched: 0, of: 5, excellent: ">= 99% or <= 1 unmatched", strong: ">= 95% or <= 1 unmatched", moderate: ">= 75%", pass_excellent: true, pass_strong: true },
       { name: "exit price p90", value: 0.0101, excellent: "< 0.01%", strong: "< 0.5%", pass_excellent: false, pass_strong: true },
+      { name: "entry price p90", value: 0.0000055, ticks: 1, excellent: "<= 0.5 ticks", strong: "<= 5 ticks", pass_excellent: false, pass_strong: true },
+      { name: "position size", value: 3, excellent: "0 mismatches", strong: "< 6% of the trades", pass_excellent: false, pass_strong: false },
       { name: "distinct entries", value: 0, excellent: "0 mismatches", pass_excellent: true },
     ],
     matched: 5,
@@ -279,6 +281,8 @@ test("result text: tier, checks, counts, mismatches, timezone, versions, methodo
   assert.match(text, /\| trade count \| TradingView 5, PineForge 5 Δ 0 \| exact \(0\) \| < 6% \| - \| meets excellent \|/);
   assert.match(text, /\| coverage \| 100\.0% \(0 of 5 unmatched\) \|/);
   assert.match(text, /\| exit price p90 \| 1\.0100% \| < 0\.01% \| < 0\.5% \| - \| meets strong \|/);
+  assert.match(text, /\| entry price p90 \| 1 ticks \(0\.0006%\) \| <= 0\.5 ticks \| <= 5 ticks \| - \| meets strong \|/);
+  assert.match(text, /\| position size \| 3 mismatches \| 0 mismatches \| < 6% of the trades \| - \| below strong \|/);
   assert.match(text, /\| distinct entries \| 0 mismatches \| 0 mismatches \| - \| - \| meets excellent \|/);
   assert.match(text, /Matched 5 of 5 TradingView trades; 0 TradingView-only, 0 PineForge-only\./);
   assert.match(text, /1\. matched, outside the threshold\n {3}TradingView: #1 long 2025-03-31 08:15 @ 1807\.82 -> 2025-04-01 08:00 @ 1839\.81 qty 1 P&L 31\.99 signal pyramid-add/);

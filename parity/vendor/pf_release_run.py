@@ -40,12 +40,16 @@ DEFAULT_IMAGE = os.environ.get(
     "PINEFORGE_RELEASE_IMAGE", "ghcr.io/pineforge-4pass/pineforge-release:latest")
 # The reviewed engine-step/v1 producer from this tree: docker/entrypoint.sh.
 # An older installed producer could ignore BUILD_ONLY and execute bars.
-_BUILD_ONLY_ENTRYPOINT_SHA256 = "35321abd6044ba6d71c5ca4cd440e0d9883b539e0363524ae66e97f58bb856c4"
-# The previous reviewed producer has the same build-only contract.
-_PREVIOUS_BUILD_ONLY_ENTRYPOINT_SHA256 = "680160eae62aca428de3e4aab418aa59be8d9c46287034092f4dbb888c9517d6"
+_BUILD_ONLY_ENTRYPOINT_SHA256 = "a4464c433bf3690e44d024b915dcbacfab2d7ad084b05da4efe8b5886dcb0f58"
+# Earlier producers support build-only, but omit the auxiliary feed flags.
+_PREVIOUS_BUILD_ONLY_ENTRYPOINTS = (
+    "f02db119a172d142fd7b6ce1346c140e5f1c43da392964d35775aad9efac6c7e",
+    "680160eae62aca428de3e4aab418aa59be8d9c46287034092f4dbb888c9517d6",
+)
 _CORPUS_DIRECTORY = PurePosixPath("/pf-corpus-request")
 _STRATEGY_PATH = PurePosixPath("/in/strategy.cpp")
 _OHLCV_PATH = PurePosixPath("/in/ohlcv.csv")
+_AUX_SECURITY_PATH = PurePosixPath("/in/aux_security.csv")
 _SYMINFO_PATH = PurePosixPath("/in/syminfo.json")
 # Fixed tar modes: never a host file's mode and never the host umask. Owner
 # only: docker cp -a keeps the image user as owner; no group or other bit.
@@ -136,6 +140,9 @@ def _build_manifest(work: Path, environment: dict):
                 or not argv or not Path(argv[0]).is_absolute()
                 or not Path(document["cwd"]).is_absolute()):
             raise ReleaseRunError("NEEDS the build-only engine command and cwd")
+        prefix = environment.get("PINEFORGE_PREFIX") or "/opt/pineforge"
+        if Path(argv[0]) != Path(prefix) / "bin/pineforge-run":
+            raise ReleaseRunError("NEEDS the installed pineforge-run engine command")
         slots = {}
         for flag in ("--so", "--generated-cpp", "--inputs"):
             if argv.count(flag) != 1 or argv.index(flag) + 1 >= len(argv):
@@ -279,8 +286,11 @@ def _require_installed_entrypoint(command: list[str]) -> None:
     installed = Path(script)
     if not installed.is_absolute():
         raise ReleaseRunError("NEEDS an absolute installed entrypoint path from image config")
-    if hashlib.sha256(installed.read_bytes()).hexdigest() not in (
-            _BUILD_ONLY_ENTRYPOINT_SHA256, _PREVIOUS_BUILD_ONLY_ENTRYPOINT_SHA256):
+    digest = hashlib.sha256(installed.read_bytes()).hexdigest()
+    if digest in _PREVIOUS_BUILD_ONLY_ENTRYPOINTS:
+        if os.environ.get("PINEFORGE_AUX_SECURITY_FEED"):
+            raise ReleaseRunError("NEEDS an image with auxiliary request.security feed support")
+    elif digest != _BUILD_ONLY_ENTRYPOINT_SHA256:
         raise ReleaseRunError(
             "NEEDS installed entrypoint bytes matching the reviewed build-only "
             f"engine-step/v1 source: {installed}")
@@ -405,7 +415,9 @@ def run_release(
     overrides: dict | None = None,
     input_tf: str = "",
     script_tf: str = "",
-    bar_magnifier: bool = False,
+    aux_security_ohlcv_csv: Path | bytes | None = None,
+    aux_security_input_tf: str | None = None,
+    bar_magnifier: bool | None = None,
     magnifier_samples: int = 4,
     magnifier_dist: str = "endpoints",
     magnifier_volume_weighted: bool = False,
@@ -413,7 +425,6 @@ def run_release(
     chart_tz: str = "",
     syminfo: dict | None = None,
     strict_metadata: bool = False,
-    metadata_warning_state: dict | None = None,
     bench: bool = False,
     warmup: int = 3,
     repeats: int = 20,
@@ -428,6 +439,9 @@ def run_release(
     already be resolved by the caller (e.g. magnifier_dist lowercased + not
     'VOLUME_WEIGHTED').
 
+    ``aux_security_ohlcv_csv`` is a path or the caller's already bounded
+    CSV bytes. Its input timeframe is independent of the chart timeframe.
+
     ``corpus_params`` requests metadata/input classification using the actual
     compiled module's pre-execution settings receipt. It is exclusive with
     already-resolved ``inputs``. Both phases use one container and one module.
@@ -436,6 +450,10 @@ def run_release(
     """
     if corpus_params is not None and (inputs is not None or not isinstance(corpus_params, dict)):
         raise ReleaseRunError("corpus_params must be an object, exclusive with resolved inputs")
+    if aux_security_ohlcv_csv is not None or aux_security_input_tf is not None:
+        if not aux_security_ohlcv_csv or not aux_security_input_tf:
+            raise ReleaseRunError(
+                "aux_security_ohlcv_csv and aux_security_input_tf must be set together")
     generated_cpp = Path(generated_cpp).resolve()
     ohlcv = Path(ohlcv).resolve()
     if not generated_cpp.exists():
@@ -458,15 +476,22 @@ def run_release(
         "PINEFORGE_OVERRIDES": json.dumps(overrides or {}),
         "PINEFORGE_INPUT_TF": input_tf or "",
         "PINEFORGE_SCRIPT_TF": script_tf or "",
-        "PINEFORGE_BAR_MAGNIFIER": "true" if bar_magnifier else "false",
         "PINEFORGE_MAGNIFIER_SAMPLES": str(int(magnifier_samples or 4)),
         "PINEFORGE_MAGNIFIER_DIST": (magnifier_dist or "endpoints").lower(),
     }
+    if bar_magnifier is not None:  # Unset, the image follows the script's declaration.
+        env["PINEFORGE_BAR_MAGNIFIER"] = "true" if bar_magnifier else "false"
+    if aux_security_ohlcv_csv is not None:
+        files[_AUX_SECURITY_PATH] = (
+            aux_security_ohlcv_csv if isinstance(aux_security_ohlcv_csv, bytes)
+            else Path(aux_security_ohlcv_csv).read_bytes())
+        env["PINEFORGE_AUX_SECURITY_FEED"] = str(_AUX_SECURITY_PATH)
+        env["PINEFORGE_AUX_SECURITY_INPUT_TF"] = str(aux_security_input_tf)
     if trade_start_ms is not None:
         env["PINEFORGE_TRADE_START_MS"] = str(int(trade_start_ms))
     if chart_tz:
         env["PINEFORGE_CHART_TZ"] = str(chart_tz)
-    if magnifier_volume_weighted and bar_magnifier:
+    if magnifier_volume_weighted:  # The image applies it only when the magnifier runs.
         env["PINEFORGE_MAGNIFIER_VOLUME_WEIGHTED"] = "1"
     if bench:
         env["PINEFORGE_BENCH"] = "1"
@@ -504,14 +529,10 @@ def run_release(
         if line == reader_protocol:
             reader_protocol = ""
         elif (line.startswith("warning: --runner docker does not apply syminfo key(s):")
-              and not forwarded_warning
-              and (metadata_warning_state is None
-                   or not metadata_warning_state.get("emitted"))):
+              and not forwarded_warning):
             sys.stderr.write(line + "\n")
             sys.stderr.flush()
             forwarded_warning = True
-            if metadata_warning_state is not None:
-                metadata_warning_state["emitted"] = True
 
     if (proc.returncode == 0 and requested_keys and reader_protocol
             and not forwarded_warning):
@@ -523,12 +544,8 @@ def run_release(
         if strict_metadata:
             raise ReleaseRunError(
                 "error: " + text + "; use --runner ctypes")
-        if (metadata_warning_state is None
-                or not metadata_warning_state.get("emitted")):
-            sys.stderr.write(text + "\n")
-            sys.stderr.flush()
-            if metadata_warning_state is not None:
-                metadata_warning_state["emitted"] = True
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
 
     if proc.returncode != 0:
         if strict_metadata and proc.stdout.strip():
@@ -581,10 +598,12 @@ def report_trades_to_runstrategy_shape(report: dict) -> list[dict]:
             "max_drawdown": float(t["max_drawdown"]),
             "qty": float(t["qty"]),
             "commission": float(t.get("commission", 0.0)),
+            "entry_commission": float(t.get("entry_commission", 0.0)),
             "entry_bar_index": int(t.get("entry_bar_index", -1)),
             "exit_bar_index": int(t.get("exit_bar_index", -1)),
             "open_at_end": bool(t.get("open_at_end", False)),
             "entry_incarnation": int(t.get("entry_incarnation", 0) or 0),
+            **{key: t[key] for key in ("cumulative_pnl", "closes_before_entry") if key in t},
         })
     return out
 

@@ -192,9 +192,6 @@ def observe(args):
         mount = dict(source=file_stat(source), parent=file_stat(os.path.dirname(source)), flags=flags)
         if mount["source"]["regular"]:
             mount["sha256"] = digest(source)
-        if target == "/opt/pineforge-overlay":
-            mount["children"] = [file_stat(os.path.join(source, p))
-                                 for p in ("bin", "bin/run_json.py", "instrument.json")]
         if target == "/jail":
             mount["work"] = file_stat(os.path.join(source, "work"))
         event["mounts"][target] = mount

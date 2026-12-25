@@ -6,7 +6,8 @@
  * have is left out, with the reason.
  *
  * Env:
- *   PF_E2E_CORPUS    pineforge-corpus tree at a35c7c4 (validation/, validation_report.md)
+ *   PF_E2E_CORPUS    pineforge-corpus tree at the commit runtime-inventory.json names, the one engine v2.0.0
+ *                    pins (validation/, validation_report.md)
  *   PF_E2E_FEED_15M  the derived full-history 15m feed (derive_corpus_feeds.py)
  *   PF_E2E_FEED_1M   the committed 1m feed (sha256 db8c1332...)
  */
@@ -14,11 +15,7 @@
 import { readFileSync, readdirSync, existsSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { join } from "node:path";
 
-export const EXCLUDED_FROM_309 = new Set([
-  "analyzer-self-test-multi-mode-01",
-  "bracket-rivet-calc-on-fill-01",
-  "order-switchback-all-in-reversal-01",
-]);
+const SYMBOL = "BINANCE:ETHUSDT.P";
 
 // inputs.json keys the harness or grader reads; everything else is a Pine input.
 const META_KEYS = new Set([
@@ -51,7 +48,7 @@ export function env(name: string): string {
 export function readReportTiers(corpus: string): Map<string, string> {
   const md = readFileSync(join(corpus, "validation_report.md"), "utf8");
   const out = new Map<string, string>();
-  const re = /^\| \[`([^`]+)`\]\([^)]*\) \| `[^`]+` \| (\w+) \| `\w+` \|/gm;
+  const re = /^\| \[`([^`]+)`\]\([^)]*\) \| `[^`]+` \| (\w+) \|/gm;
   for (const m of md.matchAll(re)) out.set(m[1]!, m[2]!);
   return out;
 }
@@ -74,7 +71,6 @@ export function listProbes(corpus: string): Probe[] {
 
 /** Why the public inputs cannot express this probe, or null when they can. */
 export function exclusionReason(p: Probe): string | null {
-  if (EXCLUDED_FROM_309.has(p.slug)) return "not in the 309 (excluded from the corpus gate)";
   const m = p.meta;
   if ("expected_tier" in m) return "declares expected_tier (reachable only through meta_passthrough)";
   if ("syminfo_overrides" in m) return "needs syminfo_overrides";
@@ -84,6 +80,7 @@ export function exclusionReason(p: Probe): string | null {
   if (vo && vo.expect_tv_match === false) return "declares expect_tv_match=false";
   const ro = (m.runtime_overrides ?? {}) as Record<string, unknown>;
   for (const k of Object.keys(ro)) {
+    if (k === "tickerid" && ro[k] === SYMBOL) continue; // the chart's own symbol, which the call names
     if (k === "syminfo_metadata") return "needs runtime_overrides.syminfo_metadata";
     if (k === "magnifier_volume_weighted") return "needs runtime_overrides.magnifier_volume_weighted";
     if (k !== "bar_magnifier" && k !== "magnifier_distribution" && k !== "magnifier_samples") {
@@ -139,7 +136,7 @@ export function probeCall(p: Probe, feed15m: string, feed1m: string, mapPath: (s
   const args: Record<string, unknown> = {
     pine: readFileSync(join(p.dir, "strategy.pine"), "utf8"),
     tradingview_trades: readFileSync(join(p.dir, tvName), "utf8"),
-    symbol: "BINANCE:ETHUSDT.P",
+    symbol: SYMBOL,
     timeframe,
     range_start: typeof m.ohlcv_start_ms === "number"
       ? new Date(m.ohlcv_start_ms).toISOString()

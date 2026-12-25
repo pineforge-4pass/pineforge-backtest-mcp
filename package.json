@@ -1,6 +1,6 @@
 {
   "name": "@pineforge/backtest-mcp",
-  "version": "0.9.49",
+  "version": "0.9.50",
   "description": "Local MCP server: PineScript v6 → C++ + Docker backtest runner with parameter sweeps + Binance OHLCV exporter. Fully local (transpiler bundled in the engine image), no API key.",
   "type": "module",
   "bin": {
@@ -10,7 +10,6 @@
   "files": [
     "dist",
     "parity",
-    "docker/pf_run_json.py",
     "src/tv-grid.generated.json",
     "README.md",
     "LICENSE",

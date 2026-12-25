@@ -10,6 +10,14 @@ This mirrors the canonical corpus summary used by the runtime docs:
 it applies common-window edge trimming, honours per-strategy metadata,
 and reports the five parity labels used in the corpus README.
 
+Prices are judged in ticks, profits in the money of a tick and sizes in
+quantity steps. A strategy names these units in its `inputs.json`; one that
+runs on the corpus's own market takes the missing ones from `market.json` at
+the top of the corpus. A strategy of the corpus on other prices has to name all
+three, or the check stops with its name. A folder outside a corpus, or in one
+without that file, is judged in percent where a unit is missing, and the result
+says so.
+
 `--all` covers the reference-tier categories (`basic/`, `community/`,
 `validation/` — whichever exist in this checkout). The `parity-anomalies/` category is a home
 for probes that *deliberately* surface TV-side non-determinism (engine is
@@ -48,27 +56,44 @@ from parity_paths import resolve_paths
 # THIS FILE IS THE CANONICAL PARITY RUBRIC (single source of truth).
 # pineforge-utils/validator/validate.py and any other comparator must track
 # THESE thresholds/semantics, not the other way around.
+#
+# Prices are judged in ticks, profits in the money of a tick for the size of
+# the trade. Their shares (*_DELTA) judge only where the unit is missing, and
+# the report keeps its percentages. Pairing, split entries, the time window and
+# the cent amounts have no unit.
 # Two profiles available:
-#  - STRICT: tight on all four dims (indicator-style strategies whose exits
-#    land on deterministic OHLC levels).
-#  - PRODUCTION: keeps count and entry at the strict limits, relaxes exit to
-#    0.02% and keeps per-strategy P&L at 1.0% to absorb trail fill drift.
-#    Auto-applied when strategy.pine uses any trail_* parameter on
-#    strategy.exit.
+#  - STRICT: every strategy without a trailing exit.
+#  - PRODUCTION: auto-applied when strategy.pine uses any trail_* parameter on
+#    strategy.exit. It has the strict limits, so that none milder is left here.
 STRICT_COUNT_DELTA = 0.01      # 1.0%
 STRICT_ENTRY_DELTA = 0.0001    # 0.01%
+# Fills lie on the tick grid, so two prices of one fill can't lie more than
+# half a tick apart, however many decimals each list prints.
+STRICT_ENTRY_TICKS = Fraction(1, 2)
 STRICT_EXIT_DELTA  = 0.0001    # 0.01%
+STRICT_EXIT_TICKS = Fraction(1, 2)  # as for the entry
 STRICT_PNL_DELTA   = 0.01      # 1.0%
+# The money of half a tick for the trade's size, once per trade and not once
+# per price: both prices have a limit of their own.
+STRICT_PNL_TICKS = Fraction(1, 2)
 
-PRODUCTION_COUNT_DELTA = 0.01    # 1.0%   — same as strict
-PRODUCTION_ENTRY_DELTA = 0.0001  # 0.01%  — entries must stay tight
-PRODUCTION_EXIT_DELTA  = 0.0002  # 0.02%  — exits absorb trail fill drift
-PRODUCTION_PNL_DELTA   = 0.01    # 1.0%   — same P&L limit as strict
+PRODUCTION_COUNT_DELTA = STRICT_COUNT_DELTA
+PRODUCTION_ENTRY_DELTA = STRICT_ENTRY_DELTA
+PRODUCTION_ENTRY_TICKS = STRICT_ENTRY_TICKS
+PRODUCTION_EXIT_DELTA  = STRICT_EXIT_DELTA
+PRODUCTION_EXIT_TICKS = STRICT_EXIT_TICKS
+PRODUCTION_PNL_DELTA   = STRICT_PNL_DELTA
+PRODUCTION_PNL_TICKS = STRICT_PNL_TICKS
 
+# The second grade is as many times wider in ticks as it is in shares: 10
+# times for the entry, 50 times for the exit, 100 times for the profit.
 STRONG_COUNT_DELTA = 0.06
 STRONG_ENTRY_DELTA = 0.001
+STRONG_ENTRY_TICKS = 5
 STRONG_EXIT_DELTA  = 0.005
+STRONG_EXIT_TICKS = 25
 STRONG_PNL_DELTA   = 1.0
+STRONG_PNL_TICKS = 50
 
 # Coverage gate — matched trades as a fraction of ALL closed TV trades (the
 # interior-trimmed full export, NOT the self-selected common match window).
@@ -86,6 +111,18 @@ COVERAGE_MODERATE  = 0.75
 # with correct prices rescales into a perfect PnL match), so the rescue only
 # applies when the sizing drift itself is small.
 QTY_NORM_BAND = 0.02  # |tv_qty/eng_qty - 1| <= 2%
+# Sizes are whole steps, so more than half a step apart is another size: it is
+# wrong, and its profit isn't compared per unit. Where the step is missing, the
+# band above judges the profit, and the size has to be equal.
+QTY_NORM_STEPS = Fraction(1, 2)
+
+# What a missing unit changes. Said with every grade.
+MISSING_UNIT_REMARKS = {
+    "mintick": "mintick missing: prices and profits judged in percent",
+    "point_value": "point_value missing: profits judged in percent",
+    "qty_step": ("qty_step missing: only equal sizes are right, "
+                 "profits compared per unit up to 2% apart in size"),
+}
 
 # Scan strings and comments together so markers inside a string stay literal.
 _PINE_NON_CODE_PATTERN = re.compile(
@@ -95,9 +132,8 @@ _PINE_NON_CODE_PATTERN = re.compile(
 )
 _TRAIL_PATTERN = re.compile(r"\btrail_(?:points|offset|price)\s*:?=(?![=>])")
 
-# Per-strategy near-zero PnL filter: trades whose |tv_pnl| < $0.01 are
-# excluded from pnl p90 so scratch trades don't blow up the per-trade ratio.
-# Mirrors canonical validate.py line ~1136.
+# Exclude scratch trades from P&L p90: those below one cent. The rounding
+# allowance below is half a cent.
 PNL_NEAR_ZERO_USD = 0.01
 # TradingView's exported Net PnL column is rounded to cents. For sub-dollar
 # trades, the last half-cent of CSV quantization can look like a multi-percent
@@ -388,6 +424,12 @@ class VerificationResult:
     pnlpct_deltas: list[float] = field(default_factory=list, repr=False)
     # Applied profile policy; early returns never reach the metric gates.
     grading_policy: dict | None = field(default=None, repr=False)
+    comparison_status: dict[str, str] = field(default_factory=dict)
+    units_absent: list[str] = field(default_factory=list)
+    # Trades left out on either side because the tape was cut before they ended.
+    cut_rows: list[tuple[str, TradePair]] = field(default_factory=list, repr=False)
+    # What was judged otherwise because something is missing, one sentence each.
+    remarks: list[str] = field(default_factory=list)
 
     @property
     def tier(self) -> str:
@@ -435,6 +477,7 @@ class VerificationResult:
             "distinct_entry_mismatches": self.distinct_entry_mismatches,
             "profile": self.profile,
             "grading_policy": deepcopy(self.grading_policy),
+            "unitsAbsent": list(self.units_absent),
             "metric_observations": metric_observations,
             "metric_missing": {
                 metric: count == 0 for metric, count in metric_observations.items()
@@ -450,6 +493,8 @@ class VerificationResult:
             row["qty_ok"] = self.qty_ok
             row["qty_mismatch_count"] = len(self.qty_mismatches)
             row["qty_mismatches"] = deepcopy(self.qty_mismatches)
+        if self.comparison_status:
+            row["comparisonStatus"] = self.comparison_status.copy()
         return row
 
 
@@ -943,7 +988,8 @@ def consolidate_fragments(
         if len(members) == 1:
             out.append(members[0])
             continue
-        qty = sum(m.qty for m in members)
+        # Added as printed: the pieces 0.1 and 0.2 are the size 0.3.
+        qty = float(sum(_printed_number(m.qty) for m in members))
         denom = qty if qty else 1.0
         rep = members[0]
         if len({m.exit_price for m in members}) == 1:
@@ -1062,7 +1108,46 @@ def schedule_rows_for_gate(
     )
 
 
-def schedule_exit_metrics(tv_raw: list[TradePair], eng_raw: list[TradePair]) -> tuple[list[float], list[float]]:
+def _printed_number(value: float) -> Fraction | float:
+    """Use the round-trip decimal quote for finite values."""
+    return Fraction(str(value)) if isfinite(value) else value
+
+
+def _money_unit(money_tick: Fraction | None, qty: float | Fraction) -> Fraction | None:
+    if money_tick is None or not isfinite(qty):
+        return None
+    return money_tick * abs(qty if isinstance(qty, Fraction) else Fraction(str(qty)))
+
+
+def _pnl_ticks(diff: Fraction | float, unit: Fraction | None) -> Fraction | float:
+    """A zero-size position has no allowance for a nonzero money miss."""
+    if not diff:
+        return Fraction(0)
+    return abs(diff) / unit if unit else float("inf")
+
+
+# The two amounts stay in money. Beside exact profits they are exact too: the
+# float 0.01 is a little more than one cent, and would drop a profit of one cent.
+def _near_zero(unit: Fraction | None) -> Fraction | float:
+    return PNL_NEAR_ZERO_USD if unit is None else _printed_number(PNL_NEAR_ZERO_USD)
+
+
+def _rounding_epsilon(unit: Fraction | None) -> Fraction | float:
+    return (TV_PNL_ROUNDING_EPSILON_USD if unit is None
+            else _printed_number(TV_PNL_ROUNDING_EPSILON_USD))
+
+
+def schedule_exit_metrics(
+    tv_raw: list[TradePair], eng_raw: list[TradePair],
+) -> tuple[list[float], list[float]]:
+    """Return the original percentage metrics for standalone callers."""
+    exits, pnl, _ = _schedule_metrics(tv_raw, eng_raw, None)
+    return exits, pnl
+
+
+def _schedule_metrics(
+    tv_raw: list[TradePair], eng_raw: list[TradePair], money_tick: Fraction | None,
+) -> tuple[list[float], list[float], Fraction | float | None]:
     """Position-level exit schedule metrics for fragmented FIFO drains.
 
     Entry-group consolidation is useful for true split rows, but for dense
@@ -1096,13 +1181,26 @@ def schedule_exit_metrics(tv_raw: list[TradePair], eng_raw: list[TradePair]) -> 
         if key not in tv_sched and eng_qty > 1e-9:
             exit_deltas.append(1.0)
 
-    tv_pnl = sum(t.pnl for t in tv_raw)
-    eng_pnl = sum(e.pnl for e in eng_raw)
+    # The schedule compares the entire position, including every fragment.
+    if money_tick is None:
+        tv_pnl = sum(t.pnl for t in tv_raw)
+        eng_pnl = sum(e.pnl for e in eng_raw)
+        tv_unit = eng_unit = None
+    else:
+        tv_pnl = sum(_printed_number(t.pnl) for t in tv_raw)
+        eng_pnl = sum(_printed_number(e.pnl) for e in eng_raw)
+        tv_unit = _money_unit(money_tick, sum(abs(_printed_number(t.qty)) for t in tv_raw))
+        eng_unit = _money_unit(money_tick, sum(abs(_printed_number(e.qty)) for e in eng_raw))
     pnl_deltas: list[float] = []
-    if abs(tv_pnl) >= PNL_NEAR_ZERO_USD:
+    ticks = None
+    if tv_pnl and abs(tv_pnl) >= _near_zero(tv_unit):
         abs_diff = abs(tv_pnl - eng_pnl)
-        pnl_deltas.append(0.0 if abs_diff < TV_PNL_ROUNDING_EPSILON_USD else abs_diff / abs(tv_pnl))
-    return exit_deltas, pnl_deltas
+        if abs_diff < _rounding_epsilon(eng_unit):
+            abs_diff = 0
+        pnl_deltas.append(float(abs_diff / abs(tv_pnl)))
+        if money_tick is not None:
+            ticks = _pnl_ticks(abs_diff, eng_unit)
+    return exit_deltas, pnl_deltas, ticks
 
 
 def load_strategy_metadata(strategy_dir: Path) -> dict:
@@ -1125,6 +1223,18 @@ def _tv_served_range_ms(meta: dict) -> tuple[int, int] | None:
             return lo, hi
     raise ValueError("NOT COMPARED: tv_served_range_ms requires integer from <= to "
                      f"in UTC milliseconds; got {span!r}")
+
+
+def _tv_trades_cut_end_ms(meta: dict) -> int | None:
+    """Where the tape was cut when it was recorded, in UTC epoch milliseconds:
+    it holds only trades that ended before that time."""
+    if "tv_trades_cut_end_ms" not in meta:
+        return None
+    end_ms = meta["tv_trades_cut_end_ms"]
+    if type(end_ms) is not int:
+        raise ValueError("NOT COMPARED: tv_trades_cut_end_ms requires an integer "
+                         f"in UTC milliseconds; got {end_ms!r}")
+    return end_ms
 
 
 def _apply_declared_tier_override(label: str, meta: dict) -> str:
@@ -1152,31 +1262,122 @@ def tv_timezone_offset(meta: dict) -> int:
     return TV_TZ_BY_NAME.get(tz_name, TV_CSV_TZ_OFFSET_HOURS)
 
 
-def _decimal_entry_price(price: float) -> Fraction | float:
-    # Use the round-trip decimal quote for finite prices.
-    return Fraction(str(price)) if isfinite(price) else price
-
-
 def entry_price_gate(tv_entry_price: Fraction | float) -> Fraction | float:
     ratio = (_DECIMAL_ENTRY_PRICE_GATE_RATIO if isinstance(tv_entry_price, Fraction)
              else ENTRY_PRICE_GATE_RATIO)
     return ratio * abs(tv_entry_price)
 
 
-def _declared_qty_step(meta: dict) -> Decimal | None:
-    """Return a positive finite declared quantity step from inputs.json, if any."""
-    raw = meta.get("qty_step")
-    if raw is None and isinstance(meta.get("syminfo"), dict):
-        raw = meta["syminfo"].get("qty_step")
+def _positive_unit(raw) -> Decimal | None:
     if raw is None or isinstance(raw, bool):
         return None
     try:
-        step = Decimal(str(raw))
+        unit = Decimal(str(raw))
     except (InvalidOperation, ValueError):
         return None
-    if not step.is_finite() or step <= 0:
+    return unit if unit.is_finite() and unit > 0 else None
+
+
+# The units that prices, profits and sizes are judged in.
+UNITS = ("mintick", "point_value", "qty_step")
+# A corpus holds its strategies in these folders and in special-validation/<group>/.
+CORPUS_CATEGORIES = ("basic", "community", "validation", "parity-anomalies")
+# The corpus's own market, at the top of the corpus: its units and the price
+# files that belong to it.
+MARKET_FILE = "market.json"
+MARKET_SCHEMA = "pineforge-corpus-market-v1"
+
+
+class UnitsError(ValueError):
+    """A strategy of a corpus lacks a unit or contradicts the corpus's market."""
+
+
+def _own_units(meta: dict) -> dict[str, list]:
+    """The numbers that inputs.json gives for each unit, the one that counts first:
+    the comparison's own fields, then those for the run (runtime_overrides)."""
+    def part(owner: dict, name: str) -> dict:
+        value = owner.get(name)
+        return value if isinstance(value, dict) else {}
+
+    run = part(meta, "runtime_overrides")
+    named = {
+        "mintick": (meta.get("mintick"), run.get("mintick")),
+        "point_value": (meta.get("point_value"), run.get("pointvalue")),
+        "qty_step": (meta.get("qty_step"), part(meta, "syminfo").get("qty_step"),
+                     run.get("qty_step"), part(run, "syminfo_metadata").get("qty_step")),
+    }
+    return {unit: [number for number in numbers if number is not None]
+            for unit, numbers in named.items()}
+
+
+def _corpus_root(strategy_dir: Path) -> Path | None:
+    """The top of the corpus that holds this strategy, None for a folder elsewhere."""
+    group = strategy_dir.parent
+    if group.name in CORPUS_CATEGORIES:
+        return group.parent
+    if group.parent.name == "special-validation":
+        return group.parent.parent
+    return None
+
+
+def _corpus_market(root: Path) -> tuple[str, set[Path], dict[str, Decimal]] | None:
+    """The corpus's market: its name, its price files and its units."""
+    path = root / MARKET_FILE
+    if not path.exists():
         return None
-    return step
+    try:
+        with path.open(encoding="utf-8") as f:
+            market = json.load(f)
+        name, price_files = market["market"], market["price_files"]
+        units = {unit: _positive_unit(market[unit]) for unit in UNITS}
+        if (market["schema_version"] != MARKET_SCHEMA or not isinstance(price_files, list)
+                or None in units.values()):
+            raise ValueError(f"needs schema_version {MARKET_SCHEMA}, a list of price_files "
+                             f"and a number above zero for {', '.join(UNITS)}")
+        return name, {(root / file).resolve() for file in price_files}, units
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise UnitsError(f"NOT COMPARED: {path} is no market file: {exc!r}") from exc
+
+
+def _strategy_units(strategy_dir: Path, meta: dict) -> tuple[dict[str, Decimal | None], str]:
+    """The units of a strategy, and why one of a corpus can't be compared with them.
+
+    Its own numbers go first. In a corpus, a strategy on the corpus's market
+    takes the missing ones from the market file, and a number of its own that
+    differs stops it. On other prices the market's units would be wrong: there
+    the strategy has to name all three.
+    """
+    own = _own_units(meta)
+    units = {unit: _positive_unit(numbers[0]) if numbers else None
+             for unit, numbers in own.items()}
+    root = _corpus_root(strategy_dir)
+    if root is None:
+        return units, ""
+    refused = f"NOT COMPARED: {strategy_dir.relative_to(root)} names"
+    market = _corpus_market(root)
+    if market is None:      # someone's own corpus: as outside of one
+        return units, ""
+    name, price_files, market_units = market
+    # The price file as the runner takes it: relative to the strategy's
+    # folder, and without one the default feed, which is this market's.
+    if ("ohlcv_csv" not in meta
+            or (strategy_dir / str(meta["ohlcv_csv"])).resolve() in price_files):
+        for unit in UNITS:
+            for number in own[unit]:
+                if _positive_unit(number) != market_units[unit]:
+                    return units, (f"{refused} {unit} {number}, and {MARKET_FILE} "
+                                   f"names {market_units[unit]} for {name}")
+        return market_units, ""
+    reason = f"its prices {meta['ohlcv_csv']} aren't those of {name}"
+    missing = [unit for unit in UNITS if units[unit] is None]
+    return units, f"{refused} no {', '.join(missing)}, and {reason}" if missing else ""
+
+
+def _within_qty_band(tv_qty: Decimal, eng_qty: Decimal, qty_step: Decimal | None) -> bool:
+    """At most half a step apart. Without a step: the band for the profits per unit."""
+    limit = (QTY_NORM_STEPS * Fraction(qty_step) if qty_step is not None
+             else Decimal(str(QTY_NORM_BAND)) * eng_qty)
+    return abs(tv_qty - eng_qty) <= limit
 
 
 def _qty_within_tolerance(
@@ -1185,27 +1386,15 @@ def _qty_within_tolerance(
     *,
     qty_step: Decimal | None = None,
 ) -> bool:
-    """Return whether a matched pair's quantities agree within tolerance.
+    """Whether a matched pair has the same size: at most half a step apart.
 
-    Honors exact equality, sub-step differences below a declared symbol
-    ``qty_step``, and the ``QTY_NORM_BAND`` relative tolerance already used
-    by qty-normalized P&L comparison.
+    Without a step only equal sizes are the same.
     """
     if not (isfinite(tv_qty) and isfinite(eng_qty)):
         return False
-    if tv_qty == eng_qty:
-        return True
-    tv_dec, eng_dec = Decimal(str(tv_qty)), Decimal(str(eng_qty))
-    if (
-        qty_step is not None
-        and tv_qty > 0
-        and eng_qty > 0
-        and abs(tv_dec - eng_dec) < qty_step
-    ):
-        return True
-    if tv_qty > 1e-9 and eng_qty > 1e-9:
-        return abs(tv_dec - eng_dec) <= Decimal(str(QTY_NORM_BAND)) * eng_dec
-    return False
+    if qty_step is None:
+        return tv_qty == eng_qty
+    return _within_qty_band(Decimal(str(tv_qty)), Decimal(str(eng_qty)), qty_step)
 
 
 def _unequal_entry_groups(
@@ -1258,7 +1447,7 @@ def _format_qty_mismatches(
     limit: int = 5,
 ) -> str:
     items = [
-        f"pair {m['pair_index']} (tv={m['tv_qty']:g}, eng={m['eng_qty']:g})"
+        f"pair {m['pair_index']} (tv={m['tv_qty']}, eng={m['eng_qty']})"
         for m in mismatches[:limit]
     ]
     if len(mismatches) > limit:
@@ -1275,9 +1464,9 @@ def align_by_time(tv: list[TradePair], eng: list[TradePair]) -> list[tuple[Trade
     used_eng: set[int] = set()
     j_start = 0
     for tv_t in tv:
-        tv_quote = _decimal_entry_price(tv_t.entry_price)
+        tv_quote = _printed_number(tv_t.entry_price)
         # Quantities are compared as printed, like prices.
-        tv_qty = _decimal_entry_price(tv_t.qty)
+        tv_qty = _printed_number(tv_t.qty)
         price_limit = entry_price_gate(tv_quote)
         # Advance the engine cursor to the first plausibly-matching candidate.
         while j_start < len(eng) and eng[j_start].entry_time < tv_t.entry_time:
@@ -1292,10 +1481,10 @@ def align_by_time(tv: list[TradePair], eng: list[TradePair]) -> list[tuple[Trade
                 break
             if e.direction != tv_t.direction:
                 continue
-            price_gap = abs(_decimal_entry_price(e.entry_price) - tv_quote)
+            price_gap = abs(_printed_number(e.entry_price) - tv_quote)
             if price_gap > price_limit:
                 continue
-            gaps = (price_gap, abs(_decimal_entry_price(e.qty) - tv_qty))
+            gaps = (price_gap, abs(_printed_number(e.qty) - tv_qty))
             if best_gaps is None or gaps < best_gaps:
                 best_gaps = gaps
                 best_j = j
@@ -1370,7 +1559,17 @@ def _price_delta(a: float, b: float) -> float:
     return float(abs(left - right) / max(abs(left), abs(right)))
 
 
-def percentile(xs: list[float], p: float) -> float:
+def _price_gap(a: float, b: float) -> Fraction | float:
+    return abs(_printed_number(a) - _printed_number(b))
+
+
+def _price_within(a: float, b: float, ratio: float, limit: Fraction | None) -> bool:
+    if limit is None:
+        return _price_delta(a, b) < ratio
+    return _price_gap(a, b) <= limit
+
+
+def percentile(xs: list[float | Fraction], p: float | Fraction) -> float | Fraction:
     if not xs: return 0.0
     s = sorted(xs)
     k = (len(s) - 1) * p
@@ -1585,30 +1784,57 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     Keep all tier-affecting and metric-affecting logic inside this function.
     """
     rel = strategy_dir.name
-    if strategy_dir.parent.name in {"basic", "community", "validation", "parity-anomalies"}:
+    if strategy_dir.parent.name in CORPUS_CATEGORIES:
         rel = f"{strategy_dir.parent.name}/{strategy_dir.name}"
     meta = load_strategy_metadata(strategy_dir)
+    units, units_refusal = _strategy_units(strategy_dir, meta)
+    mintick, point_value, qty_step = (units[name] for name in UNITS)
+    units_absent = [name for name in UNITS if units[name] is None]
+    money_tick = (Fraction(mintick) * Fraction(point_value)
+                  if mintick is not None and point_value is not None else None)
     tv_path = strategy_dir / str(meta.get("tv_trades_csv", "tv_trades.csv"))
     eng_path = strategy_dir / "engine_trades.csv"
     history = _history_tick_verdict(strategy_dir, meta)
-    if history:
+    if history and history[0] == "FAIL":
         return VerificationResult(strategy_dir=strategy_dir, rel=rel, label=history[0], notes=history[1],
                                   tv_path=tv_path, eng_path=eng_path, tv_exists=tv_path.exists(),
-                                  eng_exists=eng_path.exists())
+                                  eng_exists=eng_path.exists(), units_absent=units_absent)
+
+    def with_history(result: VerificationResult) -> VerificationResult:
+        if history:
+            status, reason = history
+            result.comparison_status["history_ticks"] = status
+            note = f"history_ticks {status}: {reason}"
+            result.notes = f"{result.notes}\n{note}" if result.notes else note
+        return result
+
     if not tv_path.exists() or not eng_path.exists():
-        return VerificationResult(
+        return with_history(VerificationResult(
             strategy_dir=strategy_dir,
             rel=rel,
             label="missing",
+            units_absent=units_absent,
             notes="tv_trades.csv or engine_trades.csv missing",
             tv_path=tv_path,
             eng_path=eng_path,
             tv_exists=tv_path.exists(),
             eng_exists=eng_path.exists(),
-        )
+        ))
+    # Not before here: a strategy without both lists is missing, whatever its units.
+    if units_refusal:
+        raise UnitsError(units_refusal)
 
     tv_raw_all = parse_trades(tv_path, tz=tv_tzinfo(meta))
     eng_raw_all = parse_trades(eng_path, tz=timezone.utc)
+    # A tape that was cut says nothing about a trade that ended at the cut or
+    # later, so such a trade is compared on neither side.
+    cut_end_ms = _tv_trades_cut_end_ms(meta)
+    cut_rows = []
+    if cut_end_ms is not None:
+        cut_rows = [(side, t) for side, rows in (("TV", tv_raw_all), ("engine", eng_raw_all))
+                    for t in rows if t.exit_time * 1000 >= cut_end_ms]
+        tv_raw_all = [t for t in tv_raw_all if t.exit_time * 1000 < cut_end_ms]
+        eng_raw_all = [t for t in eng_raw_all if t.exit_time * 1000 < cut_end_ms]
     # The entry keys TradingView proves to hold two or more physical entries
     # (distinct non-empty Signals at one time/price/direction) are read from
     # the tape as exported, BEFORE the marks pair off below: an Open row's
@@ -1677,7 +1903,7 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
         closed_tv = sum(not t.open_mark for t in tv_gate)
         count_ok = count_abs_delta == 0
         label = _apply_declared_tier_override("minimal", meta)
-        return VerificationResult(
+        return with_history(VerificationResult(
             strategy_dir=strategy_dir,
             rel=rel,
             label=label,
@@ -1686,6 +1912,8 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
             tv_path=tv_path,
             eng_path=eng_path,
             no_aligned_trades=True,
+            units_absent=units_absent,
+            cut_rows=cut_rows,
             tv_count=len(tv_cmp),
             eng_count=len(eng_cmp),
             tv_raw_count=len(tv),
@@ -1704,7 +1932,7 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
             net_count_abs_delta=abs(tv_gate_n - eng_gate_n),
             gross_unmatched_count=count_abs_delta,
             count_ok=count_ok,
-        )
+        ))
 
     # Resolve parity profile (strict vs production) per probe.
     profile = resolve_profile(strategy_dir, meta)
@@ -1722,6 +1950,17 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
         "count_basis": "unmatched_both_sides",
     }
     grade_percentile = grading_policy["percentile"]
+    rank = Fraction(str(grade_percentile))
+    pnl_limit = PRODUCTION_PNL_TICKS if profile == "production" else STRICT_PNL_TICKS
+    entry_limit = exit_limit = None
+    if mintick is not None:
+        tick = Fraction(mintick)
+        if profile == "production":
+            entry_limit = PRODUCTION_ENTRY_TICKS * tick
+            exit_limit = PRODUCTION_EXIT_TICKS * tick
+        else:
+            entry_limit = STRICT_ENTRY_TICKS * tick
+            exit_limit = STRICT_EXIT_TICKS * tick
 
     def _split_interior(pairs: list[tuple[TradePair, TradePair]]) -> list[tuple[TradePair, TradePair]]:
         if bounds is None:
@@ -1772,26 +2011,37 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     # which is a real divergence; unmatched, it leaves the coverage
     # denominator below, as it always has.
     exit_deltas  = [_price_delta(t.exit_price, e.exit_price) for t, e in gating_matched]
-    # PnL p90 uses *relative-to-tv_pnl*, with near-zero trades excluded so
-    # scratch trades don't blow up the ratio. Mirrors canonical line ~1136.
+    # Scale each comparison by its own position before taking the percentile.
+    # Keep relative P&L for reports and for grading without a money unit.
     pnl_deltas: list[float] = []
+    pnl_ticks: list[Fraction | float] = []
     for t, e in gating_matched:
-        if abs(t.pnl) < PNL_NEAR_ZERO_USD:
+        if money_tick is None:
+            tv_pnl, eng_pnl = t.pnl, e.pnl
+            raw_qty, normalized_qty = e.qty, t.qty
+        else:
+            tv_pnl, eng_pnl = _printed_number(t.pnl), _printed_number(e.pnl)
+            raw_qty, normalized_qty = _printed_number(e.qty), _printed_number(t.qty)
+        tv_unit = _money_unit(money_tick, normalized_qty)
+        if not tv_pnl or abs(tv_pnl) < _near_zero(tv_unit):
             continue
-        comparisons = [(e.pnl - t.pnl, e.qty)]
+        # Keep the position size with each comparison: the actual engine
+        # size for raw money, the reference size after normalization.
+        comparisons = [(eng_pnl - tv_pnl, raw_qty, _money_unit(money_tick, raw_qty))]
         if t.qty > 1e-9 and e.qty > 1e-9 and t.qty != e.qty:
             tv_qty, eng_qty = Decimal(str(t.qty)), Decimal(str(e.qty))
             # Qty-normalized comparison isolates per-unit price/commission
             # parity from tiny equity-derived sizing drift between two
             # independently compounded simulations — but ONLY inside
-            # QTY_NORM_BAND: a large sizing divergence is a bug the PnL gate
-            # must surface, not rescale away.
-            if (eng_qty.is_finite()
-                    and abs(tv_qty - eng_qty) <= Decimal(str(QTY_NORM_BAND)) * eng_qty):
-                comparisons.append((e.pnl * (t.qty / e.qty) - t.pnl, t.qty))
-        abs_diff = min(abs(diff) for diff, _ in comparisons)
-        if abs_diff < TV_PNL_ROUNDING_EPSILON_USD:
+            # QTY_NORM_STEPS (QTY_NORM_BAND without a step): a large sizing
+            # divergence is a bug the PnL gate must surface, not rescale away.
+            if eng_qty.is_finite() and _within_qty_band(tv_qty, eng_qty, qty_step):
+                comparisons.append((eng_pnl * (normalized_qty / raw_qty) - tv_pnl,
+                                    normalized_qty, tv_unit))
+        if any(abs(diff) < _rounding_epsilon(unit) for diff, _, unit in comparisons):
             pnl_deltas.append(0.0)
+            if money_tick is not None:
+                pnl_ticks.append(Fraction(0))
             continue
         # Mechanistic exit-coupled forgiveness (replaces the former heuristic
         # escape hatches): a per-trade PnL miss is forgiven ONLY when it is
@@ -1800,15 +2050,25 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
         # gate owns exit-price correctness; the PnL gate then fails only on
         # UNEXPLAINED money differences (commission, funding, sizing,
         # rounding) — each gate points at a distinct bug class.
-        exit_rel = _price_delta(t.exit_price, e.exit_price)
-        exit_change = (e.exit_price - t.exit_price) * (1 if t.direction == "long" else -1)
-        if exit_rel < thresh["exit"] and any(
-            abs(diff - qty * exit_change) <= TV_PNL_ROUNDING_EPSILON_USD
-            for diff, qty in comparisons
+        exit_change = (e.exit_price - t.exit_price if money_tick is None else
+                       (_printed_number(e.exit_price) - _printed_number(t.exit_price))
+                       * Fraction(point_value))
+        if t.direction != "long":
+            exit_change = -exit_change
+        if _price_within(t.exit_price, e.exit_price, thresh["exit"], exit_limit) and any(
+            abs(diff - qty * exit_change) <= _rounding_epsilon(unit)
+            for diff, qty, unit in comparisons
         ):
             pnl_deltas.append(0.0)
+            if money_tick is not None:
+                pnl_ticks.append(Fraction(0))
+            continue
+        if money_tick is not None:
+            pnl_ticks.append(min(_pnl_ticks(diff, unit) for diff, _, unit in comparisons))
+            pnl_deltas.append(float(min(abs(diff) for diff, _, _ in comparisons) / abs(tv_pnl)))
             continue
         if not (isfinite(t.pnl) and isfinite(e.pnl)):
+            abs_diff = min(abs(diff) for diff, _, _ in comparisons)
             pnl_deltas.append(abs_diff / abs(t.pnl))
             continue
         # Form the scored difference from the decimal amounts before division.
@@ -1821,6 +2081,16 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     entry_p90 = percentile(entry_deltas, grade_percentile)
     exit_p90  = percentile(exit_deltas,  grade_percentile)
     pnl_p90   = percentile(pnl_deltas,   grade_percentile) if pnl_deltas else 0.0
+    pnl_tick_p90 = percentile(pnl_ticks, rank) if money_tick is not None else None
+    # Keep percentage diagnostics comparable across reports. Grade printed
+    # price gaps separately: a percentile of ratios cannot be converted back
+    # to a gap when the trades have different prices.
+    entry_gap = exit_gap = None
+    if mintick is not None:
+        entry_gap = percentile([_price_gap(t.entry_price, e.entry_price)
+                                for t, e in gating_matched + gate_marks], rank)
+        exit_gap = percentile([_price_gap(t.exit_price, e.exit_price)
+                               for t, e in gating_matched], rank)
 
     # Fragmented FIFO grids can have exact entry and position-level close
     # events while entry-grouped consolidation smears exit prices across
@@ -1835,17 +2105,33 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
         or has_cross_entry_fifo_allocation(eng_sched_rows, identity_field="entry_identity")
     )
     if gating_matched and fragmented_fifo and entry_p90 < 1e-12 and count_delta < STRONG_COUNT_DELTA:
-        sched_exit_deltas, sched_pnl_deltas = schedule_exit_metrics(tv_sched_rows, eng_sched_rows)
+        sched_exit_deltas, sched_pnl_deltas, sched_ticks = _schedule_metrics(
+            tv_sched_rows, eng_sched_rows, money_tick=money_tick)
         if sched_exit_deltas:
             sched_exit_p90 = percentile(sched_exit_deltas, grade_percentile)
             if sched_exit_p90 <= exit_p90:
                 exit_deltas = sched_exit_deltas
                 exit_p90 = sched_exit_p90
+                # The schedule scores unmatched quantities (0/100%), not prices.
+                exit_gap = None
         if sched_pnl_deltas:
             sched_pnl_p90 = percentile(sched_pnl_deltas, grade_percentile)
-            if sched_pnl_p90 <= pnl_p90:
+            if (sched_ticks <= pnl_tick_p90 if money_tick is not None
+                    else sched_pnl_p90 <= pnl_p90):
                 pnl_deltas = sched_pnl_deltas
                 pnl_p90 = sched_pnl_p90
+                pnl_tick_p90 = sched_ticks
+
+    if entry_gap is not None:
+        grading_policy["price_limits"] = {
+            "entry": float(entry_limit), "entry_p90": float(entry_gap), "comparison": "<=",
+        }
+        if exit_gap is not None:
+            grading_policy["price_limits"].update(exit=float(exit_limit), exit_p90=float(exit_gap))
+    if pnl_tick_p90 is not None:
+        grading_policy["pnl_ticks"] = {
+            "limit": float(pnl_limit), "p90": float(pnl_tick_p90), "comparison": "<=",
+        }
 
     # --- Report-only field-coverage deltas (NOT gated) ---
     # Extends the historical 4-dimension gate (count/entry/exit/pnl) to qty,
@@ -1862,10 +2148,14 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     pnlpct_deltas = [abs(t.pnl_pct - e.pnl_pct)  # pct-points
                      for t, e in gating_matched
                      if t.pnl_pct is not None and e.pnl_pct is not None]
-    open_mark_pnl_misses = [abs(round(e.pnl, 2) - t.pnl) for t, e in mark_pairs]
+    open_mark_pnl_misses = [
+        abs(round(e.pnl, 2) - t.pnl) if money_tick is None else _price_gap(round(e.pnl, 2), t.pnl)
+        for t, e in mark_pairs
+    ]
     open_mark_pnl_cent_exact = sum(
-        1 for miss in open_mark_pnl_misses if miss < TV_PNL_ROUNDING_EPSILON_USD)
-    open_mark_pnl_max_abs_usd = max(open_mark_pnl_misses, default=0.0)
+        1 for miss, (_, e) in zip(open_mark_pnl_misses, mark_pairs)
+        if miss < _rounding_epsilon(_money_unit(money_tick, e.qty)))
+    open_mark_pnl_max_abs_usd = float(max(open_mark_pnl_misses, default=0.0))
     mfe_deltas    = [relative_max(t.mfe, e.mfe) for t, e in gating_matched if abs(t.mfe) > 1e-9]
     mae_deltas    = [relative_max(t.mae, e.mae) for t, e in gating_matched if abs(t.mae) > 1e-9]
     entry_p100  = max(entry_deltas)  if entry_deltas  else 0.0
@@ -1877,7 +2167,8 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     mae_p90     = percentile(mae_deltas, 0.90) if mae_deltas else 0.0
     unmatched_in_window = max(tv_gate_n, eng_gate_n) - count_matched_n
 
-    entry_ok = entry_p90  < thresh["entry"]
+    entry_ok = (entry_gap <= entry_limit if entry_gap is not None
+                else entry_p90 < thresh["entry"])
     # Count mismatch is a primary reproduction signal. Percent thresholds can
     # hide dozens of missing/extra trades in large strategies, so excellent
     # requires zero unmatched gated trades on either side. An engine-only and
@@ -1888,8 +2179,8 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     # HARD GATES ONLY. The former heuristic escape hatches (tiny_exit_pnl_noise,
     # strong_exit_pnl_coupling, pnl_validated_exit_noise, and the mae_* waivers)
     # are gone. Every remaining tolerance is principled and visible:
-    #   - the declared per-class profile (strict/production, printed in the
-    #     report) absorbs TV's sub-bar broker-emulator drift for trail_* exits;
+    #   - half a tick for a price and the money of half a tick for a profit:
+    #     two lists of one fill can lie as far apart as that;
     #   - the mechanistic exit-coupled PnL forgiveness (pnl_deltas loop above)
     #     stops double-counting a tolerated exit drift as a PnL failure;
     #   - TV-side impossibilities go through the documented anomaly pipeline
@@ -1900,8 +2191,10 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     #   exit     -> exit fill semantics
     #   pnl      -> UNEXPLAINED money drift (commission, funding, sizing, rounding)
     #   coverage -> engine reproduces only a slice of TV's trading history
-    exit_ok  = exit_p90 < thresh["exit"]
-    pnl_ok   = pnl_p90 < thresh["pnl"]
+    exit_ok = (exit_gap <= exit_limit if exit_gap is not None
+               else exit_p90 < thresh["exit"])
+    pnl_ok = (pnl_tick_p90 <= pnl_limit if pnl_tick_p90 is not None
+              else pnl_p90 < thresh["pnl"])
 
     # Coverage: matched fraction of ALL closed TV trades (interior-trimmed when
     # declared), NOT of the self-selected common match window — the
@@ -1936,7 +2229,7 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     # each side; the gated pools and the mark pairs make up those groups.
     qty_mismatches = _find_qty_mismatches(
         gating_matched + gate_marks,
-        qty_step=_declared_qty_step(meta),
+        qty_step=qty_step,
         unequal_groups=_unequal_entry_groups(
             tv_gate + [t for t, _ in gate_marks],
             eng_gate + [e for _, e in gate_marks],
@@ -1968,9 +2261,12 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
     elif (
         tier_cov_strong
         and tier_count_delta < STRONG_COUNT_DELTA
-        and entry_p90 < STRONG_ENTRY_DELTA
-        and exit_p90 < STRONG_EXIT_DELTA
-        and pnl_p90 < STRONG_PNL_DELTA
+        and (entry_gap <= STRONG_ENTRY_TICKS * tick if entry_gap is not None
+             else entry_p90 < STRONG_ENTRY_DELTA)
+        and (exit_gap <= STRONG_EXIT_TICKS * tick if exit_gap is not None
+             else exit_p90 < STRONG_EXIT_DELTA)
+        and (pnl_tick_p90 <= STRONG_PNL_TICKS if pnl_tick_p90 is not None
+             else pnl_p90 < STRONG_PNL_DELTA)
     ):
         label = "strong"
     elif tier_cov_moderate and tier_matched_n / max(tv_gate_n, 1) >= 0.90:
@@ -2010,8 +2306,10 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
                     "distinct-entry multiplicity Δ "
                     f"{distinct_entry_mismatches}")
             notes = "; ".join(failures) if failures else "non-excellent"
+    remarks = [MISSING_UNIT_REMARKS[name] for name in units_absent]
+    notes = "; ".join(filter(None, [notes, *remarks]))
 
-    return VerificationResult(
+    return with_history(VerificationResult(
         strategy_dir=strategy_dir,
         rel=rel,
         label=label,
@@ -2069,7 +2367,10 @@ def analyze_strategy(strategy_dir: Path) -> VerificationResult:
         qty_mismatches=qty_mismatches,
         pnlpct_deltas=pnlpct_deltas,
         grading_policy=grading_policy,
-    )
+        units_absent=units_absent,
+        cut_rows=cut_rows,
+        remarks=remarks,
+    ))
 
 
 def _print_verification(result: VerificationResult, *, show_diffs: int = 0) -> None:
@@ -2082,6 +2383,11 @@ def _print_verification(result: VerificationResult, *, show_diffs: int = 0) -> N
             f"  MISSING (tv: {result.tv_exists}, engine: {result.eng_exists})"
         )
         return
+    if result.cut_rows:
+        print(f"{result.rel}: cut by the list's own end, {len(result.cut_rows)}")
+    for side, t in result.cut_rows:
+        entry, exit_ = (datetime.fromtimestamp(s, tz=timezone.utc) for s in (t.entry_time, t.exit_time))
+        print(f"  {side} #{t.trade_num} entry {entry:%Y-%m-%d %H:%M} exit {exit_:%Y-%m-%d %H:%M} UTC")
     check = lambda b: "OK" if b else "X"
     count_line = (
         f"  Count delta:           {result.count_delta * 100:8.4f}%  "
@@ -2110,6 +2416,7 @@ def _print_verification(result: VerificationResult, *, show_diffs: int = 0) -> N
             f"  Qty mismatches:        {len(result.qty_mismatches):8d}   "
             f"({check(result.qty_ok)}{qty_suffix})\n"
         )
+    remark_lines = "".join(f"  {remark}\n" for remark in result.remarks)
     print(
         f"{result.rel}\n"
         f"  Profile:       {result.profile}\n"
@@ -2123,6 +2430,7 @@ def _print_verification(result: VerificationResult, *, show_diffs: int = 0) -> N
         f"  PnL         p90 delta: {result.pnl_p90    * 100:8.4f}%  ({check(result.pnl_ok)})\n"
         f"  Coverage:              {result.coverage * 100:8.1f}%  ({check(result.coverage_ok)}; unmatched={result.unmatched_total} of {result.coverage_tv_count} TV)\n"
         f"{qty_line}"
+        f"{remark_lines}"
         f"  -- report-only (not gated; MAE/MFE are intrabar-path-limited) --\n"
         f"  Entry/Exit  p99 delta:  {percentile(result.entry_deltas,0.99)*100:.4f}% / {percentile(result.exit_deltas,0.99)*100:.4f}%\n"
         f"  Entry/Exit/PnL p100:   {result.entry_p100*100:.4f}% / {result.exit_p100*100:.4f}% / {result.pnl_p100*100:.4f}%\n"
@@ -2170,7 +2478,7 @@ def verify_one(strategy_dir: Path, *, verbose: bool = True, show_diffs: int = 0)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("strategy_dir", nargs="?", help="Single strategy folder, e.g. corpus/basic/greedy")
     ap.add_argument("--corpus-root", type=Path, default=None,
                     help="Mounted corpus root (default: checkout corpus/).")
@@ -2284,4 +2592,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except UnitsError as stop:
+        # The whole check stops: a grade in other units would say something else.
+        sys.exit(f"error: {stop}")

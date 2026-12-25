@@ -86,7 +86,7 @@ test("the required aggregate covers parallel npm and image jobs on every native 
     assert.equal(job["runs-on"], "${{ matrix.runner }}");
     assert.equal(job.env.PF_ARCH, "${{ matrix.arch }}");
     const corpus = job.steps.find((s: any) => s.with?.repository === "pineforge-4pass/pineforge-corpus");
-    assert.equal(corpus.with.ref, "a35c7c4adf7ac3cdf9b0b193e8640510d49cfd3c");
+    assert.equal(corpus.with.ref, JSON.parse(readFileSync("test/fixtures/release/runtime-inventory.json", "utf8")).corpus_commit);
     assert.equal(corpus.with.lfs, true);
     assert.match(runs(job), /release-artifacts\.mjs package/);
     assert.match(runs(job), /npm ci --no-audit --no-fund/);

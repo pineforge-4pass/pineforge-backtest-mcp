@@ -101,7 +101,7 @@ The other files travel with the release payload even though the offline
 driver does not directly invoke their entry points.
 
 <!-- parity-source:start -->
-Installed payload: pineforge-engine `v1.16.0`, commit `3c492b1139e4f709e3f23d7ad69842650038997f`, verified against release manifest SHA-256 `4885d8751ded6fe2cd806c4cf07ce9bd105e41b5df530a6e180929b1eb9600f0`.
+Installed payload: pineforge-engine `v2.0.0`, commit `442bd7608f2921b8138213ea15e5c9d03843e359`, verified against release manifest SHA-256 `5f3cbe50253ddf9ce85eb115d639fbe98cbde5b0a39e0af299859b1ace948cb3`.
 <!-- parity-source:end -->
 
 The complete local `vendor` inventory is exactly the release's payload files plus

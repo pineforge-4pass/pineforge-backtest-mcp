@@ -11,15 +11,10 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, readlink, realpath } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Instrument } from "./instrument.js";
 import { writeBindInput } from "./bind-input.js";
 import { HUB_IMAGE } from "./release.generated.js";
-import {
-  IMAGE_LAYOUT, IMAGE_PREFIX, OVERLAY_MOUNT, SKIP_REASONS,
-  layoutOf, mentionsOverlay, overlayEnv, skippedWarning, tryOverlay, type Overlay,
-} from "./overlay.js";
 
 // ─── Config ───────────────────────────────────────────────────────────────
 
@@ -229,9 +224,7 @@ export interface DockerBacktestArgs {
   inputs?: ParamMap | Record<string, string>;
   overrides?: ParamMap | Record<string, string>;
   runtime?: RuntimeArgsLike;
-  instrument?: Instrument;
-  /** Filled by the runner with a warning for each way the run differed from what was asked (it ran without the instrument). */
-  notices?: string[];
+  syminfoPath?: string;
 }
 
 function sha256(bytes: Uint8Array): string {
@@ -243,19 +236,22 @@ function strategyCppSha256(cppPath: string): string {
 }
 
 /**
- * The `docker run` arguments of one backtest. `overlayDir` is the instrument's
- * prefix overlay on the host (see overlay.ts): mounted read-only, with the
- * entrypoint pointed at it.
+ * What the engine says of a run it stopped or refused: one JSON line on stdout, {"engine":"pineforge","error":…,"code":…}.
+ * Empty when there is none; a compile or transpile failure speaks on stderr.
  */
-export function dockerBacktestArgs(args: DockerBacktestArgs, overlayDir?: string): string[] {
-  return dockerBacktestArgsWithDigest(args, overlayDir, strategyCppSha256(args.cppPath));
+function engineError(stdout: string): string {
+  for (const line of stdout.split("\n").reverse()) {
+    if (!line.startsWith("{")) continue;
+    try {
+      const said = JSON.parse(line);
+      if (said.engine === "pineforge" && typeof said.error === "string") return `: ${said.error}${said.code ? ` (${said.code})` : ""}`;
+    } catch { /* not a line of the engine's */ }
+  }
+  return "";
 }
 
-function dockerBacktestArgsWithDigest(
-  args: DockerBacktestArgs,
-  overlayDir: string | undefined,
-  strategyCppSha256: string,
-): string[] {
+/** The `docker run` arguments of one backtest. */
+export function dockerBacktestArgs(args: DockerBacktestArgs): string[] {
   const dockerArgs: string[] = [
     "run", "--rm",
     "--network=none",
@@ -284,12 +280,11 @@ function dockerBacktestArgsWithDigest(
   if (r.magnifier_dist !== undefined) {
     dockerArgs.push("-e", `PINEFORGE_MAGNIFIER_DIST=${r.magnifier_dist}`);
   }
-  if (overlayDir) {
-    dockerArgs.push("-v", `${overlayDir}:${OVERLAY_MOUNT}:ro`);
-    for (const [k, v] of Object.entries(overlayEnv(OVERLAY_MOUNT, IMAGE_PREFIX))) dockerArgs.push("-e", `${k}=${v}`);
+  if (args.syminfoPath) {
+    dockerArgs.push("-e", "PINEFORGE_SYMINFO=/in/syminfo.json", "-v", `${args.syminfoPath}:/in/syminfo.json:ro`);
   }
   dockerArgs.push(
-    "-e", `PINEFORGE_STRATEGY_CPP_SHA256=${strategyCppSha256}`,
+    "-e", `PINEFORGE_STRATEGY_CPP_SHA256=${strategyCppSha256(args.cppPath)}`,
     "-v", `${args.cppPath}:/in/strategy.cpp:ro`,
     "-v", `${args.csvPath}:/in/ohlcv.csv:ro`,
     args.image,
@@ -297,46 +292,22 @@ function dockerBacktestArgsWithDigest(
   return dockerArgs;
 }
 
-/**
- * One backtest in a container. With an instrument that has something to apply, the run goes through the prefix
- * overlay (overlay.ts). No overlay is built when there is nothing to apply or when the host cannot
- * link the prefix. If staging fails, no container starts. A run that fails
- * with the overlay and whose stderr names it (a prefix layout the overlay does not mirror, a folder the container
- * cannot mount) is run once more without it. A failure that does not name the overlay is the run's own.
- */
+/** One backtest in a container. */
 export async function dockerBacktest(args: DockerBacktestArgs): Promise<unknown> {
-  const cppSha256 = strategyCppSha256(args.cppPath);
-  let overlay: Overlay | undefined = await tryOverlay(args.instrument, IMAGE_PREFIX, IMAGE_LAYOUT, args.notices, true);
+  const child = spawn("docker", dockerBacktestArgs(args), { stdio: ["ignore", "pipe", "pipe"] });
+  const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
+  if (code !== 0) {
+    throw new Error(
+      `docker exited ${code}${engineError(stdout)}\n` +
+      `stderr (last 2KB):\n${stderr.slice(-2048)}`
+    );
+  }
   try {
-    for (let attempt = 0; ; attempt++) {
-      const child = spawn(
-        "docker",
-        dockerBacktestArgsWithDigest(args, overlay?.dir, cppSha256),
-        { stdio: ["ignore", "pipe", "pipe"] },
-      );
-      const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
-      if (code !== 0) {
-        if (overlay && attempt === 0 && mentionsOverlay(stderr, overlay.dir)) {
-          await overlay.cleanup().catch(() => undefined);
-          overlay = undefined;
-          args.notices?.push(skippedWarning(SKIP_REASONS.run));
-          continue;
-        }
-        throw new Error(
-          `docker exited ${code}\n` +
-          `stderr (last 2KB):\n${stderr.slice(-2048)}`
-        );
-      }
-      try {
-        return JSON.parse(stdout);
-      } catch {
-        throw new Error(
-          `backtest produced non-JSON output (first 500B):\n${stdout.slice(0, 500)}`
-        );
-      }
-    }
-  } finally {
-    await overlay?.cleanup().catch(() => undefined);
+    return JSON.parse(stdout);
+  } catch {
+    throw new Error(
+      `backtest produced non-JSON output (first 500B):\n${stdout.slice(0, 500)}`
+    );
   }
 }
 
@@ -365,6 +336,7 @@ export interface EngineInfo {
   mode: "docker" | "local";
   baked_in: boolean;
   version: string | null;
+  release?: string | null;
   image?: string;
 }
 
@@ -376,10 +348,8 @@ export interface BacktestCall {
   inputs?: ParamMap;
   overrides?: ParamMap;
   runtime?: RuntimeArgsLike;
-  /** The instrument's grid, applied before the run (src/instrument.ts); omitted: the engine's own defaults. */
-  instrument?: Instrument;
-  /** Filled by the runner with a warning for each way the run differed from what was asked (it ran without the instrument). */
-  notices?: string[];
+  /** The instrument as the engine reads it (syminfoFile in src/instrument.ts); omitted: the engine's own defaults. */
+  syminfoPath?: string;
 }
 
 export interface ParityCall {
@@ -492,7 +462,7 @@ export class LocalRunner implements EngineRunner {
     const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
     if (code !== 0) {
       const map: Record<number, string> = { 2: "missing input", 3: "compile failure", 4: "backtest failure", 5: "transpile failure" };
-      throw new Error(`engine ${map[code] ?? "error"} (exit ${code}):\n${stderr.slice(-2048)}`);
+      throw new Error(`engine ${map[code] ?? "error"} (exit ${code})${engineError(stdout)}\n${stderr.slice(-2048)}`);
     }
     return stdout;
   }
@@ -509,7 +479,6 @@ export class LocalRunner implements EngineRunner {
 
   async backtest(call: BacktestCall): Promise<unknown> {
     const dir = await mkdtemp(join(tmpdir(), "pineforge-lr-bt-"));
-    let overlay: Overlay | undefined;
     try {
       const cpp = await readFile(call.cppPath, "utf8");
       const strategyPath = join(dir, "strategy.cpp");
@@ -519,16 +488,12 @@ export class LocalRunner implements EngineRunner {
       await writeFile(join(dir, "ohlcv.csv"), csv, "utf8");
       const env = engineEnv(call);
       env.PINEFORGE_STRATEGY_CPP_SHA256 = cppSha256;
-      // No overlay when there is nothing to apply or none can be built: the run is then the image's own.
-      const real = resolve(this.prefix);
-      overlay = await tryOverlay(call.instrument, real, () => layoutOf(real), call.notices);
-      if (overlay) Object.assign(env, overlayEnv(overlay.dir, real));
+      if (call.syminfoPath) env.PINEFORGE_SYMINFO = call.syminfoPath;
       const out = await this.run(dir, env);
       try { return JSON.parse(out); }
       catch { throw new Error(`backtest produced non-JSON output (first 500B):\n${out.slice(0, 500)}`); }
     } finally {
       rm(dir, { recursive: true, force: true }).catch(() => undefined);
-      await overlay?.cleanup().catch(() => undefined);
     }
   }
 
@@ -562,7 +527,9 @@ export class LocalRunner implements EngineRunner {
   }
 
   async engineInfo(): Promise<EngineInfo> {
-    return { mode: "local", baked_in: true, version: process.env.PINEFORGE_VERSION ?? null };
+    // Both are the release image's own; the engine's version and the release's number can differ from 2.0.1 on.
+    const release = process.env.PINEFORGE_VERSION ?? null;
+    return { mode: "local", baked_in: true, version: process.env.PINEFORGE_ENGINE_VERSION ?? release, release };
   }
 
   async checkImage(): Promise<EngineInfo> {

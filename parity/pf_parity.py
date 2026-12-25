@@ -38,8 +38,8 @@ sys.path.insert(0, str(VENDOR))
 import verify_corpus as vc  # noqa: E402
 from run_strategy import _VALIDATION_META_KEYS  # noqa: E402
 
-GRADER_SHA256 = "15e96daad63d12e12a6f7f953741942a7949617858ef27e5dd8a2833b92c2830"
-GRADER_SOURCE = "pineforge-engine v1.16.0 commit 3c492b1139e4f709e3f23d7ad69842650038997f scripts/verify_corpus.py"
+GRADER_SHA256 = "f10f4f3cb0015313c19459e6e05be7c85cedb00bdba81c830cce888d26e9f276"
+GRADER_SOURCE = "pineforge-engine v2.0.0 commit 442bd7608f2921b8138213ea15e5c9d03843e359 scripts/verify_corpus.py"
 
 PREFIX = Path(os.environ.get("PINEFORGE_PREFIX", "/opt/pineforge"))
 DEFAULT_TIMEOUT_MS = 600_000
@@ -55,7 +55,8 @@ RESERVED_INPUTS = frozenset(_VALIDATION_META_KEYS) | {
     "expected_tier", "validation_overrides", "parity_profile", "trim_bars",
     "warmup_bars", "notes", "tv_metrics_json", "ohlcv_end_ms",
     "runtime_overrides", "syminfo_overrides", "strategy_overrides",
-    "engine_chart_timezone", "bar_ms", "_comment",
+    "engine_chart_timezone", "bar_ms", "_comment", "mintick", "point_value", "qty_step",
+    "aux_security_finer_ohlcv_csv", "aux_security_finer_input_tf",
 }
 RUNTIME_KEYS = {"input_tf", "script_tf", "bar_magnifier", "magnifier_samples", "magnifier_dist"}
 # The instrument spec the Worker resolves from the data API's catalog
@@ -551,8 +552,8 @@ def pair_deltas(t, e, pnl_delta) -> dict:
     }
 
 
-def build_mismatches(result, rep: dict, thresh: dict, display_tz, edges: dict,
-                     better: dict | None, eng_by_better: list | None) -> tuple[list, dict, list]:
+def build_mismatches(result, rep: dict, thresh: dict, display_tz, edges: dict, better: dict | None,
+                     eng_by_better: list | None, money_tick: float | None = None) -> tuple[list, dict, list]:
     warnings = []
     matched = rep["matched"]
     expected = result.matched_count - result.open_mark_pairs
@@ -571,6 +572,18 @@ def build_mismatches(result, rep: dict, thresh: dict, display_tz, edges: dict,
     eligible = [(t, e) for t, e in result.matched if abs(t.pnl) >= vc.PNL_NEAR_ZERO_USD]
     if len(eligible) == len(result.pnl_deltas):
         pnl_by_pair = {key(t, e): d for (t, e), d in zip(eligible, result.pnl_deltas)}
+    other_size = {key(*result.matched[m["pair_index"]]) for m in result.qty_mismatches
+                  if m["pair_index"] < len(result.matched)}
+    limits, money = price_limits(result), (result.grading_policy or {}).get("pnl_ticks")
+
+    def off(name: str, tv_price: float, eng_price: float, share: float) -> bool:
+        return abs(tv_price - eng_price) > limits[name] if name in limits else share >= thresh[name]
+
+    def pnl_off(t, e, share: float) -> bool:
+        if money and money_tick:
+            return share * abs(t.pnl) > money["limit"] * money_tick * abs(e.qty)
+        return share >= thresh["pnl"]
+
     items = []
     for t in rep["tv"]:
         if id(t) not in tv_ids:
@@ -588,11 +601,20 @@ def build_mismatches(result, rep: dict, thresh: dict, display_tz, edges: dict,
         if pd is None and abs(t.pnl) >= vc.PNL_NEAR_ZERO_USD:
             pd = abs(t.pnl - e.pnl) / abs(t.pnl)
         d = pair_deltas(t, e, pd)
-        if d["entry"] >= thresh["entry"] or d["exit"] >= thresh["exit"] or (pd or 0.0) >= thresh["pnl"]:
+        price_off = (off("entry", t.entry_price, e.entry_price, d["entry"])
+                     or off("exit", t.exit_price, e.exit_price, d["exit"]))
+        size_off = key(t, e) in other_size
+        if price_off or size_off or pnl_off(t, e, pd or 0.0):
             deviating += 1
+            hint = None
+            if size_off:
+                hint = (f"Position size differs by {vc.relative_max(t.qty, e.qty) * 100:.2g}%: check the order size, "
+                        "initial capital, pyramiding settings and the range start.")
+            elif not price_off:
+                hint = "Same prices and size but the P&L differs: check commission and slippage."
             items.append({"kind": "deviating_pair", "at": t.entry_time,
                           "tradingview": trade_view(t, display_tz), "pineforge": trade_view(e, display_tz),
-                          "deltas": d, "hint": hint_pair(t, e, d, thresh)})
+                          "deltas": d, "hint": hint})
     items.sort(key=lambda m: m["at"])
     for m in items:
         del m["at"]
@@ -621,15 +643,6 @@ def hint_unmatched(t, side: str, edges: dict, better: dict | None, eng_by_better
             if (e.direction == t.direction and abs(e.entry_time - (t.entry_time + shift)) <= vc.MATCH_WINDOW_SECONDS
                     and abs(e.entry_price - t.entry_price) <= vc.entry_price_gate(t.entry_price)):
                 return f"Lines up with a PineForge trade when the times are read in {better['zone']}."
-    return None
-
-
-def hint_pair(t, e, d: dict, thresh: dict) -> str | None:
-    if t.qty > 1e-9 and e.qty > 1e-9 and abs(t.qty / e.qty - 1.0) > vc.QTY_NORM_BAND:
-        return (f"Position size differs by {abs(t.qty / e.qty - 1.0):.1%}: check the order size, "
-                "initial capital and pyramiding settings.")
-    if d["entry"] < thresh["entry"] and d["exit"] < thresh["exit"] and (d["pnl"] or 0.0) >= thresh["pnl"]:
-        return "Same prices and size but the P&L differs: check commission and slippage."
     return None
 
 
@@ -691,6 +704,18 @@ def pct(x: float) -> str:
     return f"{x * 100:g}%"
 
 
+def price_limits(r) -> dict:
+    """What the grader held the price gaps against, in price units; empty where it knew no tick size and judged shares."""
+    return (r.grading_policy or {}).get("price_limits") or {}
+
+
+def tick_check(name: str, share: float, ticks: float, excellent, strong, passed: bool) -> dict:
+    """A check the grader made in ticks (of price, or of money for the trade's size); `value` stays the relative difference."""
+    return {"name": name, "value": share, "ticks": ticks,
+            "excellent": f"<= {float(excellent):g} ticks", "strong": f"<= {float(strong):g} ticks",
+            "pass_excellent": passed, "pass_strong": ticks <= strong}
+
+
 # Statistics the grader computes only when at least one trade lines up; its
 # no-alignment return leaves them at their zero defaults, which are not measurements.
 UNMEASURED_WITHOUT_ALIGNMENT = (
@@ -713,6 +738,17 @@ def build_checks(r, thresh: dict) -> list[dict]:
                  "pass_excellent": r.count_ok, "pass_strong": r.count_delta < vc.STRONG_COUNT_DELTA}
         return [count] + [{"name": name, "value": None, "note": NOT_MEASURED}
                           for name in ("coverage", "entry price p90", "exit price p90", "P&L p90")]
+    limits, money = price_limits(r), (r.grading_policy or {}).get("pnl_ticks")
+
+    def price_check(name: str, key: str, share: float, tight, wide, wide_share: float, passed: bool) -> dict:
+        if key in limits:
+            ticks = limits[f"{key}_p90"] / limits[key] * float(tight)
+            return tick_check(name, share, ticks, tight, wide, passed)
+        return {"name": name, "value": share,
+                "excellent": f"< {pct(thresh[key])}", "strong": f"< {pct(wide_share)}",
+                "pass_excellent": passed, "pass_strong": share < wide_share}
+
+    other_size = len(r.qty_mismatches)
     return [
         {"name": "trade count", "tradingview": r.tv_gate_count, "pineforge": r.eng_gate_count,
          "value": r.count_delta, "abs": r.count_abs_delta,
@@ -720,20 +756,24 @@ def build_checks(r, thresh: dict) -> list[dict]:
          "pass_excellent": r.count_ok, "pass_strong": r.count_delta < vc.STRONG_COUNT_DELTA},
         {"name": "coverage", "value": r.coverage, "unmatched": r.unmatched_total,
          "of": r.coverage_tv_count,
-         "excellent": f">= {pct(vc.COVERAGE_EXCELLENT)} or <= 1 unmatched",
-         "strong": f">= {pct(vc.COVERAGE_STRONG)} or <= 1 unmatched",
+         "excellent": f">= {pct(vc.COVERAGE_EXCELLENT)}",
+         "strong": f">= {pct(vc.COVERAGE_STRONG)}",
          "moderate": f">= {pct(vc.COVERAGE_MODERATE)}",
          "pass_excellent": r.coverage_ok,
-         "pass_strong": r.coverage >= vc.COVERAGE_STRONG or r.unmatched_total <= 1},
-        {"name": "entry price p90", "value": r.entry_p90,
-         "excellent": f"< {pct(thresh['entry'])}", "strong": f"< {pct(vc.STRONG_ENTRY_DELTA)}",
-         "pass_excellent": r.entry_ok, "pass_strong": r.entry_p90 < vc.STRONG_ENTRY_DELTA},
-        {"name": "exit price p90", "value": r.exit_p90,
-         "excellent": f"< {pct(thresh['exit'])}", "strong": f"< {pct(vc.STRONG_EXIT_DELTA)}",
-         "pass_excellent": r.exit_ok, "pass_strong": r.exit_p90 < vc.STRONG_EXIT_DELTA},
+         "pass_strong": r.coverage >= vc.COVERAGE_STRONG},
+        price_check("entry price p90", "entry", r.entry_p90, vc.STRICT_ENTRY_TICKS, vc.STRONG_ENTRY_TICKS,
+                    vc.STRONG_ENTRY_DELTA, r.entry_ok),
+        price_check("exit price p90", "exit", r.exit_p90, vc.STRICT_EXIT_TICKS, vc.STRONG_EXIT_TICKS,
+                    vc.STRONG_EXIT_DELTA, r.exit_ok),
+        tick_check("P&L p90", r.pnl_p90, money["p90"], money["limit"], vc.STRONG_PNL_TICKS, r.pnl_ok) if money else
         {"name": "P&L p90", "value": r.pnl_p90,
          "excellent": f"< {pct(thresh['pnl'])}", "strong": f"< {pct(vc.STRONG_PNL_DELTA)}",
          "pass_excellent": r.pnl_ok, "pass_strong": r.pnl_p90 < vc.STRONG_PNL_DELTA},
+        # The grader counts a trade of another size like a missing one.
+        {"name": "position size", "value": other_size,
+         "excellent": "0 mismatches", "strong": f"< {pct(vc.STRONG_COUNT_DELTA)} of the trades",
+         "pass_excellent": r.qty_ok,
+         "pass_strong": other_size / max(r.tv_gate_count, r.eng_gate_count, 1) < vc.STRONG_COUNT_DELTA},
         {"name": "distinct entries", "value": r.distinct_entry_mismatches,
          "excellent": "0 mismatches", "pass_excellent": r.distinct_entry_identity_ok},
     ]
@@ -763,6 +803,13 @@ def versions() -> dict:
         codegen = os.environ.get("PINEFORGE_CODEGEN_VERSION") or "unknown"
     return {"engine": os.environ.get("PINEFORGE_ENGINE_VERSION") or "unknown",
             "codegen": codegen, "grader": GRADER_SOURCE, "grader_sha256": GRADER_SHA256}
+
+
+def early_start_warnings(window_log: list[str]) -> list[str]:
+    """The harness's word that its run traded before TradingView's did, as a warning on the range start."""
+    return [f"PineForge's{line.removeprefix('emit-window: the').split(';')[0]}: TradingView's backtest probably began "
+            "later than the range start. Set the range start to its first bar; earlier trades change the position sizes."
+            for line in window_log if line.startswith("emit-window: the run entered at")]
 
 
 # --- main -----------------------------------------------------------------
@@ -876,13 +923,16 @@ def grade(req: dict) -> dict:
         eng_shifted = rep["eng"] if tz_info["better"] else None
         last_ms = bars["last_ms"] if range_end_found is None else min(bars["last_ms"], range_end_found[0])
         edges = {"first_ms": bars["first_ms"], "last_ms": last_ms, "interval_ms": bars["interval_ms"]}
+        ro = meta.get("runtime_overrides") or {}
+        money_tick = ro["mintick"] * ro["pointvalue"] if "mintick" in ro and "pointvalue" in ro else None
         items, counts, mm_warnings = build_mismatches(result, rep, thresh, display_tz, edges,
-                                                      tz_info["better"], eng_shifted)
+                                                      tz_info["better"], eng_shifted, money_tick)
         warnings += mm_warnings
         if passthrough is not None:
             warnings.append("meta_passthrough: graded with the given inputs.json (test only).")
         window_log = [ln.strip() for ln in run_log.splitlines()
                       if ln.strip().startswith(("range-end:", "emit-window:", "magnifier:"))]
+        warnings += early_start_warnings(window_log)
         report_start = first_entry_ms - (bars["interval_ms"] or 0)
         last_entry_ms = max(int(datetime.strptime(r["time"], TV_TIME_FORMAT)
                                 .replace(tzinfo=grader_tz).timestamp()) * 1000 for r in rows if r["entry"])

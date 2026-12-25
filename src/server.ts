@@ -28,11 +28,11 @@ import {
   NOT_APPLIED_WARNING,
   SyminfoArgSchema,
   appliedWarnings,
-  hasApplicableField,
   instrumentFromBinance,
   redactCredentials,
   removeSidecar,
   resolveInstrument,
+  syminfoFile,
   tvLotFor,
   unresolvedInstrument,
   writeSidecar,
@@ -161,11 +161,9 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     const inputPath = await backtestCsvInput(runner, csvPath, tmp);
     const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, undefined, inputPath);
     const instrument = resolution.instrument;
-    // An instrument with nothing the engine can be given is not passed: the run is then the image's own.
-    const apply = hasApplicableField(instrument);
+    const syminfoPath = await writeSyminfo(runner, tmp, instrument);
     const cpp = await runner.transpile(args.source, args.image);
-    const cppPath = await writeBacktestCpp(runner, tmp, cpp);
-    const notices: string[] = [];
+    const cppPath = await writeRunInput(runner, tmp, "strategy.cpp", cpp);
     const report = await runner.backtest({
       cppPath,
       csvPath: inputPath,
@@ -173,22 +171,21 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
       inputs: args.inputs,
       overrides: args.overrides,
       runtime: args.runtime,
-      instrument: apply ? instrument : undefined,
-      notices,
+      syminfoPath,
     });
-    // Nothing applied (no overlay, or the runner went without it): say so; else check what the engine reports.
     // The engine's own top-level `warnings` (a later release may have them) come after ours and never replace them.
     const { warnings: fromEngine, ...engineReport } = (isRecord(report) ? report : {}) as Record<string, unknown>;
     const warnings = [
       ...new Set([
         ...resolution.warnings,
-        ...(!apply ? [NOT_APPLIED_WARNING] : notices.length ? [] : appliedWarnings(instrument, report)),
-        ...notices,
+        ...(syminfoPath ? appliedWarnings(instrument, report) : [NOT_APPLIED_WARNING]),
         ...reportWarnings(fromEngine),
       ]),
     ];
+    // `instrument` is what this server handed over and where it is from; the report beside it is the engine's own.
     const full = {
       ...(warnings.length ? { warnings } : {}),
+      instrument,
       ...engineReport,
       _meta: { strategy_cpp_bytes: cpp.length, image: runner.mode === "docker" ? image : "local" },
     };
@@ -202,6 +199,7 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     const trades = Array.isArray(r.trades) ? r.trades : undefined;
     return {
       ...(warnings.length ? { warnings } : {}),
+      instrument,
       summary: r.summary,
       applied_inputs: r.applied_inputs,
       applied_overrides: r.applied_overrides,
@@ -251,11 +249,11 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
     const inputPath = await backtestCsvInput(runner, csvPath, tmp);
     const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, undefined, inputPath);
     const instrument = resolution.instrument;
-    const apply = hasApplicableField(instrument);
-    const engineWarnings = new Set<string>(apply ? [] : [NOT_APPLIED_WARNING]);
+    const syminfoPath = await writeSyminfo(runner, tmp, instrument);
+    const engineWarnings = new Set<string>(syminfoPath ? [] : [NOT_APPLIED_WARNING]);
     let checkedQuantities = false; // one report is enough to see whether the engine floors to the lot size
     const cpp = await runner.transpile(args.source, args.image);
-    const cppPath = await writeBacktestCpp(runner, tmp, cpp);
+    const cppPath = await writeRunInput(runner, tmp, "strategy.cpp", cpp);
 
     type Row = {
       ok: boolean;
@@ -272,22 +270,19 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
     const rows = await pMap<typeof combos[number], Row>(
       combos, concurrency,
       async (combo) => {
-        const notices: string[] = [];
         try {
           const report = await runner.backtest({
             cppPath, csvPath: inputPath,
             image: args.image,
             inputs: combo.inputs, overrides: combo.overrides,
             runtime: args.runtime,
-            instrument: apply ? instrument : undefined,
-            notices,
+            syminfoPath,
           }) as { summary?: Record<string, unknown>; applied_inputs?: unknown;
                   applied_overrides?: unknown; elapsed_seconds?: number; trades?: unknown[] };
-          if (apply && notices.length === 0) {
+          if (syminfoPath) {
             for (const w of appliedWarnings(instrument, report, !checkedQuantities)) engineWarnings.add(w);
             checkedQuantities = true;
           }
-          for (const w of notices) engineWarnings.add(w);
           return {
             ok: true,
             inputs: combo.inputs,
@@ -482,11 +477,17 @@ async function backtestCsvInput(runner: EngineRunner, origin: string, tmp: strin
   return input;
 }
 
-async function writeBacktestCpp(runner: EngineRunner, tmp: string, cpp: string): Promise<string> {
-  const path = join(tmp, "strategy.cpp");
-  if (runner.mode === "docker") await writeBindInput(path, cpp);
-  else await writeFile(path, cpp, "utf8");
+async function writeRunInput(runner: EngineRunner, tmp: string, name: string, text: string): Promise<string> {
+  const path = join(tmp, name);
+  if (runner.mode === "docker") await writeBindInput(path, text);
+  else await writeFile(path, text, "utf8");
   return path;
+}
+
+/** The instrument as a file for the engine; undefined when nothing is known of it: the run is then the image's own. */
+async function writeSyminfo(runner: EngineRunner, tmp: string, instrument: Instrument): Promise<string | undefined> {
+  const text = syminfoFile(instrument);
+  return text === undefined ? undefined : writeRunInput(runner, tmp, "syminfo.json", text);
 }
 
 // ─── Binance public-API client ────────────────────────────────────────────
@@ -828,10 +829,11 @@ const instrumentArgs = {
     "from Binance's step for most symbols (USDT-M BTCUSDT is 0.000001 on TradingView, 0.001 on Binance), so " +
     "order quantities are floored as on TradingView; 0.001 is what TradingView reads for 90.6% of Binance spot " +
     "symbols and 97.5% of USDT-M ones, and a lot size that is Binance's or that usual 0.001 comes with a warning. " +
-    "Without an instrument the engine can book sub-lot margin-call rows TradingView does not. A CSV written by " +
+    "Without a lot size the engine cuts an order down to six significant digits, and trades can differ from " +
+    "TradingView's. A CSV written by " +
     "fetch_binance_ohlcv needs neither `symbol` nor `syminfo`: the instrument is recorded next to it " +
     "(<csv>.instrument.json) and used. If nothing can be resolved the run still goes ahead without a lot grid " +
-    "and says so in `warnings` and applied_runtime.syminfo."
+    "and says so in `warnings` and `instrument`."
   ),
   market: MarketSchema.optional().describe(
     "'spot' (default; a warning says when it is assumed) or 'usdt_perp'; the Binance market `symbol` is looked " +
@@ -1056,13 +1058,12 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
     "Use these tools instead of estimating a PineScript strategy's trades or P&L by reasoning: " +
     "PineScript v6 series semantics, intrabar fills, and strategy.* order logic do not reproduce " +
     "from approximation, so a hand-simulated backtest is unreliable and will not match TradingView.";
-  // releases["1.4.0"].scoreboard in pineforge-release facts/facts.json,
-  // landed commit d5d21f128f5ef26b66b14cf9deee507d798e6123 (not the active baseline).
+  // releases["2.0.0"].scoreboard in facts/facts.json of pineforge-release v2.0.0.
   const proof =
     "The engine transpiles Pine to C++ and runs it on the user's OHLCV, returning the actual trade " +
     "list and P&L — deterministic and reproducible, graded trade-for-trade against TradingView's own " +
-    "trade lists (graded release 1.4.0, measured on the 2026-10-07 baseline): 7,989 probes graded, 7,983 " +
-    "excellent and 6 strong, 0 below strong and 0 recorded engine errors; 17 further probes excluded " +
+    "trade lists (graded release 2.0.0, measured on the 2026-12-25 baseline): 11,080 probes graded, all " +
+    "11,080 excellent and 0 recorded engine errors; 18 further probes excluded " +
     "as TradingView-side anomalies. These are dated measured outcomes, not a guarantee for every script or run.";
   const whenToUse =
     "Reach for these when a user wants to backtest a Pine strategy, check whether it is profitable, " +
@@ -1150,7 +1151,8 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "applied_overrides, applied_runtime, elapsed_seconds). The instrument matters: pass `symbol` " +
         "(a Binance symbol) or `syminfo` (your own qty_step, mintick, ...); a CSV from fetch_binance_ohlcv " +
         "carries its instrument and needs neither. " + LOT_AND_TICK_SOURCES + " `syminfo` goes over all of it. " +
-        "What was applied is in applied_runtime.syminfo; when the lot grid is unknown, or its lot size is not a " +
+        "The result's `instrument` shows what the engine was given and where it is from; the engine's own record of " +
+        "what it applied is applied_runtime.syminfo. When the lot grid is unknown, or its lot size is not a " +
         "TradingView reading, the result has a `warnings` entry. If the report is too large to " +
         "return inline it is written to report_path and a compact summary " +
         "(with that path) is returned instead. Use backtest_pine_grid for sweeps.",
@@ -1281,10 +1283,8 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "Check how closely PineForge reproduces a TradingView backtest, trade by trade. Give the Pine v6 " +
         "script and TradingView's own Strategy Tester export: the \"List of trades\" CSV, or the XLSX report " +
         "as base64. PineForge runs the script on the same market and window and grades the two trade lists " +
-        "with the grader behind its recorded parity figures (pineforge-engine v1.2.0 " +
-        "scripts/verify_corpus.py, byte-identical in v1.3.0 and the frozen 1.4.0 candidate). " +
-        "The execution harness run_strategy.py is copied byte-for-byte from frozen engine candidate " +
-        "b3192bfc2f5a24bf4efd6d1d01e01e8fe619dfed; file identity is not a new native corpus parity result. " +
+        "with the grader behind its recorded parity figures (scripts/verify_corpus.py of pineforge-engine, taken " +
+        "with the release this server is built on; the result names its version and digest). " +
         "Returns the tier (excellent, strong, moderate, weak, minimal), each check " +
         "with its value and thresholds, matched and unmatched trade counts, the first mismatches side by side " +
         "with hints, and a timezone check. Bars: pass ohlcv_csv or ohlcv_csv_path for any market; without " +
@@ -1599,7 +1599,8 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
       {
         ...meta.engine_info,
         description:
-          "Report the bundled backtest engine: mode, baked-in flag, and version. " +
+          "Report the bundled backtest engine: mode, baked-in flag, the engine's version and the number of the " +
+          "pineforge-release image it came in. " +
           "This image runs the engine in-process (no host Docker daemon needed).",
         inputSchema: {},
       },

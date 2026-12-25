@@ -16,7 +16,7 @@ test("coverageIndex lists all 21 topics with version + legend", () => {
   const idx = coverageIndex();
   assert.equal(idx.topics.length, 21);
   assert.equal(idx.topics.length, COVERAGE.topics.length);
-  assert.equal(idx.coverage_version, "engine v1.4.0 + codegen 1.4.0 (2026-10-08)");
+  assert.equal(idx.coverage_version, "engine v2.0.0 + codegen 2.0.0 (2026-12-25)");
   // legend has the four canonical status keys.
   assert.deepEqual(
     Object.keys(idx.legend).sort(),
@@ -137,10 +137,11 @@ test("checkPineFeature: prose-tagged unsupported id beats namespace prefix (stra
 });
 
 test("checkPineFeature: an unsupported-list hit under a SUPPORTED topic still reports unsupported", () => {
-  // 'strategy.default_entry_qty' is unsupported under the otherwise-supported strategy_orders topic.
-  const r = checkPineFeature("strategy.default_entry_qty");
+  // 'step' is unsupported under the otherwise-supported inputs topic.
+  assert.equal((coverageTopic("inputs") as CoverageTopic).status, "supported");
+  const r = checkPineFeature("step");
   assert.equal(r.status, "unsupported");
-  assert.equal(r.topic, "strategy_orders");
+  assert.equal(r.topic, "inputs");
 });
 
 test("checkPineFeature: trailing () in the query is normalized (input.float())", () => {
@@ -149,7 +150,7 @@ test("checkPineFeature: trailing () in the query is normalized (input.float())",
   assert.equal(r.status, "supported");
 });
 
-// ─── Answers checked against engine v1.3.0 / codegen 1.3.0 ───────────────────
+// ─── Answers checked against the release that coverage_version names ──────────
 
 function expectFeature(feature: string, status: CoverageStatus, topic: string, noteIncludes?: string) {
   const r = checkPineFeature(feature);
@@ -161,25 +162,26 @@ function expectFeature(feature: string, status: CoverageStatus, topic: string, n
 test("check_pine_feature: request.security is partial, scoped to what this server can supply", () => {
   expectFeature("request.security", "partial", "request_security", "this server cannot supply other symbols' bars");
   expectFeature("request.security()", "partial", "request_security", "stops the run");
-  expectFeature("request.security_lower_tf", "partial", "request_security", "string elements are refused");
+  expectFeature("request.security_lower_tf", "partial", "request_security", "with the chart's own bars alone the array is empty");
   expectFeature("barmerge.lookahead_on", "supported", "request_security");
   expectFeature("barmerge.gaps_off", "supported", "request_security");
   expectFeature("request.security", "partial", "request_security", "including one written as a string");
   expectFeature("syminfo.tickerid", "supported", "request_security");
   expectFeature("ticker.heikinashi", "supported", "request_security");
   expectFeature("ticker.standard", "via_transpiler", "request_security");
-  expectFeature("ticker.new", "unsupported", "request_security", "refused");
-  expectFeature("ticker.renko", "unsupported", "request_security");
+  expectFeature("ticker.new", "partial", "request_security", "the chart's own symbol as it is");
+  expectFeature("ticker.renko", "unsupported", "request_security", "stops the run");
 });
 
-test("check_pine_feature: recorded and refused request.* calls are unsupported here, with the reason", () => {
+test("check_pine_feature: request.* calls that need data this server does not have are unsupported, with the reason", () => {
   for (const f of ["request.financial", "request.earnings", "request.dividends", "request.splits"]) {
     expectFeature(f, "unsupported", "request_security", "this server installs none");
   }
-  expectFeature("request.footprint", "unsupported", "request_security", "this server installs none");
-  for (const f of ["request.economic", "request.currency_rate", "request.seed", "request.quandl"]) {
-    expectFeature(f, "unsupported", "request_security", "refused at transpile");
+  for (const f of ["request.footprint", "request.economic", "request.seed", "request.quandl"]) {
+    expectFeature(f, "unsupported", "request_security", "no data on this server");
   }
+  expectFeature("request.currency_rate", "unsupported", "request_security", "no rates on this server");
+  expectFeature("earnings.future_eps", "unsupported", "request_security", "refused");
 });
 
 test("check_pine_feature: drawings are data the strategy reads back; plots, tables and alerts have no effect", () => {
@@ -188,7 +190,7 @@ test("check_pine_feature: drawings are data the strategy reads back; plots, tabl
   }
   expectFeature("line.new", "supported", "drawing_plotting_alerts", "data");
   expectFeature("line.set_color", "unsupported", "drawing_plotting_alerts", "visual setters");
-  expectFeature("line.all", "unsupported", "drawing_plotting_alerts", "does not compile");
+  for (const f of ["line.all", "box.all", "label.all", "linefill.all", "polyline.all"]) expectFeature(f, "supported", "drawing_plotting_alerts");
   for (const f of ["plot", "bgcolor", "table.new", "table", "polyline.new", "alertcondition"]) {
     expectFeature(f, "unsupported", "drawing_plotting_alerts");
   }
@@ -196,9 +198,9 @@ test("check_pine_feature: drawings are data the strategy reads back; plots, tabl
   assert.equal(t.status, "partial");
 });
 
-test("check_pine_feature: checked options and bounds are distinct from published UI step", () => {
+test("check_pine_feature: enforced options and bounds are distinct from the published UI step", () => {
   for (const identifier of ["options", "min", "max"]) {
-    expectFeature(identifier, "partial", "inputs", "checked constraints in the release-image backtest");
+    expectFeature(identifier, "supported", "inputs", "an override outside them stops the backtest");
   }
   expectFeature("step", "unsupported", "inputs", "not an enforced numeric lattice");
   const topic = coverageTopic("inputs") as CoverageTopic;
@@ -208,7 +210,7 @@ test("check_pine_feature: checked options and bounds are distinct from published
 
 test("check_pine_feature: lifecycle answers (calc_on_order_fills, varip, indicator, import)", () => {
   expectFeature("calc_on_order_fills", "supported", "engine_lifecycle");
-  expectFeature("calc_on_every_tick", "unsupported", "engine_lifecycle");
+  expectFeature("calc_on_every_tick", "supported", "engine_lifecycle", "a backtest has none");
   expectFeature("varip", "supported", "engine_lifecycle");
   expectFeature("indicator", "unsupported", "engine_lifecycle", "strategies only");
   expectFeature("indicator()", "unsupported", "engine_lifecycle");
@@ -222,7 +224,7 @@ test("check_pine_feature: identifiers that prose inside unsupported entries used
   expectFeature("ta.change", "supported", "ta");
   expectFeature("na", "supported", "na");
   expectFeature("color", "supported", "color");
-  expectFeature("math.random", "partial", "math", "not TradingView's generator");
+  expectFeature("math.random", "partial", "math", "with a seed, TradingView's numbers");
   assert.notEqual(checkPineFeature("string").status, "unsupported");
   assert.notEqual(checkPineFeature("line").status, "unsupported");
 });
@@ -235,11 +237,15 @@ test("check_pine_feature: transpiler-emitted functions report via_transpiler, no
   expectFeature("math.abs", "via_transpiler", "math");
   expectFeature("math.sum", "supported", "math");
   expectFeature("array.new", "via_transpiler", "arrays_maps_udts");
-  expectFeature("strategy.convert_to_account", "via_transpiler", "strategy_orders", "no FX adjustment");
-  expectFeature("color.rgb", "via_transpiler", "color");
+  expectFeature("strategy.convert_to_account", "partial", "strategy_orders", "no currency rates");
+  expectFeature("strategy.default_entry_qty", "supported", "strategy_orders");
+  for (const f of ["color.rgb", "color.from_gradient"]) expectFeature(f, "via_transpiler", "color");
+  for (const f of ["array.slice", "array.new_color", "array.new_table"]) expectFeature(f, "via_transpiler", "arrays_maps_udts");
+  expectFeature("array.new_line", "partial", "arrays_maps_udts", "history");
+  expectFeature("str.tostring", "supported", "str", "arrays and matrices");
 });
 
-test("check_pine_feature: state, time and timeframe answers match engine v1.3.0", () => {
+test("check_pine_feature: state, time and timeframe answers", () => {
   expectFeature("strategy.margin_liquidation_price", "supported", "strategy_state");
   expectFeature("barstate.islast", "supported", "strategy_state");
   expectFeature("barstate.islastconfirmedhistory", "partial", "strategy_state");
@@ -247,25 +253,28 @@ test("check_pine_feature: state, time and timeframe answers match engine v1.3.0"
   expectFeature("strategy.risk.max_intraday_filled_orders", "supported", "strategy_risk");
   expectFeature("session.isfirstbar_regular", "supported", "time_session_timezone");
   expectFeature("timenow", "partial", "time_session_timezone", "wall clock");
-  expectFeature("timeframe.from_seconds", "unsupported", "timeframe_parsing");
+  expectFeature("timeframe.from_seconds", "via_transpiler", "timeframe_parsing");
   expectFeature("timeframe.isticks", "supported", "timeframe_parsing");
-  expectFeature("color.from_gradient", "unsupported", "color", "default color");
 });
 
-test("engine_lifecycle: the C ABI inventory is engine v1.4.0's header (81 declarations, 17 of them generated exports) plus codegen 1.4.0's four undeclared receipt exports", () => {
-  const t = coverageTopic("engine_lifecycle") as CoverageTopic;
-  assert.match(t.detail, /pineforge\.h has 81 PF_API declarations: 64 runtime implementations and seventeen per-strategy generated exports/);
-  assert.match(t.detail, /six of them the checked-settings entry points/);
-  assert.match(t.detail, /two the execution-capability entry points \(strategy_capabilities_api_version and strategy_capabilities_receipt\)/);
-  assert.match(t.detail, /A strategy generated by codegen 1\.4\.0 also exports four receipt entry points that the header does not declare: strategy_confirmed_bar_api_version and strategy_confirmed_bar_receipt, and strategy_order_shapes_api_version and strategy_order_shapes_receipt; this server calls none of them\./);
-});
-
-test("check_pine_feature: maps are their own partial topic (string keys, primitive values)", () => {
-  expectFeature("map.put", "partial", "maps", "string keys");
-  expectFeature("map", "partial", "maps");
+test("check_pine_feature: maps are their own topic, with every key type Pine has", () => {
+  expectFeature("map.put", "supported", "maps");
+  expectFeature("map", "supported", "maps", "every key type");
   const r = checkPineFeature("map.whatever");
   assert.equal(r.topic, "maps");
-  assert.equal(r.status, "partial");
+  assert.equal(r.status, "supported");
+});
+
+test("the catalog names one release only: no older version is left in any entry", () => {
+  const release = /engine v(\d+\.\d+\.\d+) \+ codegen (\d+\.\d+\.\d+)/.exec(COVERAGE.coverage_version)!;
+  for (const t of COVERAGE.topics) {
+    const entries = [t.supported, t.partial ?? [], t.via_transpiler ?? [], t.unsupported].flat();
+    for (const text of [t.summary, t.detail, ...entries]) {
+      for (const [, version] of text.matchAll(/\b(?:v|codegen |engine )(\d+\.\d+\.\d+)\b/g)) {
+        assert.ok(release.slice(1).includes(version!), `${t.id}: ${version} in "${text.slice(0, 80)}..."`);
+      }
+    }
+  }
 });
 
 // Bare (undotted, lowercase) tokens that are real Pine or engine identifiers. Any other
@@ -314,15 +323,11 @@ test("every prefix_map and alias_map target is a real topic", () => {
   }
 });
 
-test("review fixes: matrix.rank/trace, str.tostring, input.source, arrays, @annotations", () => {
+test("review fixes: matrix.rank/trace, input.source, arrays, @annotations", () => {
   expectFeature("matrix.rank", "supported", "numeric_matrices");
   expectFeature("matrix.trace", "supported", "numeric_matrices");
-  expectFeature("str.tostring", "partial", "str", "array argument");
   expectFeature("input.source", "partial", "inputs", "hlcc4");
   expectFeature("input.float", "supported", "inputs");
-  expectFeature("array.slice", "partial", "arrays_maps_udts", "aliases");
-  expectFeature("array.new_color", "unsupported", "arrays_maps_udts");
-  expectFeature("array.new_table", "unsupported", "arrays_maps_udts");
   expectFeature("array.new_float", "via_transpiler", "arrays_maps_udts");
   expectFeature("@strategy_alert_message", "unsupported", "logging_errors");
 });

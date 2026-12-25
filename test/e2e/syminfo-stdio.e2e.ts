@@ -1,10 +1,10 @@
 /**
- * stdio E2E for the instrument grid: a real MCP client spawns the server and runs
- * backtest_pine on a frozen BTCUSDT 4h feed (EMA 20/50 crossover, 100% of equity,
- * 0.1% commission) through the real engine image. Without an instrument the engine
- * books four sub-lot margin-call rows (24 rows; the first is 4.201e-08 BTC); with the
- * instrument's lot size it books none (20 rows). Every row is compared with the ones
- * the engine harness produced on the same feed (test/fixtures/syminfo).
+ * stdio E2E for backtest_pine and its instrument: a real MCP client spawns the server and
+ * runs a frozen BTCUSDT 4h feed (EMA 20/50 crossover, 100% of equity, 0.1% commission)
+ * through the real engine image. Without an instrument the engine cuts an order down to
+ * six significant digits; with one it floors it to the lot size. Every row is compared with
+ * the ones recorded on the same feed (test/fixtures/syminfo), and one whole report with
+ * the one the release image prints when it is run by itself.
  *
  *   PF_E2E_SYMINFO_CSV   optional local path to the same frozen feed (2188 bars; sha256 checked),
  *                        default test/fixtures/syminfo/btcusdt-4h-2188.csv
@@ -28,8 +28,9 @@
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
@@ -86,11 +87,10 @@ type Row = Record<(typeof FIELDS)[number], number | boolean>;
 const rowsOf = (trades: Array<Record<string, unknown>>): Row[] =>
   trades.map((t) => Object.fromEntries(FIELDS.map((f) => [f, t[f]])) as Row);
 
-const DUST = 0.00001;
-const INSTRUMENT = {
-  qty_step: 0.00001, mintick: 0.01, pointvalue: 1, mincontract: 0.00001, type: "crypto",
-  currency: "USDT", basecurrency: "BTC",
-};
+// What the engine keeps a record of; the tick and the point value it applies without one.
+const RECORDED = { qty_step: 0.00001, mincontract: 0.00001, type: "crypto", currency: "USDT", basecurrency: "BTC" };
+const INSTRUMENT = { ...RECORDED, mintick: 0.01, pointvalue: 1 };
+const onGrid = (qty: number, step: number) => Math.abs(qty / step - Math.round(qty / step)) < 1e-6;
 // The provenance warnings and the market note, written out (the contract's text).
 const EXCHANGE_WARNING = (label: string) =>
   `lot size for ${label} is the exchange's lot step, not a TradingView reading: order quantities may differ from TradingView's`;
@@ -102,7 +102,7 @@ const NO_MARKET_WARNING = (symbol: string) =>
 const WARNING_START =
   "instrument grid unavailable for ";
 const WARNING_BODY =
-  "order quantity is not floored to a lot size, so the run can contain sub-lot margin-call rows that TradingView does not book";
+  "order quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from TradingView's";
 
 let pine: string;
 let feed: string;
@@ -173,17 +173,21 @@ async function tool(name: string, args: Record<string, unknown>, c: Client = cli
 const backtest = (extra: Record<string, unknown> = {}, path = CSV_PATH!) =>
   tool("backtest_pine", { source: pine, ohlcv_csv_path: map(path), ...extra });
 
-const summarize = (rows: Row[]) =>
-  `${rows.length} rows, ${rows.filter((r) => (r.qty as number) < DUST).length} below ${DUST}` +
-  (rows.length > 1 ? `, second row qty ${rows[1]!.qty}` : "");
+/** The engine's record names the lot size, and every trade is a whole number of lots. */
+function flooredTo(r: Record<string, any>, step: number): void {
+  assert.deepEqual([r.applied_runtime.syminfo.qty_step, r.applied_runtime.syminfo.mincontract], [step, step]);
+  assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, r.applied_runtime.syminfo);
+  assert.ok(r.trades.length > 0, "the run did not trade");
+  assert.ok(r.trades.every((t: { qty: number }) => t.qty >= step && onGrid(t.qty, step)), "a trade is not a multiple of the lot size");
+}
 
-test("BEFORE: no instrument given: the run is the image's own, gridless (24 rows, 4 dust), and the result says so", async () => {
+test("no instrument given: the run is the image's own, without a lot size, and the result says so", async () => {
   const r = await backtest();
   const rows = rowsOf(r.trades);
-  assert.deepEqual(rows, EXPECTED.gridless, `rows differ from the gridless engine tape (${summarize(rows)})`);
-  assert.equal(rows.filter((x) => (x.qty as number) < DUST).length, 4);
-  assert.equal(rows[2]!.qty, 4.2014361600895e-08);
-  // nothing to apply: no overlay, the image's own report (no applied_runtime.syminfo), and the plain statement
+  assert.deepEqual(rows, EXPECTED.gridless);
+  assert.ok(rows.some((x) => !onGrid(x.qty as number, INSTRUMENT.qty_step)), "every size happens to be a multiple of the lot size");
+  // nothing to hand over: the image's own report (no applied_runtime.syminfo), and the plain statement
+  assert.deepEqual(r.instrument, { schema: "pineforge-instrument/v1", resolved: false, reason: "no symbol, syminfo or sidecar was given" });
   assert.equal("syminfo" in r.applied_runtime, false, JSON.stringify(r.applied_runtime));
   assert.equal("syminfo" in r.fingerprint.provenance.runtime, false);
   assert.ok(Array.isArray(r.warnings) && r.warnings.length === 2, `warnings: ${JSON.stringify(r.warnings)}`);
@@ -192,25 +196,59 @@ test("BEFORE: no instrument given: the run is the image's own, gridless (24 rows
   assert.equal(r.warnings[1], "no instrument was applied: the engine ran with its defaults (no lot size, tick 0.01, point value 1)");
 });
 
-test("AFTER: syminfo given: the lot grid is applied (20 rows, 0 dust), as the engine harness books it", async () => {
+test("syminfo given: every order is floored to the lot size, and the result shows what was handed over and what was applied", async () => {
   const r = await backtest({ syminfo: INSTRUMENT });
   const rows = rowsOf(r.trades);
-  assert.equal(rows.length, 20, `expected 20 rows, got ${summarize(rows)}`);
-  assert.equal(rows.filter((x) => (x.qty as number) < DUST).length, 0, `dust rows remain: ${summarize(rows)}`);
-  assert.equal(rows[0]!.qty, 0.08968000000000001);
-  assert.equal(rows[1]!.qty, 0.10556000000000001);
   assert.deepEqual(rows, EXPECTED.gridded);
+  assert.ok(rows.length > 0 && rows.every((x) => (x.qty as number) >= INSTRUMENT.qty_step && onGrid(x.qty as number, INSTRUMENT.qty_step)));
   assert.equal(r.warnings, undefined);
-  // what was applied is in the report and in the fingerprint
-  const applied = r.applied_runtime.syminfo;
-  assert.deepEqual(
-    { ...applied, source: undefined },
-    { schema: "pineforge-instrument/v1", resolved: true, ...INSTRUMENT, source: undefined },
-  );
-  assert.deepEqual(applied.source, { kind: "user" });
-  assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, applied);
-  assert.equal(r.applied_runtime.input_tf, "", "the engine's own applied_runtime fields are still there");
-  assert.equal(r.summary.total_trades, 20);
+  assert.deepEqual(r.instrument, { schema: "pineforge-instrument/v1", resolved: true, ...INSTRUMENT, source: { kind: "user" } });
+  // the engine's own record, in the report and in the fingerprint
+  assert.deepEqual(r.applied_runtime.syminfo, RECORDED);
+  assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, RECORDED);
+});
+
+function release(args: string[]): string {
+  const lock = JSON.parse(readFileSync(here("../../release-lock.json"), "utf8"));
+  return execFileSync("docker", ["run", "--rm", "--network=none", ...args, `${lock.image.repository}@${lock.image.digest}`],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+test("the report is the release image's own: run by itself on the same script, prices and settings, it prints the same one", async () => {
+  const settings = { inputs: { "Fast Length": 8, "Slow Length": 30 }, overrides: { initial_capital: 50000, commission_value: 0.04 } };
+  const asText = (values: Record<string, number>) => JSON.stringify(Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v)])));
+  const { warnings, instrument, _meta, ...served } = await backtest({ syminfo: INSTRUMENT, ...settings });
+  assert.equal(warnings, undefined);
+  const input = (name: string, text: string) => {
+    const path = join(WORKDIR, name);
+    writeFileSync(path, text);
+    chmodSync(path, 0o644);
+    return ["-v", `${path}:/in/${name}:ro`];
+  };
+  const cpp = release(["-e", "PINEFORGE_TRANSPILE_ONLY=1", ...input("strategy.pine", pine)]);
+  const alone = JSON.parse(release([
+    ...input("strategy.cpp", cpp), "-e", `PINEFORGE_STRATEGY_CPP_SHA256=${createHash("sha256").update(cpp).digest("hex")}`,
+    ...input("ohlcv.csv", feed), ...input("syminfo.json", JSON.stringify(INSTRUMENT)), "-e", "PINEFORGE_SYMINFO=/in/syminfo.json",
+    "-e", `PINEFORGE_INPUTS=${asText(settings.inputs)}`, "-e", `PINEFORGE_OVERRIDES=${asText(settings.overrides)}`,
+  ]));
+  assert.ok(alone.trades.length > 0);
+  // Two values belong to the one run: how long it took, and where its price file lay.
+  for (const report of [served, alone]) { delete report.elapsed_seconds; delete report.input.ohlcv; }
+  assert.deepEqual(served, alone);
+});
+
+test("a run the engine stops tells the engine's own reason, not only that it failed", async () => {
+  const failing = async (extra: Record<string, unknown>) => {
+    const r = await client.callTool({ name: "backtest_pine", arguments: { source: pine, ohlcv_csv_path: map(CSV_PATH!), ...extra } }, undefined, { timeout: 600_000 });
+    assert.equal(r.isError, true);
+    return (r.content as Array<{ text?: string }>).map((c) => c.text ?? "").join("\n");
+  };
+  const [own, timeframe] = await Promise.all([
+    failing({ source: '//@version=6\nstrategy("Stops itself")\nif bar_index == 50\n    runtime.error("the script stops here on purpose")\n' }),
+    failing({ runtime: { input_tf: "240", script_tf: "60" } }),
+  ]);
+  assert.match(own, /exit(?:ed)? 4\)?: the script stops here on purpose \(strategy_runtime_error\)/);
+  assert.match(timeframe, /script timeframe must be coarser than or equal to input timeframe.* \(run_options_rejected\)/);
 });
 
 test("a gridless and a gridded run never share a fingerprint", async () => {
@@ -228,9 +266,11 @@ test("symbol: the instrument resolved from Binance's exchangeInfo gives the same
   const r = await backtest({ symbol: "BTCUSDT", market: "spot" });
   assert.deepEqual(rowsOf(r.trades), EXPECTED.gridded);
   assert.deepEqual(stubHits, ["/api/v3/exchangeInfo"]);
-  const applied = r.applied_runtime.syminfo;
-  assert.deepEqual({ ...applied, source: undefined }, { schema: "pineforge-instrument/v1", resolved: true, ...INSTRUMENT, source: undefined });
-  assert.deepEqual(applied.source, { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "symbol" });
+  assert.deepEqual(r.instrument, {
+    schema: "pineforge-instrument/v1", resolved: true, ...INSTRUMENT,
+    source: { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "symbol" },
+  });
+  assert.deepEqual(r.applied_runtime.syminfo, RECORDED);
   assert.equal(r.warnings, undefined);
 });
 
@@ -252,14 +292,11 @@ test("fetch_binance_ohlcv records the instrument; backtest_pine uses it with no 
   const r = await backtest({}, out);
   assert.deepEqual(rowsOf(r.trades), EXPECTED.gridded);
   assert.deepEqual(stubHits, [], "the sidecar was enough: nothing was looked up");
-  assert.deepEqual(r.applied_runtime.syminfo.source, { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "sidecar" });
+  assert.deepEqual(r.instrument.source, { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "sidecar" });
   assert.equal(r.warnings, undefined);
 });
 
-test("ticker and tickerid are neither applied nor reported, and the syminfo argument refuses them", async () => {
-  const r = await backtest({ syminfo: INSTRUMENT });
-  assert.equal("ticker" in r.applied_runtime.syminfo, false);
-  assert.equal("tickerid" in r.applied_runtime.syminfo, false);
+test("the syminfo argument refuses a ticker", async () => {
   const refused = await client.callTool({
     name: "backtest_pine",
     arguments: { source: pine, ohlcv_csv_path: map(CSV_PATH!), syminfo: { ...INSTRUMENT, ticker: "BTCUSDT" } },
@@ -269,40 +306,31 @@ test("ticker and tickerid are neither applied nor reported, and the syminfo argu
 
 test("TradingView's lot size beats Binance's on the real engine: USD-M BTCUSDT is 0.000001 here, 0.001 on Binance", async () => {
   const r = await backtest({ symbol: "BTCUSDT", market: "usdt_perp" });
-  const applied = r.applied_runtime.syminfo;
-  assert.deepEqual([applied.resolved, applied.qty_step, applied.mincontract, applied.mintick], [true, 0.000001, 0.000001, 0.1]);
-  assert.deepEqual(applied.source, { kind: "tradingview", market: "usdt_perp", symbol: "BTCUSDT", via: "symbol" });
+  assert.deepEqual([r.instrument.resolved, r.instrument.mintick], [true, 0.1]);
+  assert.deepEqual(r.instrument.source, { kind: "tradingview", market: "usdt_perp", symbol: "BTCUSDT", via: "symbol" });
   assert.equal(r.warnings, undefined);
-  assert.ok(r.trades.length > 0, "the run traded");
-  assert.equal(r.trades.filter((t: { qty: number }) => t.qty < 0.000001).length, 0);
-  assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, applied);
+  flooredTo(r, 0.000001);
 });
 
 test("a listing newer than the table gets TradingView's usual 0.001 on the real engine (not Binance's 0.01), and the result says so", async () => {
   const r = await backtest({ symbol: "NEWCOINUSDT", market: "spot" });
-  const applied = r.applied_runtime.syminfo;
-  assert.deepEqual([applied.resolved, applied.qty_step, applied.mincontract, applied.mintick, applied.source.kind], [true, 0.001, 0.001, 0.01, "default"]);
+  assert.deepEqual([r.instrument.resolved, r.instrument.mintick, r.instrument.source.kind], [true, 0.01, "default"]);
   assert.deepEqual(r.warnings, [DEFAULT_WARNING("Binance spot NEWCOINUSDT", "0.001")]);
-  assert.ok(r.trades.length > 0, "the run traded");
-  assert.equal(r.trades.filter((t: { qty: number }) => t.qty < 0.001).length, 0, "no row below one lot");
-  assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, applied);
+  flooredTo(r, 0.001);
 });
 
 test("a symbol TradingView does not list gets Binance's lot step on the real engine, kind exchange, and the exchange warning", async () => {
   const r = await backtest({ symbol: "AIXBTUSDC", market: "spot" });
-  const applied = r.applied_runtime.syminfo;
-  assert.deepEqual([applied.resolved, applied.qty_step, applied.mincontract, applied.mintick, applied.currency, applied.source.kind],
-    [true, 0.0001, 0.0001, 0.01, "USDC", "exchange"]);
+  assert.deepEqual([r.instrument.resolved, r.instrument.mintick, r.instrument.source.kind], [true, 0.01, "exchange"]);
+  assert.equal(r.applied_runtime.syminfo.currency, "USDC");
   assert.deepEqual(r.warnings, [EXCHANGE_WARNING("Binance spot AIXBTUSDC")]);
-  assert.ok(r.trades.length > 0, "the run traded");
-  assert.equal(r.trades.filter((t: { qty: number }) => t.qty < 0.0001).length, 0, "no row below one lot");
-  assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, applied);
+  flooredTo(r, 0.0001);
 });
 
 test("symbol without market: spot is assumed, and the result says so; the rows are the spot ones", async () => {
   const r = await backtest({ symbol: "BTCUSDT" });
   assert.deepEqual(rowsOf(r.trades), EXPECTED.gridded);
-  assert.deepEqual(r.applied_runtime.syminfo.source, { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "symbol" });
+  assert.deepEqual(r.instrument.source, { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "symbol" });
   assert.deepEqual(r.warnings, [NO_MARKET_WARNING("BTCUSDT")]);
 });
 
@@ -315,10 +343,11 @@ test("a report too large to return inline still carries the instrument and the w
       source: pine, ohlcv_csv_path: map(CSV_PATH!), report_path: map(join(WORKDIR, "offloaded.json")),
     }, small);
     assert.equal(r.truncated, true);
+    assert.equal(r.instrument.resolved, false);
     assert.equal("syminfo" in r.applied_runtime, false);
     assert.equal(r.warnings.length, 2);
     assert.match(r.warnings[1], /^no instrument was applied/);
-    assert.equal(r.total_trades, 24);
+    assert.equal(r.total_trades, EXPECTED.gridless.length);
   } finally {
     await small.close();
   }

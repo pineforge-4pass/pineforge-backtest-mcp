@@ -116,8 +116,9 @@ and receipt acceptance/refusal rather than actual runtime execution.
 
 Each entry point runs the existing parity, syminfo and negative stdio suites,
 plus an identity assertion. The declared top-level test counts are respectively
-1, 11, 19 and 1. Parity additionally requires agreement for all 30 seeded probes.
-The corpus is pinned to commit `a35c7c4adf7ac3cdf9b0b193e8640510d49cfd3c`, the
+1, 13, 19 and 1. Parity additionally requires agreement for all 30 seeded probes.
+The corpus is pinned to commit `11ef0350f60a27245f400b669a6edb329a1dfca6`, the one
+that engine v2.0.0 pins and is graded on, the
 original LFS feed is SHA-256 checked, and the vendored resampler derives 15m
 bars. The frozen BTC feed must match the committed 2188-bar syminfo hash.
 Required negative-case probes must exist and contain source/trades.

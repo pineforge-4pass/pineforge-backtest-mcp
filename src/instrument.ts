@@ -1,11 +1,11 @@
 /**
  * The instrument a backtest runs on: lot size, tick size, point value, type and currencies.
  *
- * The engine knows nothing of the instrument unless it is told: with no lot grid
- * (`qty_step`) a 100%-of-equity order can overshoot margin by a hair and the engine
- * books a sub-lot margin-call row that TradingView does not. This module builds the
- * `pineforge-instrument/v1` object that docker/pf_run_json.py applies through the
- * engine's C ABI. The lot size is the user's own, else TradingView's own reading for that
+ * The engine knows nothing of the instrument unless it is told: with no lot size
+ * (`qty_step`) it cuts an order down to six significant digits, and trades can differ
+ * from TradingView's. This module builds the `pineforge-instrument/v1` object;
+ * `syminfoFile` is the part of it that the engine reads itself, one flat JSON file
+ * (PINEFORGE_SYMINFO). The lot size is the user's own, else TradingView's own reading for that
  * Binance symbol (the embedded table, src/tv-grid.ts), else for a symbol TradingView does not
  * list Binance's LOT_SIZE.stepSize, else for a listing newer than the table TradingView's usual
  * 0.001 (a market the table has no usual lot size for takes Binance's step); the tick size and
@@ -14,8 +14,8 @@
  *
  * Every number is finite and within 1e-12..1e12 and every string is at most 64
  * printable ASCII characters, or it is dropped (and named in `source.dropped`).
- * A run is never refused for want of an instrument: it goes ahead, says so in
- * `applied_runtime.syminfo`, and carries a warning.
+ * A run is never refused for want of an instrument: it goes ahead, and the result says so
+ * in `instrument` and in a warning.
  */
 
 import { createHash } from "node:crypto";
@@ -116,8 +116,8 @@ const shortText = z.string().min(1).max(STRING_MAX).regex(/^[\x20-\x7e]+$/, "pri
 
 export const SyminfoArgSchema = z.object({
   qty_step: stepNumber.describe(
-    "Lot size in base units: order quantities are floored to a multiple of it. This is what removes " +
-    "sub-lot rows. Defaults to mincontract when only that is given."
+    "Lot size in base units: order quantities are floored to a multiple of it. " +
+    "Defaults to mincontract when only that is given."
   ).optional(),
   mincontract: stepNumber.describe(
     "syminfo.mincontract: the smallest tradable quantity step (TradingView reports the lot size here). " +
@@ -138,9 +138,14 @@ export function unresolvedInstrument(reason: string, source?: InstrumentSource):
   return { schema: INSTRUMENT_SCHEMA, resolved: false, reason: reasonText(reason), ...(source ? { source } : {}) };
 }
 
-/** Whether the instrument holds anything the engine can be given: a run without one is the image's own. */
-export function hasApplicableField(i: Instrument): boolean {
-  return [i.qty_step, i.mincontract, i.mintick, i.pointvalue, i.type, i.currency, i.basecurrency].some((v) => v !== undefined);
+/**
+ * The file the engine reads the instrument from (PINEFORGE_SYMINFO): one flat object with the values that
+ * are known and nothing else, since every text and number in it becomes a fact of the market. Undefined
+ * when nothing is known: the run is then the image's own.
+ */
+export function syminfoFile(i: Instrument): string | undefined {
+  const known = [...NUMBER_KEYS, ...STRING_KEYS].filter((k) => i[k] !== undefined).map((k) => [k, i[k]] as const);
+  return known.length ? JSON.stringify(Object.fromEntries(known)) + "\n" : undefined;
 }
 
 /** What the result says when nothing was applied: no instrument resolved or given, so the run is the image's own. */
@@ -306,8 +311,8 @@ const BACKTEST_HINT =
 /** The warning for an instrument whose lot grid is unknown (docs: "what unresolved means"). */
 export function unresolvedWarning(label: string, reason: string, detail?: string, hint = BACKTEST_HINT): string {
   return (
-    `instrument grid unavailable for ${label} (${reason}${detail ? `: ${detail}` : ""}): order quantity is not floored to a lot size, ` +
-    `so the run can contain sub-lot margin-call rows that TradingView does not book. ${hint}`
+    `instrument grid unavailable for ${label} (${reason}${detail ? `: ${detail}` : ""}): order quantity is not floored to a lot size ` +
+    `but cut down to six significant digits, so trades can differ from TradingView's. ${hint}`
   );
 }
 
@@ -340,39 +345,32 @@ function lotMismatches(report: unknown, step: number): { bad: number; total: num
   return { bad: bad.length, total, onlyRangeEnd: bad.length === 1 && bad[0] === true };
 }
 
+/** What the engine writes down of the instrument in applied_runtime.syminfo; it keeps no record of the tick and the point value. */
+const RECORDED_KEYS = ["qty_step", "mincontract", ...STRING_KEYS] as const;
+
 /**
- * What the engine says it applied against what was asked for, and whether its trades bear it out. An image
- * whose entrypoint ignores the instrument, or a library without the setters, must not leave the result
- * claiming a lot grid that was never set; an engine that predates the lot grid accepts the setter and
- * ignores it, which only the trade quantities show (`quantities`: false skips that check).
+ * The engine's own record of what it applied against what it was handed, and whether its trades bear the lot
+ * size out. It speaks only when a value is missing from that record or differs there (an image that is too old
+ * to read the file, or reads a part of it). An engine that predates the lot grid records it and ignores it,
+ * which only the trade quantities show (`quantities`: false skips that check).
  */
 export function appliedWarnings(asked: Instrument, report: unknown, quantities = true): string[] {
-  const runtime = (report as { applied_runtime?: { syminfo?: unknown } } | null)?.applied_runtime;
-  const applied = runtime?.syminfo as { resolved?: unknown; reason?: unknown; skipped?: unknown; qty_step?: unknown } | undefined;
-  if (typeof applied !== "object" || applied === null) {
+  const record = (report as { applied_runtime?: { syminfo?: unknown } } | null)?.applied_runtime?.syminfo;
+  const applied = (typeof record === "object" && record !== null ? record : {}) as Record<string, unknown>;
+  const missing = RECORDED_KEYS.filter((k) => asked[k] !== undefined && applied[k] !== asked[k]);
+  if (missing.length > 0) {
     return [
-      "the engine did not report the instrument it applied (applied_runtime.syminfo is missing): " +
-      "its image may be too old to take one, so the lot grid was probably not applied",
+      `the engine's report does not show ${missing.join(", ")} of the instrument as applied (applied_runtime.syminfo): ` +
+      "its image may be too old to take them" +
+      (missing.includes("qty_step") ? ", so the lot size was probably not applied" : ""),
     ];
   }
-  const out: string[] = [];
-  if (asked.resolved && applied.resolved !== true) {
-    out.push(`the engine did not apply the instrument's lot grid (${typeof applied.reason === "string" ? applied.reason : "no reason given"})`);
-  }
-  if (Array.isArray(applied.skipped) && applied.skipped.length > 0) {
-    out.push(`the engine library could not set ${applied.skipped.filter((k) => typeof k === "string").join(", ")} from the instrument`);
-  }
-  const step = cleanNumber(applied.qty_step);
-  if (quantities && applied.resolved === true && step !== undefined) {
-    const m = lotMismatches(report, step);
-    if (m && m.bad > 0 && !m.onlyRangeEnd) {
-      out.push(
-        `the engine reported the lot size applied, but ${m.bad} of ${m.total} trade quantities are not multiples of it ` +
-        "(an older engine ignores it)",
-      );
-    }
-  }
-  return out;
+  const m = quantities && asked.qty_step !== undefined ? lotMismatches(report, asked.qty_step) : undefined;
+  if (!m || m.bad === 0 || m.onlyRangeEnd) return [];
+  return [
+    `the engine reported the lot size applied, but ${m.bad} of ${m.total} trade quantities are not multiples of it ` +
+    "(an older engine ignores it)",
+  ];
 }
 
 // ─── The sidecar next to a fetched CSV ────────────────────────────────────

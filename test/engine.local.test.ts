@@ -51,14 +51,18 @@ test("LocalRunner ignores per-call image override", async () => {
   assert.match(cpp, /transpiled/);
 });
 
-test("LocalRunner.engineInfo reports baked-in version from env", async () => {
-  const prev = process.env.PINEFORGE_VERSION;
-  process.env.PINEFORGE_VERSION = "0.8.0";
+test("LocalRunner.engineInfo reports the engine's version and the release's number, both from the image", async () => {
+  const names = ["PINEFORGE_VERSION", "PINEFORGE_ENGINE_VERSION"] as const;
+  const saved = names.map((n) => process.env[n]);
+  const info = async (release: string | undefined, engine: string | undefined) => {
+    for (const [n, v] of [[names[0], release], [names[1], engine]] as const) if (v === undefined) delete process.env[n]; else process.env[n] = v;
+    return new LocalRunner(PREFIX).engineInfo();
+  };
   try {
-    const r = new LocalRunner(PREFIX);
-    assert.deepEqual(await r.engineInfo(), { mode: "local", baked_in: true, version: "0.8.0" });
+    assert.deepEqual(await info("2.0.1", "2.0.0"), { mode: "local", baked_in: true, version: "2.0.0", release: "2.0.1" });
+    assert.deepEqual(await info("0.8.0", undefined), { mode: "local", baked_in: true, version: "0.8.0", release: "0.8.0" });
+    assert.deepEqual(await info(undefined, undefined), { mode: "local", baked_in: true, version: null, release: null });
   } finally {
-    if (prev === undefined) delete process.env.PINEFORGE_VERSION;
-    else process.env.PINEFORGE_VERSION = prev;
+    names.forEach((n, i) => { if (saved[i] === undefined) delete process.env[n]; else process.env[n] = saved[i]; });
   }
 });

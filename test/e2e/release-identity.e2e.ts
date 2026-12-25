@@ -13,7 +13,8 @@ test("the distributed entry point serves the locked package and hub identity", a
       assert.ok(!r.isError);
       const content = r.content as Array<{ text?: string }>;
       const info = r.structuredContent ?? JSON.parse(content.find((c) => c.text)?.text ?? "{}");
-      assert.equal(info.version, lock.release_version);
+      assert.equal(info.version, lock.versions.engine.version);
+      assert.equal(info.release, lock.release_version);
       assert.equal(info.baked_in, true);
     } else {
       const r = await client.callTool({ name: "check_engine_image", arguments: {} });
