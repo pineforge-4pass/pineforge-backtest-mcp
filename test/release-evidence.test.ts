@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 // @ts-ignore workflow module.
 import { verifyEvidence } from "../scripts/release-evidence.mjs";
 // @ts-ignore workflow module.
-import { verifyTap, verifyVouchTap } from "../scripts/runtime-e2e.mjs";
+import { verifyQuiet, verifyTap, verifyVouchTap } from "../scripts/runtime-e2e.mjs";
 const lock = JSON.parse(readFileSync(new URL("./fixtures/release/release-ready-v1.json", import.meta.url), "utf8"));
 const inventory = JSON.parse(readFileSync(new URL("./fixtures/release/runtime-inventory.json", import.meta.url), "utf8"));
 function evidence() {
@@ -41,6 +41,15 @@ test("an empty, skipped or failed runtime run can never pass by exit code alone"
   assert.throws(() => verifyTap(tap.replace("# skipped 0", "# skipped 1"), 1));
   assert.throws(() => verifyTap(tap.replace("# fail 0", "# fail 1"), 1));
   assert.throws(() => verifyTap(tap, 2));
+});
+test("what a runtime run prints and keeps names no strategy and shows no trade", () => {
+  const strategies = ["a-first-one-01", "a-second-one-02"];
+  assert.doesNotThrow(() => verifyQuiet(`${tap}# AGREE case 01: published excellent, tool excellent (9.2s) matched 784\n`, strategies));
+  assert.throws(() => verifyQuiet(`${tap}# AGREE a-second-one-02: published excellent, tool excellent (9.2s) matched 784\n`, strategies), /names a strategy/);
+  for (const row of ["TradingView: \\#3 long 2025-03-31 10:15 @ 10 -> 2025-04-01 08:00 @ 11 qty 1", "PineForge:   \\#1 short 2025-03-31 10:15 @ 10"]) {
+    assert.throws(() => verifyQuiet(`${tap}#    ${row}\n`, strategies), /shows a trade/);
+  }
+  assert.throws(() => verifyQuiet(tap, []), /no strategy to look for/);
 });
 
 const vouchName = "the pinned release image accepts its generated C++ vouch and refuses changed mounted bytes";

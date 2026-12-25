@@ -18,7 +18,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { TOOL, callParity, connect, pathMapper } from "./client.js";
-import { env, exclusionReason, listProbes, probeCall, stratifiedSample, type Probe } from "./corpus.js";
+import { SHOW, env, exclusionReason, listProbes, probeCall, stratifiedSample, type Probe } from "./corpus.js";
 
 async function pool<T>(items: T[], n: number, fn: (t: T) => Promise<void>): Promise<void> {
   let next = 0;
@@ -35,7 +35,9 @@ test(`${TOOL} over stdio reproduces the published corpus tiers`, async () => {
   const excluded = all.filter((p) => exclusionReason(p) !== null);
   const eligible = all.filter((p) => exclusionReason(p) === null);
   console.log(`probes ${all.length}; eligible ${eligible.length}; excluded ${excluded.length}:`);
-  for (const p of excluded) console.log(`  excluded ${p.slug}: ${exclusionReason(p)}`);
+  const reasons = new Map<string, number>();
+  for (const p of excluded) reasons.set(exclusionReason(p)!, (reasons.get(exclusionReason(p)!) ?? 0) + 1);
+  for (const [reason, count] of reasons) console.log(`  excluded ${count}: ${reason}`);
 
   const wanted = process.env.PF_E2E_PROBES?.split(",").map((s) => s.trim()).filter(Boolean);
   const sample: Probe[] = wanted
@@ -51,7 +53,8 @@ test(`${TOOL} over stdio reproduces the published corpus tiers`, async () => {
   assert.ok(eligible.length >= requested, `only ${eligible.length} eligible probes for a sample of ${requested}`);
   assert.equal(sample.length, requested, `sample of ${sample.length}, ${requested} requested`);
   assert.equal(new Set(sample.map((p) => p.slug)).size, sample.length, "a probe was drawn twice");
-  console.log(`sample (${sample.length}): ${sample.map((p) => p.slug).join(", ")}`);
+  const name = (p: Probe): string => (SHOW ? p.slug : `case ${String(sample.indexOf(p) + 1).padStart(2, "0")}`);
+  console.log(`sample (${sample.length}): ${SHOW ? sample.map(name).join(", ") : "by number"}`);
 
   const client = await connect();
   try {
@@ -80,9 +83,9 @@ test(`${TOOL} over stdio reproduces the published corpus tiers`, async () => {
       }
       const secs = ((Date.now() - t0) / 1000).toFixed(1);
       const ok = tier === p.expectedTier;
-      rows.push(`| ${p.slug} | ${p.category} | ${p.expectedTier} | ${tier} | ${ok ? "yes" : "NO"} | ${secs} | ${detail} |`);
-      console.log(`${ok ? "AGREE" : "DIFFER"} ${p.slug}: published ${p.expectedTier}, tool ${tier} (${secs}s) ${detail}`);
-      if (!ok) failures.push(`${p.slug}: published ${p.expectedTier}, tool ${tier} (${detail})`);
+      rows.push(`| ${name(p)} | ${p.category} | ${p.expectedTier} | ${tier} | ${ok ? "yes" : "NO"} | ${secs} | ${detail} |`);
+      console.log(`${ok ? "AGREE" : "DIFFER"} ${name(p)}: published ${p.expectedTier}, tool ${tier} (${secs}s) ${detail}`);
+      if (!ok) failures.push(`${name(p)}: published ${p.expectedTier}, tool ${tier} (${detail})`);
     });
     const table = [
       "| probe | category | published | tool | agree | seconds | detail |",

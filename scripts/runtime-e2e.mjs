@@ -3,8 +3,8 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readLock, sha256 } from "./release-contract.mjs";
 import { integrity } from "./release-evidence.mjs";
@@ -22,6 +22,12 @@ export function verifyTap(tap, expected) {
   assert.equal(n("tests"), expected, "suite inventory changed");
   assert.equal(n("pass"), expected, "incomplete suite");
   for (const key of ["fail", "cancelled", "skipped", "todo"]) assert.equal(n(key), 0, `${key} tests cannot authorize release`);
+}
+// Everybody can read what a run prints and keeps. The strategies and TradingView's lists behind it are not public.
+export function verifyQuiet(tap, strategies) {
+  assert.ok(strategies.length > 0, "no strategy to look for");
+  assert.equal(strategies.filter((name) => tap.includes(name)).length, 0, "the output names a strategy");
+  assert.ok(!/(?:TradingView|PineForge): +\\?#\d+ (?:long|short) /.test(tap), "the output shows a trade");
 }
 export function verifyVouchTap(tap, releaseVersion) {
   const legacy = compareVersions(releaseVersion, VOUCH_LEGACY_RELEASE) < 0;
@@ -117,6 +123,7 @@ async function run() {
       writeFileSync(`.release-ci/${mode}-${file}.tap`, tap);
       assert.equal(code, 0, `${mode} ${file} failed`);
       verifyTap(tap, count);
+      verifyQuiet(tap, readdirSync(join(env.PF_E2E_CORPUS, "validation")));
       if (file === "parity-stdio.e2e.ts") assert.match(tap, new RegExp(`AGREEMENT ${inventory.parity_sample}/${inventory.parity_sample}`));
       suites.push({ suite: file, expected: count, passed: count, skipped: 0, result: "success" });
     }

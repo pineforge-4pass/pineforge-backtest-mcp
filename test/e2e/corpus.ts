@@ -10,12 +10,15 @@
  *                    pins (validation/, validation_report.md)
  *   PF_E2E_FEED_15M  the derived full-history 15m feed (derive_corpus_feeds.py)
  *   PF_E2E_FEED_1M   the committed 1m feed (sha256 db8c1332...)
+ *   PF_E2E_SHOW      1: print the strategies' names and the tool's whole reports. Not in a public run: everybody can
+ *                    read what it prints and keeps, and neither the strategies nor TradingView's lists are public.
  */
 
 import { readFileSync, readdirSync, existsSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { join } from "node:path";
 
 const SYMBOL = "BINANCE:ETHUSDT.P";
+export const SHOW = process.env.PF_E2E_SHOW === "1";
 
 // inputs.json keys the harness or grader reads; everything else is a Pine input.
 const META_KEYS = new Set([

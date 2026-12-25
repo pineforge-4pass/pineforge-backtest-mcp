@@ -15,7 +15,7 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { buildXlsx, tradesSheetFromCsv, zip } from "../fixtures/parity/xlsx.js";
 import { parseCsv, toCsv } from "../../src/parity/csv.js";
 import { callParity, connect, pathMapper, type CallOutcome } from "./client.js";
-import { env, listProbes, probeCall, type Probe } from "./corpus.js";
+import { SHOW, env, listProbes, probeCall, type Probe } from "./corpus.js";
 
 const SMALL = "risk-max-contracts-held-gate-pyramid-01"; // 5 trades
 const LARGER = "ta-sma-152-close-cross-01";
@@ -44,12 +44,7 @@ function args(slug: string): Record<string, unknown> {
 function report(name: string, out: CallOutcome): void {
   const d = out.data ?? {};
   console.log(`--- ${name}: isError=${out.isError} ok=${d.ok} tier=${d.tier ?? "-"} error=${d.error ?? "-"}`);
-  const lines = out.formatted.split("\n");
-  // Long mismatch listings are cut to their first entries; the rest of the text is kept.
-  const cut = lines.findIndex((l) => /^4\. /.test(l));
-  const end = cut < 0 ? -1 : lines.findIndex((l, i) => i > cut && (l === "" || /^(Timezone|Window|Warnings):/.test(l)));
-  console.log((cut >= 0 && end > cut ? [...lines.slice(0, cut), "   ...", ...lines.slice(end)] : lines).join("\n"));
-  if (d.timezone) console.log(`timezone: ${JSON.stringify(d.timezone)}`);
+  if (SHOW) console.log(out.formatted);
 }
 
 /** The trade list with one row's price column changed by `factor`. */
