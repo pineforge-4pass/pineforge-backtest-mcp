@@ -1,6 +1,5 @@
 `tv_trades.csv` is `validation/risk-max-contracts-held-gate-pyramid-01/tv_trades.csv` from
-[pineforge-corpus](https://github.com/pineforge-4pass/pineforge-corpus) at a35c7c4
-(Apache-2.0), unchanged: a TradingView "List of trades" export with its BOM, exit rows
+pineforge-corpus at a35c7c4 (Apache-2.0), unchanged: a TradingView "List of trades" export with its BOM, exit rows
 before entry rows, and no final newline.
 
 `xlsx.ts` builds Strategy Tester report workbooks for the tests. TradingView does not

@@ -88,6 +88,8 @@ test("the required aggregate covers parallel npm and image jobs on every native 
     const corpus = job.steps.find((s: any) => s.with?.repository === "pineforge-4pass/pineforge-corpus");
     assert.equal(corpus.with.ref, JSON.parse(readFileSync("test/fixtures/release/runtime-inventory.json", "utf8")).corpus_commit);
     assert.equal(corpus.with.lfs, true);
+    assert.equal(corpus.with["ssh-key"], "${{ secrets.PINEFORGE_CORPUS_READ_KEY }}", "that repository is private");
+    assert.equal(corpus.with["persist-credentials"], false);
     assert.match(runs(job), /release-artifacts\.mjs package/);
     assert.match(runs(job), /npm ci --no-audit --no-fund/);
     assert.match(runs(job), /python3 scripts\/prepare-runtime-fixtures\.py/);
@@ -138,6 +140,9 @@ test("runtime uploads have distinct mode/architecture identities and only image 
 
 test("no publication path bypasses the same complete CI and runtime graph", () => {
   assert.equal(publisher.jobs.gates.uses, "./.github/workflows/test.yml");
+  // A called workflow sees no secret that isn't handed to it, and without the key its runtime jobs can't fetch the strategies.
+  assert.deepEqual(publisher.jobs.gates.secrets, { PINEFORGE_CORPUS_READ_KEY: "${{ secrets.PINEFORGE_CORPUS_READ_KEY }}" });
+  assert.deepEqual(JSON.stringify(ci.jobs).match(/secrets\.\w+/g), ["secrets.PINEFORGE_CORPUS_READ_KEY", "secrets.PINEFORGE_CORPUS_READ_KEY"], "the tests see no other");
   for (const name of ["image", "publish", "mcp-registry", "release", "promote"]) assert.ok(dependencies(publisher, name).has("gates"), `${name} bypasses E2E`);
   assert.match(runs(publisher.jobs.publish), /distribution\.mjs npm/);
   assert.doesNotMatch(runs(publisher.jobs.publish), /npm run build|npm install --no-package-lock/);
