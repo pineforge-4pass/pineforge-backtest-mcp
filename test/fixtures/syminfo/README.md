@@ -45,8 +45,9 @@ on the runtime gate, which remains red while expectations are stale. It runs
 `btc-ema-crossover.pine` through the `release-lock.json` digest-pinned runtime
 on the committed CSV in both modes: `gridless` uses engine defaults;
 `gridded` applies qty_step/mincontract 0.00001, mintick 0.01, pointvalue 1,
-type crypto, currency USDT, and basecurrency BTC. The recording refuses an
-instrument fallback and extracts the same 11 fields compared by the E2E.
+type crypto, currency USDT, and basecurrency BTC. The recording checks that the
+engine reports the instrument as applied, and extracts the same 11 fields
+compared by the E2E.
 
 Download artifact `syminfo-expected-trades-<run_id>-<run_attempt>` from the run.
 It contains `btcusdt-4h-ema-trades.json` with the new CSV hash and provenance

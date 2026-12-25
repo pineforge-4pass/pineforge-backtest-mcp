@@ -28,7 +28,7 @@ tools, and `check_tradingview_parity` when you pass no bars, make outbound reque
 | `list_coverage_topics` | local (no I/O)       | Every Pine v6 coverage topic with a one-line status + summary            |
 | `check_pine_feature`   | local (no I/O)       | Look up whether a Pine identifier/namespace is supported in PineForge    |
 | `get_coverage_topic`   | local (no I/O)       | Full detail + supported/partial/via_transpiler/unsupported lists for one topic |
-| `engine_info`          | local (no I/O)       | Docker image only: mode, baked-in flag and the bundled `pineforge-release` version (for example `1.0.0`) |
+| `engine_info`          | local (no I/O)       | Docker image only: mode, baked-in flag, the engine's `version` and the number of the `pineforge-release` image it came in (`release`) |
 
 The table is the Docker image's tool list (11 tools). The [npm package](#npm--npx)
 serves the first ten, plus `pull_engine_image` (`docker pull` the engine image) and
@@ -165,9 +165,9 @@ claude mcp add pineforge-backtest \
 
 **The capability gap this closes.** A language model cannot accurately backtest a PineScript v6 strategy by reasoning about it. PineScript's series semantics, intrabar fill order, look-ahead rules, and `strategy.*` order/position logic do not reproduce from approximation, so a model that simulates a backtest in its head — or hand-rolls one in Python (backtrader/vectorbt) — will hallucinate trades and P&L and cannot guarantee TradingView parity. PineForge runs the actual deterministic C++ engine instead, graded trade-for-trade against TradingView's own trade lists.
 
-**Graded release 1.4.0 — dated measured scoreboard.** The 2026-10-07 registry baseline `pineforge-parity-baseline-20261007-engine-b3192bfc` records **7,989 graded probes, 7,983 excellent (99.92 %) and 6 strong (0.08 %), 0 below strong and 0 recorded engine errors**, with 17 further probes excluded as TradingView-side anomalies. Its frozen pair is engine `b3192bfc2f5a24bf4efd6d1d01e01e8fe619dfed` / codegen `bfc4ddce453db1ba810692af9b9ba3310d87f0ac`; its snapshot SHA-256 is `28ba8dbd6f66c80085a80364d6114f8f971ac6ea3156d596a65995d2aec2fbb2`. The source is the release hub's [landed facts](https://github.com/pineforge-4pass/pineforge-release/blob/d5d21f128f5ef26b66b14cf9deee507d798e6123/facts/facts.json), `releases["1.4.0"].scoreboard`, pinned at commit `d5d21f128f5ef26b66b14cf9deee507d798e6123` (77,230 bytes; SHA-256 `788e57fab67d3c946fc7e3a0a3ac34b3d2c25cbb6a0f5b72687955bc4f8832b6`). These are recorded grading outcomes for that population and date, not a promise that every script or internal attempt succeeds. No tagged 1.4.0 artifact is asserted here.
+**Graded release 2.0.0 — dated measured scoreboard.** The 2026-12-25 registry baseline `pineforge-parity-baseline-20261225-release-tag-35a6e3c9` records **11,080 graded probes on 11 markets, all 11,080 excellent, and 0 recorded engine errors**, with 18 further probes excluded as TradingView-side anomalies. Its pair is engine `442bd7608f2921b8138213ea15e5c9d03843e359` / codegen `a58dc62326cd85cdced83403c2f937473701af70`; its snapshot SHA-256 is `35a6e3c9cefe812b5d609ac0900137786162b28d56e7b0c4c85207b5e834adb7`. The source is `releases["2.0.0"].scoreboard` in the release hub's [facts](https://github.com/pineforge-4pass/pineforge-release/blob/v2.0.0/facts/facts.json). These are recorded grading outcomes for that population and date, not a promise that every script succeeds.
 
-**Historical 1.3.0 evidence only.** Release 1.3.0, graded on the 2026-10-06 baseline (engine `7a1f01c0`, codegen `3e50082f`): **7,989 graded probes, 7,982 excellent (99.91 %) and 7 strong (0.09 %), none below strong**, plus 17 further probes excluded as TradingView-side defects. In that historical release check, separately, the engine's own parity gate checks the open corpus [`pineforge-corpus`](https://github.com/pineforge-4pass/pineforge-corpus), which anyone can reproduce: 312 reference strategies, 311 excellent and 1 probe that declares `expected_tier: anomaly` in its `inputs.json` (reported as `anomaly`, not as a failure). *Excellent* means the same trade count, at least 99 % of TradingView's trades matched, entry and exit prices within 0.01 % and per-trade P&L within 1 % at the 90th percentile (trailing-stop scripts use a looser exit/P&L profile); *strong* is a relaxed envelope — both are defined in the corpus README's "Parity thresholds".
+Anyone can reproduce the part of it that is the open corpus [`pineforge-corpus`](https://github.com/pineforge-4pass/pineforge-corpus). *Excellent* and the tiers below it are defined [further down](#check_tradingview_parity--grade-your-tradingview-results).
 
 **A PineScript backtest is computed external data, not stable knowledge** — it depends on the user's strategy source and their OHLCV, and it must be reproducible. That is a tool call, not a recall task.
 
@@ -227,7 +227,7 @@ the engine accepts before composing a `backtest_pine` request.
   // Optional: engine runtime args (NOT strategy() header). Use script_tf
   // to aggregate the input CSV into a coarser strategy timeframe — the
   // engine REJECTS script_tf finer than input_tf, and the tool call then
-  // fails (isError; "engine backtest failure (exit 4)" in the Docker image).
+  // fails (isError) with the engine's own reason, as for any run it stops.
   "runtime": {
     "input_tf":          "15",
     "script_tf":         "60",
@@ -252,13 +252,12 @@ gap between the first two CSV rows.
 ### The instrument
 
 The engine runs a strategy on the instrument's lot size (`qty_step`) and tick size
-(`mintick`). Without a lot size an order of 100% of equity can overshoot margin by a
-hair, and the engine books a tiny sub-lot margin-call row (for example 2.6e-08 BTC,
-entry equal to exit) that TradingView does not book. So `backtest_pine` (and
-`backtest_pine_grid`, and `check_tradingview_parity`) applies the instrument to the
-engine before the run, through its C ABI: `qty_step` and `mincontract` (the lot size),
-`mintick`, `pointvalue`, `type`, `currency`, `basecurrency`. `ticker`, `tickerid`,
-timezone and session are not applied (the engine keeps its defaults). Where it comes from:
+(`mintick`). Without a lot size it cuts an order down to six significant digits, and trades
+can differ from TradingView's. So `backtest_pine` (and `backtest_pine_grid`, and
+`check_tradingview_parity`) hands the engine the instrument: `qty_step` and `mincontract`
+(the lot size), `mintick`, `pointvalue`, `type`, `currency`, `basecurrency`. `ticker`,
+`tickerid`, timezone and session are not applied (the engine keeps its defaults). Where it
+comes from:
 
 1. `symbol` (+ `market`: `spot` or `usdt_perp`; default: the market recorded in the CSV's sidecar when
    it names the same symbol, so a fetched perpetual stays a perpetual, else `spot`, and then the
@@ -293,37 +292,29 @@ timezone and session are not applied (the engine keeps its defaults). Where it c
    `mincontract`; each defaults to the other) and, since the engine's default tick is 0.01,
    `mintick` (the result warns when it is missing).
 
-What was applied is in the report's `applied_runtime.syminfo` and so in
-`fingerprint.provenance.runtime`: a gridless and a gridded run never share a
-fingerprint. Its `source.kind` says where the lot size is from: `tradingview` (a reading in the table),
-`exchange` (Binance's, for a symbol TradingView does not list), `default` (TradingView's usual 0.001, for a
-listing newer than the table) or `user` (`syminfo`, with `source.base` naming what it went over);
-`exchange` and `default` come with the provenance warning above. **Unresolved**
-means no lot size was found (no `symbol`, `syminfo` or sidecar, no Binance record for a symbol the table
-has no reading for, or a symbol neither has): the run
-still goes ahead with the engine's defaults (no lot grid, tick 0.01 unless `syminfo` gives one) and the
-result starts with a `warnings` entry (`instrument grid unavailable for ... : order quantity is not
-floored to a lot size, so the run can contain sub-lot margin-call rows that TradingView does not book`).
-If the unresolved instrument has nothing else the engine can be given either (no tick, no currency),
-nothing is applied: the run is the image's own, its report has no `applied_runtime.syminfo`, and
-`warnings` says `no instrument was applied: the engine ran with its defaults`; otherwise
-`applied_runtime.syminfo` reads `{"resolved": false, "reason": ...}` next to what could be applied.
+The result's `instrument` shows what the engine was handed and where it is from. Its `source.kind` says where
+the lot size is from: `tradingview` (a reading in the table), `exchange` (Binance's, for a symbol TradingView
+does not list), `default` (TradingView's usual 0.001, for a listing newer than the table) or `user`
+(`syminfo`, with `source.base` naming what it went over); `exchange` and `default` come with the provenance
+warning above. **Unresolved** (`"resolved": false`, with the `reason`) means no lot size was found (no
+`symbol`, `syminfo` or sidecar, no Binance record for a symbol the table has no reading for, or a symbol
+neither has): the run still goes ahead with the engine's defaults (no lot grid, tick 0.01 unless `syminfo`
+gives one) and the result starts with a `warnings` entry (`instrument grid unavailable for ... : order
+quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from
+TradingView's`). If nothing else is known of it either (no tick, no currency), nothing is handed over: the run
+is the image's own, and `warnings` says `no instrument was applied: the engine ran with its defaults`.
+A run is never refused, and never fails, for want of an instrument.
 
-A run is never refused, and never fails, for want of an instrument. The instrument reaches the engine
-through a per-run overlay of the engine's prefix (symbolic links to it). If the overlay cannot be built
-(a host that cannot link the prefix, such as Windows, or any error while building it), or the container's
-run fails with a message naming the overlay (a prefix layout the overlay does not mirror, a folder Docker
-cannot mount), the run goes ahead without the instrument (in the second case once more, without it) and
-`warnings` says `the instrument could not be applied (<reason>); the engine ran with its defaults`.
+The instrument reaches the engine as one file, which the release image reads itself (`PINEFORGE_SYMINFO`).
 
-**What the engine reports, and what its trades show.** An image whose `run_json.py` lacks
-`apply_syminfo` runs as it is: its report has no `applied_runtime.syminfo`, and the result says so. An image
-whose engine library predates the lot grid runs and ignores it, while `applied_runtime.syminfo` reports it
-applied (the library accepts the call): when trade quantities are not multiples of the reported lot size
-the result says `the engine reported the lot size applied, but N of M trade quantities are not multiples of
-it (an older engine ignores it)` (a lone range-end mark is not counted). The check sees quantities only: it
-cannot tell an older engine from a strategy whose partial exits are not floored to the lot size, which was
-not checked here.
+**What the engine reports, and what its trades show.** The report beside `instrument` is the engine's own,
+unchanged. In `applied_runtime.syminfo`, and so in `fingerprint.provenance.runtime`, the engine records the lot
+size, the type and the currencies it applied: runs on different ones never share a fingerprint. It keeps no
+record there of the tick size and the point value, which it applies too. When a recorded value is missing or
+another one, the result says `the engine's report does not show ... of the instrument as applied`: the image
+is too old to take it (with `PINEFORGE_IMAGE` or `image` you can name any). When trade quantities are not
+multiples of the recorded lot size it says `the engine reported the lot size applied, but N of M trade
+quantities are not multiples of it (an older engine ignores it)` (a lone range-end mark is not counted).
 
 **TradingView's lot size, not the exchange's.** TradingView's `syminfo.mincontract` is
 TradingView's own data, not a Binance field, and it is what TradingView floors an order to.
@@ -348,16 +339,18 @@ when it equals the default or Binance's step, and the warning goes.
 
 Returns the standalone `pineforge-release` image's report JSON (`engine`, `input`,
 `summary`, `trades`, `metrics`, `equity_curve`, `fingerprint`, `applied_inputs`,
-`applied_overrides`, `applied_runtime`, `diagnostics`, `elapsed_seconds`) plus a
-`_meta` block, inline when it serializes to at most 200,000 bytes:
+`applied_overrides`, `applied_runtime`, `diagnostics`, `elapsed_seconds`) as its backtest
+program, `pineforge-run`, prints it, plus this server's `instrument`, `warnings` (when there
+are any) and `_meta`, inline when it serializes to at most 200,000 bytes:
 
 ```jsonc
 {
+  "instrument": { "resolved": true, "qty_step": 0.00001, ..., "source": { "kind": "tradingview", ... } },
   "engine": "pineforge",
   "summary": { "total_trades": 49, "net_pnl": -190.85, ... },
   "applied_inputs":    { "Fast Length": "8", "Slow Length": "21" },
   "applied_overrides": { "default_qty_value": "5" },
-  "applied_runtime":   { "input_tf": "15", ..., "syminfo": { "resolved": true, "qty_step": 0.00001, ... } },
+  "applied_runtime":   { "input_tf": "15", ..., "syminfo": { "qty_step": 0.00001, "mincontract": 0.00001, ... } },
   "trades": [ ... ],
   "equity_curve": [ ... ],
   "elapsed_seconds": 0.0042,
@@ -371,7 +364,8 @@ in the server's working directory — and the tool returns a compact result inst
 
 ```jsonc
 {
-  "summary": { ... }, "applied_inputs": { ... }, "applied_overrides": { ... }, "applied_runtime": { ... },
+  "instrument": { ... }, "summary": { ... },
+  "applied_inputs": { ... }, "applied_overrides": { ... }, "applied_runtime": { ... },
   "elapsed_seconds": 0.0008, "total_trades": 73,
   "report_path": "...", "report_path_in_container": "/work/report.json",
   "truncated": true, "note": "...", "_meta": { ... }
@@ -455,11 +449,11 @@ is not a native-engine parity proof.
 
 The harness CLI prints the engine failure code, but the parity tool does not yet return that code.
 
-**Historical interface evidence, not a 1.4.0 corpus re-run:** checked against
-the open [`pineforge-corpus`](https://github.com/pineforge-4pass/pineforge-corpus)
-at `a35c7c4`, on engine v1.1.0 and codegen `c5d97ee5`: the grading core returns
-the published tier for all 309 probes the corpus gate grades, and the tool itself,
-called over stdio with only the inputs below, returns it for a stratified sample of 30.
+**Checked against the open [`pineforge-corpus`](https://github.com/pineforge-4pass/pineforge-corpus)**
+at `11ef0350`, the commit engine v2.0.0 pins, on release 2.0.1 (2026-12-25): called over
+stdio with only the inputs below, the tool returns the published tier, *excellent*, for all
+283 of its 312 strategies that these inputs can express. Every release repeats this for a
+stratified sample of 30.
 
 ```jsonc
 {
@@ -530,8 +524,8 @@ TradingView's own lot size from the shipped table (Binance's `LOT_SIZE.stepSize`
 TradingView does not list, TradingView's usual 0.001 for a listing newer than the table, each with a
 warning) and the tick size from Binance's exchangeInfo; with your own bars and no
 ticker, the sidecar next to your bars file; any other exchange needs `syminfo`. Without a lot
-size the engine floors no order, can book sub-lot margin-call rows TradingView does not, and
-the trade lists then pair worse: the result warns. The result shows what was applied under
+size the engine floors no order to it, sizes then differ from TradingView's, and the grade
+suffers: the result warns. The result shows what was applied under
 `applied_instrument` (and in one text line, `Instrument: ...`); the same instrument goes to the
 grading core as request key `instrument`.
 
@@ -550,25 +544,27 @@ matched and how many are TradingView-only or PineForge-only, the first mismatche
 by side with a hint where the data shows one (window edge, a position open at the range
 end, size, commission or slippage, timezone), a timezone check, the window, and the
 engine, codegen and grader versions. Trades pair when they have the same direction, an
-entry within one hour and an entry price within $3. If most matched trades sit at the
+entry within one hour and an entry price within 0.15 %. If most matched trades sit at the
 same non-zero offset, or another timezone matches clearly more trades, the result says
 so; the tier stays the one under the timezone you gave.
 
-**Tiers**, as `verify_corpus.py` v1.2.0 grades them. Count Δ is
-`|TradingView − PineForge| / max(TradingView, PineForge)` trades; the p90 values are
-90th percentiles of per-trade relative differences over matched trades; coverage is
-matched trades over all closed TradingView trades.
+**Tiers**, as `verify_corpus.py` of v2.0.0 grades them. Count Δ is the trades that only one
+side has, over the longer list; the p90 values are 90th percentiles over matched trades;
+coverage is matched trades over all closed TradingView trades. A trade of another size
+(more than half a lot apart) counts like a missing one, in count Δ and in coverage. Prices
+are judged in ticks, and a profit in what a tick is worth for the trade's size.
 
 | tier | rule |
 |---|---|
-| excellent | equal trade counts; coverage ≥ 99 % or at most 1 unmatched trade; entry price p90 < 0.01 %; exit price p90 < 0.01 % (production profile: < 0.05 %); P&L p90 < 1 % (production profile: < 100 %); where TradingView shows several entries at one time and price, PineForge has as many |
-| strong | coverage ≥ 95 % or at most 1 unmatched trade; count Δ < 6 %; entry price p90 < 0.1 %; exit price p90 < 0.5 %; P&L p90 < 100 % |
+| excellent | no trade on one side only and none of another size; entry price, exit price and P&L p90 at most half a tick; where TradingView shows several entries at one time and price, PineForge has as many |
+| strong | coverage ≥ 95 %; count Δ < 6 %; entry price p90 at most 5 ticks; exit price p90 at most 25 ticks; P&L p90 at most 50 ticks |
 | moderate | coverage ≥ 75 % and at least 90 % of TradingView's trades matched |
 | weak | at least one trade matched |
 | minimal | no trade matched |
 
-The production profile applies when the script sets `trail_points`, `trail_offset` or
-`trail_price` on `strategy.exit`; every other script is graded on the strict profile.
+Where the lot size, the tick size or the point value is not known, sizes have to be equal and
+prices and profits are judged as shares: < 0.01 %, < 0.01 % and < 1 % for excellent, < 0.1 %,
+< 0.5 % and < 100 % for strong. Each result names the rule it used, check by check.
 Method: <https://pineforge.dev/en/methodology/>.
 
 **Retention.** Everything runs on your machine; market data is fetched from Binance
@@ -646,28 +642,18 @@ sources, so where the engine supports more, the entry says so: `request.security
 on another symbol, for example, is supported by the engine, but here a request whose
 value can reach a trade stops the run.
 
-The embedded catalog is stamped `engine v1.4.0 + codegen 1.4.0 (2026-10-08)`
-in `coverage_version`. This is a bounded release-facing audit of the frozen pair,
-not a new test of every catalog entry. Historical inventory and unresolved
-limitations remain; other-symbol bars, recorded requests and library sources
-are still not supplied by this server.
+`coverage_version` names the release the catalog describes:
+`engine v2.0.0 + codegen 2.0.0 (2026-12-25)`. Every `unsupported` and `partial`
+entry was run on that release's image as a script of its own, and many of them now
+work: maps with every key type, `array.slice` that shares its elements,
+`request.security_lower_tf` with elements of any type, `color.from_gradient`,
+`str.tostring` of arrays, `line.all` and its kin, `timeframe.from_seconds`,
+`strategy.default_entry_qty`, and `math.random` with TradingView's own numbers for a
+given seed.
 
-The directly affected assertions cite candidate source witnesses:
-
-- Numeric float `matrix.sum` matrix/matrix and matrix/scalar forms, methods and
-  `id1`/`id2` keywords are covered by [matrix overload witnesses](https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/bfc4ddce453db1ba810692af9b9ba3310d87f0ac/tests/test_matrix_arithmetic_overloads.py); this does not claim arithmetic for bool/string/color/UDT matrices.
-- Tested local missing-history array and float/int matrix bindings preserve `na`;
-  [missing-history witnesses](https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/bfc4ddce453db1ba810692af9b9ba3310d87f0ac/tests/test_collection_history_missing.py) and [bounded keyword/callable witnesses](https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/bfc4ddce453db1ba810692af9b9ba3310d87f0ac/tests/test_arrseg_review_fixes.py) keep the callable empty-copy, function-local/parameter history and map-history limits explicit.
-- [`pineforge.h`](https://github.com/pineforge-4pass/pineforge-engine/blob/b3192bfc2f5a24bf4efd6d1d01e01e8fe619dfed/include/pineforge/pineforge.h) has 81 `PF_API` declarations: 64 [runtime implementations](https://github.com/pineforge-4pass/pineforge-engine/blob/b3192bfc2f5a24bf4efd6d1d01e01e8fe619dfed/src/c_abi.cpp) and 17 generated declarations, plus four generated receipt exports outside that header. The two added runtime getters expose failure code/args; `PF_ABI_VERSION` remains 4.
-- The input manifest publishes `supported` and descriptor-backed defaults,
-  choices and bounds ([manifest witnesses](https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/bfc4ddce453db1ba810692af9b9ba3310d87f0ac/tests/test_input_manifest_values.py), [receipt agreement and known limits](https://github.com/pineforge-4pass/pineforge-codegen-oss/blob/bfc4ddce453db1ba810692af9b9ba3310d87f0ac/tests/test_input_metadata_receipt.py)).
-  An empty options list is not an unsupported flag, and computed expressions,
-  color encodings and timezone-dependent defaults are not guaranteed to equal
-  native receipt values. The [release-image backtest](https://github.com/pineforge-4pass/pineforge-engine/blob/b3192bfc2f5a24bf4efd6d1d01e01e8fe619dfed/docker/run_json.py) uses checked setters when the library exposes the complete protocol;
-  the legacy parity harness and legacy-library fallback do not establish the
-  same enforcement. UI layout metadata is still inert.
-
-The historical [runtime catalog](https://github.com/pineforge-4pass/pineforge-engine/blob/b3192bfc2f5a24bf4efd6d1d01e01e8fe619dfed/docs/coverage.md) remains the general reference; no historical inventory totals are rewritten.
+The [engine's name-by-name table](https://github.com/pineforge-4pass/pineforge-engine/blob/442bd7608f2921b8138213ea15e5c9d03843e359/docs/pine_v6_coverage_detail.md)
+is the longer reference. It describes the engine by itself; this catalog describes
+what a backtest through this server can use of it.
 
 ## Filesystem scope
 

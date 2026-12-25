@@ -170,7 +170,7 @@ test("no lot size anywhere: the run goes ahead, the core is told it is unresolve
   });
   const warnings = out.structuredContent.warnings as string[];
   assert.equal(warnings.length, 1);
-  assert.match(warnings[0]!, /^instrument grid unavailable for Binance spot NEWCOINUSDT \(Binance spot exchangeInfo unavailable: Binance 451.*\): order quantity is not floored to a lot size, so the run can contain sub-lot margin-call rows that TradingView does not book\. Pass `syminfo` \(qty_step, mintick, \.\.\.\) or, for a Binance chart, `symbol` as BINANCE:<SYMBOL>/);
+  assert.match(warnings[0]!, /^instrument grid unavailable for Binance spot NEWCOINUSDT \(Binance spot exchangeInfo unavailable: Binance 451.*\): order quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from TradingView's\. Pass `syminfo` \(qty_step, mintick, \.\.\.\) or, for a Binance chart, `symbol` as BINANCE:<SYMBOL>/);
   assert.match(out.content[0]!.text, /\nInstrument: NEWCOINUSDT spot: no lot size \(Binance spot exchangeInfo unavailable\), so order quantity is not floored\n/);
 });
 

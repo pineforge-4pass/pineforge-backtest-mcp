@@ -62,7 +62,8 @@ function checkValue(c: Json): string {
     const of = typeof c.of === "number" ? ` (${str(c.unmatched)} of ${c.of} unmatched)` : "";
     return pct(v, 1) + of;
   }
-  if (/distinct/i.test(name) && typeof v === "number") return `${v} mismatch${v === 1 ? "" : "es"}`;
+  if (/distinct|size/i.test(name) && typeof v === "number") return `${v} mismatch${v === 1 ? "" : "es"}`;
+  if (typeof c.ticks === "number") return `${fmtNum(c.ticks)} ticks (${pct(v)})`;
   if (typeof v === "number") return pct(v);
   return str(v);
 }

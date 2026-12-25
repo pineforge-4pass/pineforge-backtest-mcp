@@ -10,7 +10,6 @@
   "files": [
     "dist",
     "parity",
-    "docker/pf_run_json.py",
     "src/tv-grid.generated.json",
     "README.md",
     "LICENSE",

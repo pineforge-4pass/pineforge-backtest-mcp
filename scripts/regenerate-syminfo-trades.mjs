@@ -23,24 +23,19 @@ const output = resolve(".release-ci/syminfo-regeneration");
 mkdirSync(output, { recursive: true });
 const cppPath = resolve(output, "strategy.cpp");
 writeFileSync(cppPath, await runner.transpile(pine.toString("utf8")));
-const instrument = {
-  schema: "pineforge-instrument/v1", resolved: true,
-  qty_step: 0.00001, mintick: 0.01, pointvalue: 1, mincontract: 0.00001, type: "crypto",
-  currency: "USDT", basecurrency: "BTC", source: { kind: "user" },
-};
+// The engine keeps a record of these; the tick and the point value it applies without one.
+const recorded = { qty_step: 0.00001, mincontract: 0.00001, type: "crypto", currency: "USDT", basecurrency: "BTC" };
+const syminfoPath = resolve(output, "syminfo.json");
+writeFileSync(syminfoPath, JSON.stringify({ ...recorded, mintick: 0.01, pointvalue: 1 }) + "\n");
 const fields = ["entry_time", "exit_time", "entry_price", "exit_price", "qty", "pnl", "commission",
   "entry_bar_index", "exit_bar_index", "open_at_end", "entry_incarnation"];
 const tapes = {};
 for (const mode of ["gridless", "gridded"]) {
-  const notices = [];
-  const report = await runner.backtest({
-    cppPath, csvPath, ...(mode === "gridded" ? { instrument } : {}), notices,
-  });
-  assert.deepEqual(notices, [], `${mode}: engine fell back from the requested instrument`);
+  const report = await runner.backtest({ cppPath, csvPath, ...(mode === "gridded" ? { syminfoPath } : {}) });
   assert.ok(report && Array.isArray(report.trades) && report.trades.length > 0, `${mode}: no engine trades`);
   assert.ok(!report.error, `${mode}: engine returned an error`);
   if (mode === "gridded") {
-    assert.deepEqual(report.applied_runtime?.syminfo, instrument, "engine must apply the complete requested grid");
+    assert.deepEqual(report.applied_runtime?.syminfo, recorded, "engine must apply the complete requested grid");
   } else {
     assert.equal(report.applied_runtime?.syminfo, undefined, "gridless must use engine defaults");
   }

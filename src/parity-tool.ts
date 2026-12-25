@@ -311,11 +311,9 @@ export function coreInstrument(i: Instrument): Record<string, unknown> {
   return out;
 }
 
-// The 2026-10-07 scoreboard is measured for the frozen engine/codegen 1.4.0 pair.
-// The v1.2.0 grader is unchanged; the execution harness is copied byte-for-byte
-// from the frozen 1.4.0 engine candidate. With npm the engine is whatever image
-// PINEFORGE_IMAGE names (default :latest), so say when it is another release.
-const GRADED_RELEASE = "1.4.0";
+// The scoreboard that the tool texts name was measured for this engine/codegen pair. With npm the engine is
+// whatever image PINEFORGE_IMAGE names, so say when it is another release.
+const GRADED_RELEASE = "2.0.0";
 
 export function releaseWarning(versions: unknown): string | null {
   if (typeof versions !== "object" || versions === null) return null;
@@ -325,9 +323,8 @@ export function releaseWarning(versions: unknown): string | null {
   const codegen = plain(v.codegen);
   if (engine === GRADED_RELEASE && codegen === GRADED_RELEASE) return null;
   return `This check ran on engine ${engine} and codegen ${codegen}, not ${GRADED_RELEASE}: the graded-release ` +
-    `scoreboard was measured on the 2026-10-07 baseline for ${GRADED_RELEASE}, so the tier may differ. ` +
-    `The grader is unchanged; the execution harness matches the frozen 1.4.0 candidate bytes. ` +
-    `That identity alone does not promise parity for every script. To select ${GRADED_RELEASE} after publication, use ` +
+    `scoreboard was measured on the 2026-12-25 baseline for ${GRADED_RELEASE}, so the tier may differ. ` +
+    `To select ${GRADED_RELEASE}, use ` +
     `ghcr.io/pineforge-4pass/pineforge-release:${GRADED_RELEASE} (PINEFORGE_IMAGE with npm).`;
 }
 

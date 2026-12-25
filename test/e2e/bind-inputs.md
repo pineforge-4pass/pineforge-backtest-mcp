@@ -327,7 +327,7 @@ case has none.
 | Package-written Pine | `/in/strategy.pine` | Read-only file |
 | Generated C++ for single and grid runs | `/in/strategy.cpp` | Read-only file |
 | Caller CSV copy for single and grid runs | `/in/ohlcv.csv` | Read-only file |
-| Instrument overlay child, with shim and config; ancestor stays on host | `/opt/pineforge-overlay` | Read-only directory |
+| Instrument values for single and grid runs | `/in/syminfo.json` | Read-only file |
 | Parity chart and optional magnifier; caller, inline, converted, or fetched | `/in/ohlcv.csv`, `/in/magnifier.csv` | Read-only files |
 | Installed parity core | `/opt/pf-parity` | Read-only directory |
 | Same-UID parity scratch; request comes over stdin | `/jail` (includes `/jail/work`) | Writable directory |
