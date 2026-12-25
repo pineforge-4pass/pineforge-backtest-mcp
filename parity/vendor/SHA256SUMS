@@ -1,4 +1,4 @@
-# pineforge-engine v2.0.0 commit 442bd7608f2921b8138213ea15e5c9d03843e359; scripts/ payload verified against release-manifest.json
+# pineforge-engine v2.0.2 commit 99e74e6d9817e548975174a387fae9cc9068efe8; scripts/ payload verified against release-manifest.json
 06b5393b9b3d3baad87e08b2a6d20a0a934a16836eb7f99f291039a341f37d22  derive_corpus_feeds.py
 49c1a9d134c80e775a051e5fbeb516f14256285d3433699c5ca43949d1cfdd63  parity_paths.py
 3df090e93e757b8419b35f5a04b48a3dcfbb14e29e99b663bc247c5e39a522fb  pf_release_run.py
