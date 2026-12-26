@@ -1,4 +1,4 @@
 {
-  "after": "0.9.51",
-  "reason": "The server no longer holds a table of lot sizes: whoever calls it states the symbol's lot size, and the result says where it came from."
+  "after": "0.9.52",
+  "reason": "A run no longer takes the price step, type, currencies and point value of a Binance symbol by itself: the result gives them as the `syminfo` to pass on, and a run uses only what is stated there."
 }

@@ -1,6 +1,5 @@
-// The public texts of the tools that take an instrument say where its numbers come from, and say the same
-// thing: the tick size and currencies are Binance's; the lot size is the caller's; and the parity check asks for what is
-// missing before it runs.
+// The public texts of the tools that take an instrument say whose word it is, and say the same thing: a run uses what the
+// caller states; what Binance's list has is told and not used; and the parity check asks for what is missing before it runs.
 // A real Client on an in-memory transport reads tools/list; the sentences below are the oracle, written out by hand.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -10,11 +9,11 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../src/server.js";
 import type { EngineRunner } from "../src/engine.js";
 
-const TICK =
-  "The tick size and currencies of a Binance symbol come from Binance's public exchangeInfo (or from the sidecar " +
-  "next to a CSV fetched by fetch_binance_ohlcv).";
+const TOLD =
+  "What Binance's public exchangeInfo says of a Binance symbol (tick size, type, currencies, point value) is told in the " +
+  "result, as the `syminfo` to pass on; no run uses it before you state it.";
 const LOT =
-  "The lot size is yours to give, as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
+  "The lot size is not in that list: state it as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
   "`syminfo.mincontract`). Without one the result says so.";
 const ASKS =
   "Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which your list's sizes and " +
@@ -33,37 +32,37 @@ async function tools() {
   }
 }
 
-test("backtest_pine, backtest_pine_grid and check_tradingview_parity state where the lot size and tick size come from", async () => {
+test("backtest_pine, backtest_pine_grid and check_tradingview_parity say that a run uses what you state, and what is told", async () => {
   const list = await tools();
-  for (const [name, sentence] of [["backtest_pine", `${TICK} ${LOT}`], ["backtest_pine_grid", `${TICK} ${LOT}`], ["check_tradingview_parity", `${TICK} ${ASKS}`]] as const) {
+  for (const [name, sentence] of [["backtest_pine", `${TOLD} ${LOT}`], ["backtest_pine_grid", `${TOLD} ${LOT}`], ["check_tradingview_parity", ASKS.slice(0, -1)]] as const) {
     const description = list.find((t) => t.name === name)!.description!;
     assert.ok(description.includes(sentence), `${name}: ${description}`);
   }
-  assert.match(list.find((t) => t.name === "backtest_pine")!.description!, / `syminfo` goes over all of it\./);
-  assert.match(list.find((t) => t.name === "check_tradingview_parity")!.description!,
-    /needs the symbol's lot size and price step and uses only what you say: `syminfo` \(qty_step, mintick, \.\.\.\)\./);
+  assert.match(list.find((t) => t.name === "backtest_pine")!.description!, /state it in `syminfo` \(qty_step, mintick, \.\.\.\); a run uses that and nothing else\./);
+  const check = list.find((t) => t.name === "check_tradingview_parity")!.description!;
+  assert.match(check, /needs the symbol's lot size and price step and uses only what you say: `syminfo` \(qty_step, mintick, \.\.\.\)\./);
+  assert.match(check, /for a BINANCE ticker what Binance's public exchangeInfo says of it \(price step, type, currencies, point value\) stands in the same line\./);
 });
 
-test("the symbol and market arguments say the same, and why Binance's step is not taken", async () => {
+test("the symbol, market and syminfo arguments say the same, and why Binance's own lot step is not told as one", async () => {
   for (const name of ["backtest_pine", "backtest_pine_grid"]) {
     const props = ((await tools()).find((t) => t.name === name)!.inputSchema as any).properties;
     const symbol = props.symbol.description as string;
-    assert.ok(symbol.includes(`${TICK} ${LOT}`), `${name} symbol: ${symbol}`);
-    assert.match(symbol, /Binance's own lot step is not taken for it: TradingView's is another one for most symbols\./);
+    assert.ok(symbol.includes(`${TOLD} ${LOT}`), `${name} symbol: ${symbol}`);
+    assert.match(symbol, /Binance's own lot step is not told as one: TradingView's is another one for most symbols\./);
     assert.match(props.market.description, /default; a warning says when it is assumed/);
-    assert.match(props.syminfo.description, /win over what `symbol` or the CSV's sidecar gives/);
+    assert.match(props.syminfo.description, /^What you state of the instrument, and all that a run gets of it: /);
   }
 });
 
-test("fetch_binance_ohlcv says what it records, the exchange's tick and currencies, and that the lot size is not in it", async () => {
+test("fetch_binance_ohlcv says what it records, that no run uses it by itself, and that the lot size is not in it", async () => {
   const text = (await tools()).find((t) => t.name === "fetch_binance_ohlcv")!.description!;
   assert.match(text, /records the symbol's tick size and currencies, from Binance's public exchangeInfo, in <output_path>\.instrument\.json/);
-  assert.match(text, /The lot size is not in it: give it as `syminfo\.qty_step`\./);
+  assert.match(text, /which use nothing that you don't state\. The lot size is not in it: add it as `qty_step`\./);
 });
 
-test("the README says the same sentences and names where a lot size can come from", () => {
+test("the README says the same sentences", () => {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8").replace(/\s+/g, " ");
-  for (const sentence of [TICK, LOT, ASKS]) assert.ok(readme.includes(sentence), `the README does not carry: ${sentence}`);
-  assert.match(readme, /`source\.kind`[^.]*`user`[^.]*`exchange`/);
+  for (const sentence of [TOLD, LOT, ASKS]) assert.ok(readme.includes(sentence), `the README does not carry: ${sentence}`);
   assert.doesNotMatch(readme, /tv-grid|PINEFORGE_TV_GRID|not_on_tv|measured table|read off your trade list/);
 });

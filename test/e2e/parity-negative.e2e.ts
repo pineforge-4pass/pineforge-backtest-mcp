@@ -83,7 +83,8 @@ test("baseline: the engine's own trades are excellent; without a lot size the to
   assert.deepEqual([out.data?.tier, out.data?.matched], ["excellent", trades.length], out.formatted);
   const asked = await callOnce(client, { ...args(), syminfo: undefined });
   report("no lot size", asked);
-  assert.deepEqual([asked.data?.error, asked.data?.syminfo], ["facts_needed", LOT], asked.formatted);
+  const listed = { mintick: 0.01, pointvalue: 1, type: "crypto", currency: "USDT", basecurrency: "BTC" }; // Binance's public list
+  assert.deepEqual([asked.data?.error, asked.data?.syminfo], ["facts_needed", { ...listed, ...LOT }], asked.formatted);
 });
 
 test("TradingView's exit price moved 1% in every third trade lowers the tier and lists those trades", async () => {

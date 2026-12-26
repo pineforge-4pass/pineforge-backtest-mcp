@@ -175,7 +175,7 @@ claude mcp add pineforge-backtest \
 
 **Honest limits.** Offline; PineScript v6 only; needs Docker; PineForge implements a subset of Pine v6 (see [Coverage tools](#coverage-tools)). A backtest measures a strategy's historical behavior — it is not a prediction of future returns and not investment advice. Naive or approximated backtests routinely overstate profit (unmodeled slippage and commissions, fill-at-close assumptions, look-ahead bias); the value here is a deterministic, parity-validated run so a user can verify a strategy before risking capital.
 
-**In PineForge 2.0.2 two kinds of `request.security()` calls give a wrong value, and no message comes.** One asks for a single function of your script and nothing else, and that function reads a variable which the script changes from bar to bar: write what the function calculates into the call itself. The other stands in one arm of an `if` or a `switch` and reads a variable which only another arm changes: write the call above the block and use its value in the arm. [The converter's public list](https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867) has a script for both, and three more kinds of requests that go wrong.
+**In PineForge 2.0.2 two kinds of `request.security()` calls give a wrong value, and no message comes.** One asks for a single function of your script and nothing else, and that function reads a variable which the script changes from bar to bar: write what the function calculates into the call itself. The other stands in one arm of an `if` or a `switch` and reads a variable which only another arm changes: write the call above the block and use its value in the arm. [The converter's public list](https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867) has a script for both, and the other kinds of requests that go wrong.
 
 ## `list_engine_params` — discover knobs
 
@@ -203,11 +203,11 @@ the engine accepts before composing a `backtest_pine` request.
   "source": "//@version=6\nstrategy(\"sma cross\")\n...",
   "ohlcv_csv_path": "/work/bars.csv",
 
-  // Optional: the instrument of the CSV (see "The instrument" below). A Binance symbol
-  // gives the tick size (a CSV from fetch_binance_ohlcv has it already), the lot size is yours
-  // to say (the one below is only an example).
+  // Optional: the instrument of the CSV (see "The instrument" below). A run uses what `syminfo`
+  // states and nothing else: first of all the lot size and the tick size (the ones below are only
+  // examples). Name a Binance symbol, and the result tells you what Binance's list has of it.
+  "syminfo": { "qty_step": 0.001, "mintick": 0.01 },
   "symbol":  "BTCUSDT",            // + "market": "spot" (default) | "usdt_perp"
-  "syminfo": { "qty_step": 0.001 },     // goes over what `symbol` or the sidecar gives
 
   // Optional: override Pine input.*() values without touching the source.
   // Keys = the second arg of input.*(...) (e.g. "Fast Length").
@@ -259,41 +259,49 @@ The engine runs a strategy on the instrument's lot size (`qty_step`) and tick si
 can differ from TradingView's. So `backtest_pine` (and `backtest_pine_grid`, and
 `check_tradingview_parity`) hands the engine the instrument: `qty_step` and `mincontract`
 (the lot size), `mintick`, `pointvalue`, `type`, `currency`, `basecurrency`. `ticker`,
-`tickerid`, timezone and session are not applied (the engine keeps its defaults). Nothing is
-guessed: the numbers are the ones you write, or those in Binance's public list for a symbol that
-you name. Where it comes from:
+`tickerid`, timezone and session are not applied (the engine keeps its defaults).
 
-1. `symbol` (+ `market`: `spot` or `usdt_perp`; default: the market recorded in the CSV's sidecar when
-   it names the same symbol, so a fetched perpetual stays a perpetual, else `spot`, and then the
-   result says so: `market not given: spot assumed for <SYMBOL> (pass market "usdt_perp" for a USD-M
-   perpetual)`; a `market` that disagrees with the sidecar is used, and the result says which one the
-   CSV was fetched for). The tick size and currencies of a Binance symbol come from Binance's public
-   exchangeInfo (or from the sidecar next to a CSV fetched by fetch_binance_ohlcv). They are the symbol's
-   `PRICE_FILTER.tickSize`, `quoteAsset` and `baseAsset` (one request, cached for 5 minutes); the point
-   value is 1 and the type `crypto`. The lot size is yours to give, as `syminfo.qty_step` (a script
-   on the symbol's chart on TradingView reads it as `syminfo.mincontract`). Without one the result
-   says so.
-2. Without it, the sidecar `<csv path>.instrument.json` that `fetch_binance_ohlcv`
-   writes next to every CSV it fetches (its `instrument` result shows it). It is
-   ignored, with the reason in the result, if the CSV has changed since (its first or
-   last bar, or its content).
-3. `syminfo`: your own values, for a CSV of any other instrument: `qty_step`, `mincontract`,
-   `mintick`, `pointvalue`, `type`, `currency`, `basecurrency`. They go over what `symbol` or the
-   sidecar gives, and with neither of them they are the whole instrument. Give `qty_step` (or
-   `mincontract`; each defaults to the other) and, since the engine's default tick is 0.01,
-   `mintick`. Where nobody gave a tick size and the prices in your file move in another step than 0.01, the result
-   says which one, as the line to pass on; it is never applied by itself.
+**A run uses what you state, and nothing else.** You state it as `syminfo`: `qty_step` (or `mincontract`; each
+defaults to the other) and, since the engine's default tick is 0.01, `mintick`; the rest where your script reads it.
+What is known besides comes back in the result's `warnings`:
 
-The result's `instrument` shows what the engine was handed and where it is from, and `instrument_text` says the
-same in one line (`BTCUSDT spot: lot size 0.001 (your syminfo), price step 0.01 (from Binance's public list),
-point value 1.`). Its `source.kind` says where the lot size is from: `user` (your `syminfo`; `base` names what it
-went over) or `exchange` (Binance's values alone, so without a lot size). A sidecar
-that an earlier version wrote keeps the lot size it has: `tradingview`, or `exchange` with a warning that it is
-the exchange's lot step. **Unresolved** (`"resolved": false`, with the `reason`) means there is no lot size:
-the run still goes ahead without a lot grid, on the tick size that Binance or `syminfo` gives (else 0.01),
-and the result starts with a `warnings` entry (`instrument grid unavailable for ... : order
+1. `symbol` (+ `market`). What Binance's public exchangeInfo says of a Binance symbol (tick size, type,
+   currencies, point value) is told in the result, as the `syminfo` to pass on; no run uses it before you state
+   it. It is the symbol's `PRICE_FILTER.tickSize`, `quoteAsset` and `baseAsset` (one request, cached for 5
+   minutes; none when your `syminfo` has it all), with the type `crypto` and the point value 1. `market` is
+   `spot` or `usdt_perp`; default: the market recorded in the CSV's sidecar when it names the same symbol, so a
+   fetched perpetual stays a perpetual, else `spot`, and then the result says so (`market not given: spot assumed
+   for <SYMBOL> (pass market "usdt_perp" for a USD-M perpetual)`). A `market` that disagrees with the sidecar is
+   used, and the result says which one the CSV was fetched for.
+2. Without `symbol`, the sidecar `<csv path>.instrument.json` that `fetch_binance_ohlcv` writes next to every
+   CSV it fetches: the same is told from there. It is not read, with the reason in the result, if the CSV has
+   changed since (its first or last bar, or its content).
+3. Where no tick size is known at all and the prices in your file move in another step than 0.01, that step, as
+   the line to pass on.
+
+The lot size is not in that list: state it as `syminfo.qty_step` (a script on the symbol's chart on TradingView
+reads it as `syminfo.mincontract`). Without one the result says so.
+
+For example, `"symbol": "BTCUSDT", "market": "usdt_perp", "syminfo": {"qty_step": 0.001}` brings:
+
+```text
+Binance's public list (usdt_perp BTCUSDT) has price step 0.1, point value 1, type crypto, currency USDT, base
+currency BTC. You have not stated that, so this run did not use it; for the price step it used 0.01, the engine's
+own default, and rounded every fill to that. If it holds for your bars, pass `"syminfo": {"qty_step":0.001,
+"mintick":0.1,"pointvalue":1,"type":"crypto","currency":"USDT","basecurrency":"BTC"}`.
+```
+
+**Coming from an earlier version.** Up to 0.9.52 a run took the tick size, type, currencies and point value of a
+Binance symbol, or of the sidecar, by itself, and up to 0.9.51 the lot size of many symbols from a table. Now all of
+it is yours to state. If a script of yours relied on that, add the `syminfo` that the result now gives you, and the
+`qty_step` of then, to its calls: with the same numbers the runs are the same.
+
+The result's `instrument` shows what the engine was handed, and `instrument_text` says the same in one line
+(`BTCUSDT spot: lot size 0.001 (your syminfo), price step 0.01 (your syminfo), point value 1.`). **Unresolved**
+(`"resolved": false`, with the `reason`) means that you stated no lot size: the run still goes ahead without a lot
+grid, and the result starts with a `warnings` entry (`instrument grid unavailable for ... : order
 quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from
-TradingView's`). If nothing else is known of it either (no tick, no currency), nothing is handed over: the run
+TradingView's`). If you stated nothing at all, nothing is handed over: the run
 is the image's own, and `warnings` says `no instrument was applied: the engine ran with its defaults`.
 A run is never refused, and never fails, for want of an instrument.
 
@@ -319,9 +327,6 @@ indicator("Lot size", precision = 8)
 plot(syminfo.mincontract)
 ```
 
-Earlier versions of this server shipped a table of lot sizes; `syminfo.qty_step` with the same number gives
-the runs of then.
-
 Returns the standalone `pineforge-release` image's report JSON (`engine`, `input`,
 `summary`, `trades`, `metrics`, `equity_curve`, `fingerprint`, `applied_inputs`,
 `applied_overrides`, `applied_runtime`, `diagnostics`, `elapsed_seconds`) as its backtest
@@ -331,7 +336,7 @@ are any) and `_meta`, inline when it serializes to at most 200,000 bytes:
 ```jsonc
 {
   "instrument": { "resolved": true, "qty_step": 0.001, ..., "source": { "kind": "user", ... } },
-  "instrument_text": "BTCUSDT spot: lot size 0.001 (your syminfo), price step 0.01 (from Binance's public list), ...",
+  "instrument_text": "BTCUSDT spot: lot size 0.001 (your syminfo), price step 0.01 (your syminfo), ...",
   "engine": "pineforge",
   "summary": { "total_trades": 49, "net_pnl": -190.85, ... },
   "applied_inputs":    { "Fast Length": "8", "Slow Length": "21" },
@@ -473,7 +478,7 @@ this for a stratified sample of 30.
 | `chart_timezone` | IANA name of the timezone the trade times are printed in (`UTC+8` style offsets are accepted); required unless the export states it; TradingView's "Exchange" setting is not guessed |
 | `inputs`, `strategy_overrides`, `runtime` | optional, the same keys as `backtest_pine` |
 | `max_mismatches` | optional, default 10, at most 50 |
-| `syminfo` | the instrument's own values (`qty_step`, `mintick`, ...), as in `backtest_pine`; they go over what the ticker gives, and are the whole instrument for a market other than Binance. The tool asks for the lot size and the price step where they are missing |
+| `syminfo` | what you state of the instrument (`qty_step`, `mintick`, ...), as in `backtest_pine`: beside what your XLSX report states, all that the run uses. The tool asks for the lot size and the price step where they are missing |
 | `ohlcv_csv` / `ohlcv_csv_path` | your bars, so any market works: `timestamp,open,high,low,close,volume` (epoch ms) or TradingView's chart export `time,open,high,low,close,Volume` (epoch seconds or ISO 8601); paths follow the [`backtest_pine` rules](#filesystem-scope) |
 | `magnifier_ohlcv_csv` / `magnifier_ohlcv_csv_path` | optional 1-minute bars for a declared bar magnifier, covering the first chart bar's open through the last chart bar's close; same formats, limits and path rules as `ohlcv_csv` / `ohlcv_csv_path` |
 
@@ -503,13 +508,12 @@ bars, optionally pass `magnifier_ohlcv_csv` / `magnifier_ohlcv_csv_path`; if the
 declares the magnifier but runs without one, the result warns that fills inside bars
 may differ from TradingView's.
 
-**Instrument.** The run applies the instrument's lot size and tick size, as
-[`backtest_pine` does](#the-instrument). The tick size comes from Binance's exchangeInfo for
-`BINANCE:<SYMBOL>` and `BINANCE:<SYMBOL>.P`, and with your own bars and no ticker from the sidecar
-next to your bars file; the lot size, and for any other exchange the price step, is yours to say, by
-`syminfo`. Where one is missing, the tool runs nothing and answers
+**Instrument.** The run applies the lot size and the tick size that you state in `syminfo`, as
+[`backtest_pine` does](#the-instrument). Where one is missing, the tool runs nothing and answers
 `facts_needed` with the steps in which your list's sizes and your bars' prices move, as the `syminfo`
-to pass on if they are the symbol's. For example:
+to pass on if they are the symbol's. For `BINANCE:<SYMBOL>` and `BINANCE:<SYMBOL>.P` that line also has
+what Binance's public exchangeInfo says of the symbol (price step, type, currencies, point value); with
+your own bars and no ticker, what the sidecar next to your bars file says. For example:
 
 ```jsonc
 {
@@ -593,9 +597,10 @@ directory unless `PINEFORGE_ALLOW_ANYWHERE=1`.
 ```
 
 It also writes `<output_path>.instrument.json`: the symbol's tick size and currencies from Binance's
-public exchangeInfo, which `backtest_pine` and
-`check_tradingview_parity` pick up (see [The instrument](#the-instrument)); the result's
-`instrument` and `instrument_path` show it. The lot size is not in it, and a `warnings` entry says so. If exchangeInfo cannot be read the CSV is still
+public exchangeInfo. `backtest_pine` and `check_tradingview_parity` tell you of it when you bring that
+CSV, and use none of it before you state it (see [The instrument](#the-instrument)); the result's
+`instrument` and `instrument_path` show it, and a `warnings` entry gives it as the `syminfo` to pass on.
+The lot size is not in it. If exchangeInfo cannot be read the CSV is still
 written, `instrument` says why and a `warnings` entry says what to pass to `backtest_pine`.
 
 ## `binance_symbols` — discover / validate symbols
@@ -676,7 +681,7 @@ sandbox), so any path is accepted there — use absolute `/work/...` paths.
 | `PINEFORGE_DOCKER_TIMEOUT_MS`   | `120000` | Hard kill for each engine run and for `docker pull` |
 | `PINEFORGE_MAX_INLINE_BYTES`    | `200000` | Largest report returned inline; bigger ones are written to `report_path` |
 | `PINEFORGE_PARITY_TIMEOUT_MS`   | `600000` | Time limit of one `check_tradingview_parity` run (transpile, compile, backtest, grading) |
-| `PINEFORGE_BINANCE_TIMEOUT_MS`  | `20000` | Time limit of each request to Binance (klines page, exchangeInfo); a backtest with a `symbol` that cannot reach Binance still runs, without a lot grid, and says so |
+| `PINEFORGE_BINANCE_TIMEOUT_MS`  | `20000` | Time limit of each request to Binance (klines page, exchangeInfo); a backtest with a `symbol` that cannot reach Binance still runs, on what you state, and says that nothing can be told |
 | `PINEFORGE_BINANCE_SPOT_URL` / `PINEFORGE_BINANCE_FAPI_URL` | `https://api.binance.com` / `https://fapi.binance.com` | Base URLs of Binance's spot and USD-M public APIs (klines, exchangeInfo): a mirror or proxy where api.binance.com is not reachable |
 | `PINEFORGE_HOST_WORKDIR`        | unset | Docker: the host dir mounted at `/work`; when set, `report_path` is an absolute host path — correct only when the server runs with `/work` as its working directory (see the end of [`backtest_pine` example](#backtest_pine-example)) |
 

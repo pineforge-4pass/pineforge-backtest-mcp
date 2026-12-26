@@ -5,11 +5,13 @@
  * (`qty_step`) it cuts an order down to six significant digits, and trades can differ
  * from TradingView's. This module builds the `pineforge-instrument/v1` object;
  * `syminfoFile` is the part of it that the engine reads itself, one flat JSON file
- * (PINEFORGE_SYMINFO). The lot size is the user's to give: TradingView's differs from the lot
- * step of the exchange for most symbols, so Binance's step is not taken for it. The tick size
- * and currencies come from Binance's public exchangeInfo, or from the sidecar file
- * fetch_binance_ohlcv writes next to the CSV. The steps in which the user's own prices and
- * sizes move are measured and told, for the user to pass on, and never applied by themselves.
+ * (PINEFORGE_SYMINFO).
+ *
+ * A run gets what its user states (`syminfo`) and nothing else. What is known besides is told in
+ * the result, as the `syminfo` to pass on, and used by no run: what Binance's public exchangeInfo
+ * says of a symbol that the user names, what fetch_binance_ohlcv wrote next to the CSV, and the
+ * steps in which the user's own prices and sizes move. Binance's lot step is not even told as a
+ * lot size, for TradingView's is another one for most symbols.
  *
  * Every number is finite and within 1e-12..1e12 and every string is at most 64
  * printable ASCII characters, or it is dropped (and named in `source.dropped`).
@@ -38,7 +40,8 @@ export const NUMBER_KEYS = ["qty_step", "mincontract", "mintick", "pointvalue"] 
 export const STRING_KEYS = ["type", "currency", "basecurrency"] as const;
 
 /**
- * Where the lot size came from: the user, or a CSV's sidecar of an earlier version, which had TradingView's or Binance's.
+ * Whose word an instrument is: the user's (that of every run), Binance's public list (what fetch_binance_ohlcv records), or
+ * TradingView's lot size beside Binance's values, in a sidecar of an earlier version.
  */
 export type LotOrigin = "tradingview" | "exchange" | "user";
 
@@ -46,13 +49,11 @@ export interface InstrumentSource {
   kind: LotOrigin;
   market?: BinanceMarket;
   symbol?: string;
-  /** How a Binance instrument reached this run: resolved now from `symbol`, or read from the CSV's sidecar. */
-  via?: "symbol" | "sidecar";
-  /** Only in a sidecar and in fetch_binance_ohlcv's result; never in what a run applies (it would change the fingerprint). */
+  /** Read from the CSV's sidecar. */
+  via?: "sidecar";
+  /** Only in a sidecar and in fetch_binance_ohlcv's result. */
   fetched_at?: string;
   dropped?: string[];
-  overridden?: string[];
-  base?: InstrumentSource;
 }
 
 export interface Instrument {
@@ -147,7 +148,7 @@ export function syminfoFile(i: Instrument): string | undefined {
   return known.length ? JSON.stringify(Object.fromEntries(known)) + "\n" : undefined;
 }
 
-/** What the result says when nothing was applied: no instrument resolved or given, so the run is the image's own. */
+/** What the result says when nothing was applied: nothing of the instrument was stated, so the run is the image's own. */
 export const NOT_APPLIED_WARNING =
   "no instrument was applied: the engine ran with its defaults (no lot size, tick 0.01, point value 1)";
 
@@ -191,95 +192,104 @@ export function instrumentFromBinance(info: BinanceSymbolInfo, market: BinanceMa
   return out;
 }
 
-/** Where the instrument's lot size came from, if it has one. */
-export function lotOrigin(i: Instrument): LotOrigin | undefined {
-  const s = i.source;
-  if (!s || i.qty_step === undefined) return undefined;
-  if (s.kind !== "user") return s.kind;
-  return !s.base || s.overridden?.includes("qty_step") ? "user" : s.base.kind;
-}
-
-const ORIGIN_TEXT: Record<LotOrigin, string> = {
-  tradingview: "TradingView's",
-  exchange: "Binance's",
-  user: "your syminfo",
-};
-
-/** Where the price step came from: the user, Binance's public exchangeInfo (now, or when the CSV was fetched), or nobody. */
-function tickText(i: Instrument, exported: boolean): string {
-  if (i.mintick === undefined) return `${DEFAULT_PRICE_STEP} (the engine's default)`;
-  const s = i.source;
-  const own = s?.kind === "user" && (!s.base || s.overridden?.includes("mintick"));
-  return `${i.mintick} (${!own ? "from Binance's public list" : exported ? "from your export's Properties" : "your syminfo"})`;
+/** The Binance symbol that a user names, with its market where that is known. */
+export interface NamedSymbol {
+  symbol: string;
+  market?: BinanceMarket;
 }
 
 /**
- * One line for the result: what instrument the run has and where its lot size and price step are from. `exported`: the
- * user's price step stands in their TradingView export.
+ * The instrument of a run: what the user states. qty_step and mincontract each default to the other. `named` is the Binance
+ * symbol that they name, for the result's words; nothing of it is a value of the run.
  */
-export function describeInstrument(i: Instrument, exported = false): string {
-  const s = i.source?.kind === "user" ? (i.source.base ?? i.source) : i.source;
-  const what = s?.symbol ? `${s.symbol} ${s.market === "usdt_perp" ? "USDT-M perpetual" : "spot"}: ` : "";
-  const lot = i.resolved ? `lot size ${i.qty_step} (${ORIGIN_TEXT[lotOrigin(i)!]}), `
-    : `no lot size (${i.reason ?? "unknown"}), so order quantity is not floored to one but cut down to six significant digits; `;
-  return `${what}${lot}price step ${tickText(i, exported)}, point value ${i.pointvalue ?? 1}.`;
-}
-
-/**
- * The user's values over `base` (explicit values win). qty_step and mincontract
- * move together: a user value for either one replaces both, the other defaulting
- * to it, so a changed lot size never keeps a stale mincontract. `source.overridden`
- * names what the user gave that the base lacked or had differently.
- */
-export function layerUserSyminfo(base: Instrument | undefined, user: UserSyminfo): Instrument {
+export function statedInstrument(user: UserSyminfo = {}, named?: NamedSymbol): Instrument {
   const out: Instrument = { schema: INSTRUMENT_SCHEMA, resolved: false };
-  const overridden: string[] = [];
   const dropped: string[] = [];
-  const fields = { ...user } as Record<string, unknown>;
-  if (fields.qty_step !== undefined || fields.mincontract !== undefined) {
-    fields.qty_step ??= fields.mincontract;
-    fields.mincontract ??= fields.qty_step;
-  }
+  const fields = { ...user, qty_step: user.qty_step ?? user.mincontract, mincontract: user.mincontract ?? user.qty_step } as Record<string, unknown>;
   const o = out as unknown as Record<string, unknown>;
-  const b = (base ?? {}) as unknown as Record<string, unknown>;
   for (const k of [...NUMBER_KEYS, ...STRING_KEYS]) {
+    if (fields[k] === undefined) continue;
     const mine = (NUMBER_KEYS as readonly string[]).includes(k) ? cleanNumber(fields[k]) : cleanString(fields[k]);
-    if (fields[k] !== undefined && mine === undefined) dropped.push(k);
-    if (mine !== undefined) {
-      o[k] = mine;
-      if (base && b[k] !== mine) overridden.push(k);
-    } else if (b[k] !== undefined) {
-      o[k] = b[k];
-    }
+    if (mine === undefined) dropped.push(k);
+    else o[k] = mine;
   }
   out.resolved = out.qty_step !== undefined;
-  if (!out.resolved) {
-    out.reason = reasonText(base?.reason ?? "syminfo has no qty_step or mincontract");
-  }
-  // What the base could not provide and the user did not either is still dropped.
-  for (const k of base?.source?.dropped ?? []) if (o[k] === undefined && !dropped.includes(k)) dropped.push(k);
-  out.source = {
-    kind: "user",
-    ...(base?.source ? { base: base.source } : {}),
-    ...(overridden.length ? { overridden } : {}),
-    ...(dropped.length ? { dropped } : {}),
-  };
+  if (!out.resolved) out.reason = NO_LOT_REASON;
+  if (named || givenSyminfo(user)) out.source = { kind: "user", ...named, ...(dropped.length ? { dropped } : {}) };
   return out;
+}
+
+/**
+ * One line for the result: what instrument the run has and where its price step is from. `exported`: the user's price step
+ * stands in their TradingView export.
+ */
+export function describeInstrument(i: Instrument, exported = false): string {
+  const s = i.source;
+  const market = s?.market === undefined ? "" : s.market === "usdt_perp" ? " USDT-M perpetual" : " spot";
+  const what = s?.symbol ? `${s.symbol}${market}: ` : "";
+  const lot = i.resolved ? `lot size ${i.qty_step} (your syminfo), `
+    : `no lot size (${i.reason ?? "unknown"}), so order quantity is not floored to one but cut down to six significant digits; `;
+  const step = i.mintick === undefined ? `${DEFAULT_PRICE_STEP} (the engine's default)`
+    : `${i.mintick} (${exported ? "from your export's Properties" : "your syminfo"})`;
+  return `${what}${lot}price step ${step}, point value ${i.pointvalue ?? 1}.`;
+}
+
+// ─── What is told and not used ────────────────────────────────────────────
+
+/** What is known of a symbol besides what the user states. It is told, as the line to pass on, and no run uses it. */
+export interface Told {
+  /** Who says so, as a sentence begins with it. */
+  from: string;
+  facts: UserSyminfo;
+}
+
+const FACT_WORDS: Record<keyof UserSyminfo, string> = {
+  qty_step: "lot size", mincontract: "mincontract", mintick: "price step", pointvalue: "point value",
+  type: "type", currency: "currency", basecurrency: "base currency",
+};
+
+/** What a record holds, in the form of the `syminfo` argument; the lot size once, for mincontract defaults to it. */
+export function factsOf(i: Instrument): UserSyminfo {
+  return Object.fromEntries([...NUMBER_KEYS, ...STRING_KEYS]
+    .filter((k) => i[k] !== undefined && !(k === "mincontract" && i.mincontract === i.qty_step))
+    .map((k) => [k, i[k]]));
+}
+
+/** What is told and not stated by `user`; undefined where nothing is left. qty_step and mincontract are one: the lot size. */
+export function unstated(told: Told | undefined, user: UserSyminfo = {}): Told | undefined {
+  const lot = user.qty_step ?? user.mincontract;
+  const facts = Object.fromEntries(Object.entries(told?.facts ?? {})
+    .filter(([k]) => (k === "qty_step" || k === "mincontract" ? lot : user[k as keyof UserSyminfo]) === undefined));
+  return told && Object.keys(facts).length > 0 ? { from: told.from, facts } : undefined;
+}
+
+/** "Binance's public list (spot BTCUSDT) has price step 0.01, type crypto, ...", without the full stop. */
+export function toldText({ from, facts }: Told): string {
+  return `${from} has ${Object.entries(facts).map(([k, v]) => `${FACT_WORDS[k as keyof UserSyminfo]} ${v}`).join(", ")}`;
+}
+
+/** A result's sentence on what is told and not stated, with the line that states it; undefined where nothing is left. */
+export function toldWarning(told: Told, user: UserSyminfo = {}, fileStep?: number): string | undefined {
+  const open = unstated(told, user);
+  if (!open) return undefined;
+  const step = open.facts.mintick;
+  const other = step !== undefined && step !== DEFAULT_PRICE_STEP;
+  return `${toldText(open)}. You have not stated that, so this run did not use it` +
+    (step === undefined ? "" : `; for the price step it used ${DEFAULT_PRICE_STEP}, the engine's own default`) +
+    (other ? ", and rounded every fill to that" : "") +
+    (other && step < DEFAULT_PRICE_STEP ? ` (a price below ${DEFAULT_PRICE_STEP} fills at 0)` : "") +
+    (step !== undefined && fileStep !== undefined && fileStep !== step ? `. The prices in your file are multiples of ${fileStep}` : "") +
+    `. If it holds for your bars, pass \`"syminfo": ${JSON.stringify({ ...user, ...open.facts })}\`.`;
 }
 
 // ─── Warnings ─────────────────────────────────────────────────────────────
 
 /** The warning for an instrument whose lot grid is unknown (docs: "what unresolved means"). */
-export function unresolvedWarning(label: string, reason: string, detail?: string): string {
+export function unresolvedWarning(label: string, reason: string): string {
   return (
-    `instrument grid unavailable for ${label} (${reason}${detail ? `: ${detail}` : ""}): order quantity is not floored to a lot size ` +
+    `instrument grid unavailable for ${label} (${reason}): order quantity is not floored to a lot size ` +
     `but cut down to six significant digits, so trades can differ from TradingView's. ${LOT_HINT}`
   );
-}
-
-/** The provenance warning for a lot size that is the exchange's lot step, not a TradingView reading. */
-export function exchangeLotWarning(label: string): string {
-  return `lot size for ${label} is the exchange's lot step, not a TradingView reading: order quantities may differ from TradingView's`;
 }
 
 /** Trade quantities that are not multiples of the lot step (tolerance: 1e-6 of one step, or float rounding of the quantity). */
@@ -516,9 +526,12 @@ export interface InstrumentRequest {
 }
 
 export interface Resolution {
+  /** What the user states, and so all that the run gets. */
   instrument: Instrument;
   warnings: string[];
-  /** The step in which the file's prices move; measured only where no tick size is known. */
+  /** What is known besides, for the user to state. */
+  told?: Told;
+  /** The step in which the file's prices move; measured only where no tick size is stated. */
   fileStep?: number;
 }
 
@@ -528,28 +541,23 @@ export function givenSyminfo(syminfo: UserSyminfo | undefined): UserSyminfo | un
 }
 
 /**
- * The user's values over `base`, then the warnings the result carries. `detail` is what
- * the unresolved warning adds to the short reason in the instrument (the reason is part
- * of the fingerprint, so it is fixed text; error text, which varies, is not). `notes` go in as they are.
- * Where no tick size is known, the step in which the prices of `pricesPath` move is told, never applied.
+ * The instrument that the user states, and the warnings the result carries. `notes` go in as they are. What is `told` and
+ * not stated is named with the line that states it; where no tick size is known from anywhere, the step in which the prices
+ * of `pricesPath` move is told in the same way. None of it is applied.
  */
 export async function settleInstrument(input: {
-  base: Instrument | undefined;
   user?: UserSyminfo;
   label: string;
-  detail?: string;
+  named?: NamedSymbol;
+  told?: Told;
   notes?: string[];
   pricesPath?: string;
 }): Promise<Resolution> {
   const user = givenSyminfo(input.user);
-  const instrument = user ? layerUserSyminfo(input.base, user) : input.base!;
+  const instrument = statedInstrument(user, input.named);
   const warnings: string[] = [];
-  if (!instrument.resolved) warnings.push(unresolvedWarning(input.label, instrument.reason ?? "unknown", input.detail));
+  if (!instrument.resolved) warnings.push(unresolvedWarning(input.label, NO_LOT_REASON));
   warnings.push(...(input.notes ?? []));
-  // A lot size the user gave is theirs, even when it equals the base's (a user who confirms Binance's step must be
-  // able to silence the warning that says it is only the exchange's).
-  const userLot = user !== undefined && (cleanNumber(user.qty_step) !== undefined || cleanNumber(user.mincontract) !== undefined);
-  if (!userLot && lotOrigin(instrument) === "exchange") warnings.push(exchangeLotWarning(input.label));
   const dropped = instrument.source?.dropped;
   if (dropped?.length) {
     warnings.push(
@@ -557,20 +565,19 @@ export async function settleInstrument(input: {
       `${dropped.join(", ")}; the engine's default applies to them`,
     );
   }
-  if (instrument.mintick !== undefined) return { instrument, warnings };
-  const fileStep = input.pricesPath === undefined ? undefined : await csvPriceStep(input.pricesPath);
-  if (fileStep === undefined ? instrument.resolved : fileStep !== DEFAULT_PRICE_STEP) {
-    const reason = input.base?.reason;
-    const why = !instrument.resolved || reason === undefined || reason === NO_LOT_REASON ? ""
-      : ` (${reason}${input.detail ? `: ${input.detail}` : ""})`;
+  const fileStep = instrument.mintick !== undefined || input.pricesPath === undefined ? undefined : await csvPriceStep(input.pricesPath);
+  const told = input.told && toldWarning(input.told, user, fileStep);
+  if (told !== undefined) warnings.push(told);
+  if (instrument.mintick === undefined && input.told?.facts.mintick === undefined &&
+      (fileStep === undefined ? instrument.resolved : fileStep !== DEFAULT_PRICE_STEP)) {
     warnings.push(
-      `the instrument has no mintick${why}, so the engine's default tick of ${DEFAULT_PRICE_STEP} applies and rounds every fill to it ` +
+      `the instrument has no mintick, so the engine's default tick of ${DEFAULT_PRICE_STEP} applies and rounds every fill to it ` +
       "(a price below 0.01 fills at 0): pass `syminfo.mintick`" +
       (fileStep === undefined ? "" : `. The prices in the file are multiples of ${fileStep}; if that is the symbol's price step: ` +
         `\`"syminfo": ${JSON.stringify({ ...user, mintick: fileStep })}\``),
     );
   }
-  return { instrument, warnings, ...(fileStep === undefined ? {} : { fileStep }) };
+  return { instrument, warnings, ...(input.told ? { told: input.told } : {}), ...(fileStep === undefined ? {} : { fileStep }) };
 }
 
 /** The step in which the opens, highs, lows and closes of a CSV move (src/parity/price-step.ts). */
@@ -582,11 +589,12 @@ async function csvPriceStep(csvPath: string): Promise<number | undefined> {
   return step.value();
 }
 
+/** What Binance's public list can tell of a symbol. Whoever has stated all of it needs no look. */
+const LISTED: readonly (keyof UserSyminfo)[] = ["mintick", "pointvalue", "type", "currency", "basecurrency"];
+
 /**
- * Settle the instrument of one run. The base is the Binance `symbol`, or without one the sidecar
- * next to the CSV; `syminfo` is the user's own values and goes over it. For a symbol Binance's
- * exchangeInfo (`lookup`) gives the tick size and currencies, and the lot size is only ever the
- * user's: without one the result is an unresolved instrument and a warning, never an error.
+ * Settle the instrument of one run: what `syminfo` states. What Binance's exchangeInfo (`lookup`) says of the `symbol`, or
+ * without one the sidecar next to the CSV, is told beside it and not applied. A look that fails is a note, never an error.
  */
 export async function resolveInstrument(
   req: InstrumentRequest,
@@ -597,56 +605,39 @@ export async function resolveInstrument(
   const symbol = req.symbol?.trim().toUpperCase();
   const user = givenSyminfo(req.syminfo);
   const notes: string[] = [];
+  const pricesPath = req.pricesPath ?? inputPath;
+  const read = csvPath ? await readSidecar(csvPath, inputPath) : {};
+  const recorded = read.instrument?.source;
+  if (!symbol) {
+    if (read.ignored) notes.push(`the note beside your CSV was not read: ${reasonText(read.ignored)}`);
+    const label = recorded?.symbol ? `Binance ${recorded.market ?? "spot"} ${recorded.symbol}` : csvPath ? basename(csvPath) : "the instrument";
+    const facts = read.instrument && factsOf(read.instrument);
+    const told = facts && Object.keys(facts).length > 0 ? { from: `The file ${basename(sidecarPath(csvPath!))} beside your CSV`, facts } : undefined;
+    return settleInstrument({ user, label, told, notes, pricesPath });
+  }
   // Without `market`, a CSV fetched for a symbol keeps its market: the sidecar that names this symbol says which.
-  let market: BinanceMarket = req.market ?? "spot";
-  let marketKnown = req.market !== undefined;
-  if (symbol && csvPath) {
-    const recorded = (await readSidecar(csvPath, inputPath)).instrument?.source;
-    if (recorded?.symbol === symbol && recorded.market) {
-      if (req.market === undefined) {
-        market = recorded.market;
-        marketKnown = true;
-      } else if (req.market !== recorded.market) {
-        notes.push(
-          `the CSV was fetched for ${recorded.market} (its sidecar says so), but market ${req.market} was given: ` +
-          `the instrument is ${symbol} on ${req.market}`,
-        );
-      }
+  const fetchedFor = recorded?.symbol === symbol ? recorded.market : undefined;
+  let market = req.market ?? fetchedFor;
+  if (req.market !== undefined && fetchedFor !== undefined && req.market !== fetchedFor) {
+    notes.push(
+      `the CSV was fetched for ${fetchedFor} (its sidecar says so), but market ${req.market} was given: ` +
+      `the instrument is ${symbol} on ${req.market}`,
+    );
+  }
+  let told: Told | undefined;
+  if (LISTED.some((k) => user?.[k] === undefined)) {
+    if (!market) {
+      market = "spot";
+      notes.push(`market not given: spot assumed for ${symbol} (pass market "usdt_perp" for a USD-M perpetual)`);
     }
-  }
-  if (symbol && !marketKnown) {
-    notes.push(`market not given: spot assumed for ${symbol} (pass market "usdt_perp" for a USD-M perpetual)`);
-  }
-  let base: Instrument | undefined;
-  let label = csvPath ? basename(csvPath) : "the instrument";
-  let detail: string | undefined;
-
-  if (symbol) {
-    label = `Binance ${market} ${symbol}`;
-    const source: InstrumentSource = { kind: "exchange", market, symbol, via: "symbol" };
     try {
       const info = await lookup(market, symbol);
-      base = info ? instrumentFromBinance(info, market) : unresolvedInstrument(`${symbol} is not in Binance ${market} exchangeInfo`);
+      if (info) told = { from: `Binance's public list (${market} ${symbol})`, facts: factsOf(instrumentFromBinance(info, market)) };
+      else notes.push(`${symbol} is not in Binance's public list (${market}), so nothing of it can be told`);
     } catch (e) {
-      base = unresolvedInstrument(`Binance ${market} exchangeInfo unavailable`);
-      detail = reasonText(redactCredentials(e instanceof Error ? e.message : String(e)));
-    }
-    base.source = { ...base.source, ...source };
-  } else {
-    // The CSV's own instrument; the user's values, if any, go over it.
-    const read = csvPath ? await readSidecar(csvPath, inputPath) : {};
-    if (read.instrument) {
-      base = read.instrument;
-      const s = base.source;
-      if (s?.symbol) label = `Binance ${s.market ?? "spot"} ${s.symbol}`;
-    } else if (user) {
-      detail = read.ignored && reasonText(read.ignored); // the user's values are the instrument; why the sidecar was not used goes in the warning
-    } else if (read.ignored) {
-      base = unresolvedInstrument("sidecar ignored");
-      detail = reasonText(read.ignored);
-    } else {
-      base = unresolvedInstrument("no symbol, syminfo or sidecar was given");
+      notes.push(`Binance's public list can't be read, so nothing of ${symbol} can be told: ` +
+        reasonText(redactCredentials(e instanceof Error ? e.message : String(e))));
     }
   }
-  return settleInstrument({ base, user, label, detail, notes, pricesPath: req.pricesPath ?? inputPath });
+  return settleInstrument({ user, label: `Binance ${market ? `${market} ` : ""}${symbol}`, named: { symbol, ...(market ? { market } : {}) }, told, notes, pricesPath });
 }
