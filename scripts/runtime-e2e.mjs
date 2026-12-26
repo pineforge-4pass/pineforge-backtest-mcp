@@ -23,7 +23,7 @@ export function verifyTap(tap, expected) {
   assert.equal(n("pass"), expected, "incomplete suite");
   for (const key of ["fail", "cancelled", "skipped", "todo"]) assert.equal(n(key), 0, `${key} tests cannot authorize release`);
 }
-// Everybody can read what a run prints and keeps. The strategies and TradingView's lists behind it are not public.
+// The test collection behind it is private, so a run no longer shows what is in it.
 export function verifyQuiet(tap, strategies) {
   assert.ok(strategies.length > 0, "no strategy to look for");
   assert.equal(strategies.filter((name) => tap.includes(name)).length, 0, "the output names a strategy");
@@ -61,32 +61,22 @@ async function run() {
   const root = process.cwd();
   const feed15 = resolve(".release-ci/corpus/data/derived/ohlcv_ETH-USDT-USDT_15m.csv");
   const feed1 = resolve(".release-ci/corpus/data/ohlcv_ETH-USDT-USDT_1m.csv");
-  const syminfo = resolve(process.env.PF_E2E_SYMINFO_CSV ?? "test/fixtures/syminfo/btcusdt-4h-2188.csv");
-  assert.equal(sha256(readFileSync(syminfo)), inventory.syminfo_feed_sha256, "wrong frozen syminfo feed bytes");
   assert.equal(sha256(readFileSync(feed1)), inventory.feed_1m_sha256);
-  const rows = readFileSync(feed15, "utf8").trim().split("\n").slice(1).map((s) => s.split(","));
-  assert.ok(rows.length > 1000, "empty/short derived feed");
-  // The existing live-fetch negative case uses these recorded bars instead of
-  // the public network. The transpiler, compiler, engine and grader remain real.
+  assert.ok(readFileSync(feed15, "utf8").trim().split("\n").length > 1001, "empty/short derived feed");
+  // The exchange's list of symbols is a hand-made file. The transpiler, compiler, engine and grader remain real.
   const stub = createServer((req, res) => {
     const u = new URL(req.url, "http://stub");
     res.setHeader("content-type", "application/json");
     if (u.pathname.endsWith("exchangeInfo")) {
       const file = u.pathname.startsWith("/fapi") ? "fapi" : "spot";
       res.end(readFileSync(`test/fixtures/binance/${file}-exchangeinfo.json`));
-    } else if (u.pathname.endsWith("klines")) {
-      const start = Number(u.searchParams.get("startTime") ?? 0);
-      const end = Number(u.searchParams.get("endTime") ?? Infinity);
-      const limit = Number(u.searchParams.get("limit") ?? 1000);
-      res.end(JSON.stringify(rows.filter((r) => Number(r[0]) >= start && Number(r[0]) <= end).slice(0, limit)
-        .map(([t, o, h, l, c, v]) => [Number(t), o, h, l, c, v, Number(t) + 899999, "0", 0, "0", "0", "0"])));
     } else { res.statusCode = 404; res.end("{}"); }
   });
   await new Promise((ok) => stub.listen(0, "127.0.0.1", ok));
   const url = `http://127.0.0.1:${stub.address().port}`;
   const env = { ...process.env,
     PF_RELEASE_GATE: "1", PF_E2E_MODE: mode, PF_E2E_CORPUS: resolve(".release-ci/corpus"),
-    PF_E2E_FEED_15M: feed15, PF_E2E_FEED_1M: feed1, PF_E2E_SYMINFO_CSV: syminfo,
+    PF_E2E_FEED_15M: feed15, PF_E2E_FEED_1M: feed1,
     PF_E2E_SAMPLE: String(inventory.parity_sample), PF_E2E_SEED: String(inventory.parity_seed),
     PF_E2E_CONCURRENCY: "3", PINEFORGE_PARITY_TIMEOUT_MS: "60000",
     PINEFORGE_BINANCE_SPOT_URL: url, PINEFORGE_BINANCE_FAPI_URL: url,

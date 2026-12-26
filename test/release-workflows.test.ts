@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { parse } from "yaml";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -9,7 +9,6 @@ const workflow = (name: string) => parse(read(`.github/workflows/${name}.yml`));
 const receiver = workflow("pineforge-release");
 const publisher = workflow("publish");
 const ci = workflow("test");
-const regeneration = workflow("regenerate-syminfo-trades");
 const control = workflow("release-pr");
 const consumer = read("scripts/release-consumer.mjs");
 const distribution = read("scripts/distribution.mjs");
@@ -168,6 +167,13 @@ test("no publication guesses a latest hub base or uses unsafe prerelease sorting
   assert.doesNotMatch(read("src/engine.ts"), /pineforge-release:latest/);
 });
 
+test("the server's image copies only what the repository has or its own build makes", () => {
+  const made = ["dist", "node_modules"];
+  const sources = [...read("docker/Dockerfile").matchAll(/^COPY --from=mcp \/app\/(\S+) /gm)].map(([, path]) => path!);
+  assert.ok(sources.includes("parity"), "no COPY line was found");
+  for (const path of sources) assert.ok(made.includes(path) || existsSync(new URL(`../${path}`, import.meta.url)), `docker/Dockerfile copies ${path}, which isn't there`);
+});
+
 test("channel mutation and restoration use the same OIDC-capable CLI and retain evidence", () => {
   for (const name of ["publish", "promote", "restore"]) {
     assert.equal(publisher.jobs[name].permissions["id-token"], "write");
@@ -266,7 +272,7 @@ function evaluate(expression: string, { github = {}, needs = {} }: { github?: an
   );
 }
 
-for (const [prefix, w] of [["test", ci], ["regen", regeneration]] as const) {
+for (const [prefix, w] of [["test", ci]] as const) {
   test(`${prefix} concurrency expressions match the ordinary-PR-only contract`, () => {
     assert.deepEqual(w.concurrency, { group: groupExpression(prefix), "cancel-in-progress": cancelExpression });
   });
@@ -311,19 +317,6 @@ for (const [prefix, w] of [["test", ci], ["regen", regeneration]] as const) {
     });
   }
 }
-
-test("test and regeneration concurrency namespaces cannot collide", () => {
-  for (const event_name of ["pull_request", "push", "workflow_dispatch"]) {
-    const github = {
-      event_name, head_ref: "feature/code", run_id: 100, run_attempt: 1,
-      event: { pull_request: { number: 81 } },
-    };
-    assert.notEqual(evaluate(ci.concurrency.group, { github }), evaluate(regeneration.concurrency.group, { github }));
-  }
-  assert.deepEqual(regeneration.on.pull_request.paths, [
-    "test/fixtures/syminfo/**", "scripts/regenerate-syminfo-trades.mjs", ".github/workflows/regenerate-syminfo-trades.yml",
-  ]);
-});
 
 // Only the action name is pinned here: the tag or SHA after the @ is managed by Dependabot.
 const checkoutRef = /^actions\/checkout@\S+$/;

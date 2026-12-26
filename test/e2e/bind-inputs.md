@@ -86,9 +86,8 @@ For the no-Docker control set `PF_BIND_LOCAL_SERVER` to JSON argv for
 on a runner with the matching release's real engine prefix and bundled codegen
 installed (set `PINEFORGE_PREFIX` if needed). This case runs on the host with the
 same UID, `077`, and private data. The observer records a failure if the local
-entrypoint invokes Docker. The fetched parity case uses the same live Binance
-witness as `parity-magnifier.e2e.ts`; supply its `PF_E2E_CORPUS`,
-`PF_E2E_FEED_15M`, and `PF_E2E_FEED_1M` and allow the runner to reach Binance.
+entrypoint invokes Docker. The fetched parity case takes its bars from Binance's
+public API; allow the runner to reach it.
 Unmet prerequisites are unrun coverage, not passes.
 
 Keep the TAP output and the matching evidence directory. `identity.json` records
@@ -253,9 +252,9 @@ case has none.
   The source's owner and mode explain the result: original main's source belongs to
   `host.uid` with mode `0600`, which the default non-root user cannot read, and the
   corrected revision's copy is `0644`.
-- The expected bytes: the verifier's own SHA-256 and byte length of
-  `test/fixtures/syminfo/btcusdt-4h-2188.csv` from the same checkout as the harness (the
-  harness's `csv`). Never copy them from a receipt or a trace.
+- The expected bytes: the verifier's own SHA-256 and byte length of what `madeBars()` of
+  `test/fixtures/made.ts` makes in the same checkout as the harness (the harness's `csv`).
+  Never copy them from a receipt or a trace.
 - The kit's `command -v cat` record (see the kit prerequisite): the real exit `0` and
   the printed path, for the same pinned image and default user, recorded before any case
   ran.

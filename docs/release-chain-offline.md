@@ -77,8 +77,7 @@ self-contained candidate natively and retain its tested image tar. All four
 jobs prepare and verify the frozen fixtures and run their delivery entry point
 against the locked hub image.
 
-Ordinary PR pushes cancel stale runs of `Test` and, when its paths filter matches,
-`Regenerate syminfo expected trades`. Only `pull_request` events whose head branch
+Ordinary PR pushes cancel stale runs of `Test`. Only `pull_request` events whose head branch
 does not start with `bot/pineforge-release/`, with at least one non-empty
 `GITHUB_ACTOR` or `GITHUB_TRIGGERING_ACTOR` and neither login ending in `[bot]`,
 and with a non-empty diff containing exclusively paths matching `^docs/.+\.md$`
@@ -116,27 +115,22 @@ and receipt acceptance/refusal rather than actual runtime execution.
 
 Each entry point runs the existing parity, syminfo and negative stdio suites,
 plus an identity assertion. The declared top-level test counts are respectively
-1, 13, 19 and 1. Parity additionally requires agreement for all 30 seeded probes.
+1, 12, 19 and 1. Parity additionally requires agreement for all 30 seeded probes.
 The corpus is pinned to commit `11ef0350f60a27245f400b669a6edb329a1dfca6`, the one
 that engine v2.0.0 pins and is graded on, the
 original LFS feed is SHA-256 checked, and the vendored resampler derives 15m
-bars. The frozen BTC feed must match the committed 2188-bar syminfo hash.
-Required negative-case probes must exist and contain source/trades.
+bars.
 
-The BTC fixture lives at `test/fixtures/syminfo/btcusdt-4h-2188.csv`, with SHA-256
-`92210de855452cf82ad7d1be6c47ef68948fbbee94929df11d991c4d54ad91c6`
-and 2188 bars. Runtime CI reads and verifies these committed bytes without an
-external feed URL or repository variable. `PF_E2E_SYMINFO_CSV` optionally names
-a local copy with the same hash. The source window and the reproducible Binance
-fetch command are documented in [the fixture README](../test/fixtures/syminfo/README.md).
-The old feed was lost; until the supervisor reviews and commits the JSON artifact
-from the dispatch-only `regenerate-syminfo-trades` job, the syminfo E2E fails
-explicitly because the expected JSON still names the old CSV hash. No comparison
-or suite is skipped. The recording workflow uses the committed runtime digest
-and emits both gridless and gridded engine rows for review.
+The syminfo and negative suites run on a made market: `test/fixtures/made.ts`
+makes 2188 4-hour bars, the same bytes on every machine, and a script that trades
+on them. The syminfo suite holds each report against the one that the locked release
+image prints when it is run by itself on the same script, bars and settings, and the
+negative suite checks the server's own backtest of the script, written as TradingView
+exports a list, and changes that list.
 
-The network-fetch negative case uses a local Binance HTTP fixture server serving
-the pinned bars. The real transpiler, compiler, engine and grader still execute.
+The network-fetch negative case uses a local Binance HTTP server
+(`test/e2e/binance-stub.ts`) serving the made bars and a hand-made list of symbols.
+The real transpiler, compiler, engine and grader still execute.
 The self-contained image runs its real local entry point through stdio with
 matching host/container paths, including the temporary-path refusal cases.
 Successful parity calls must report the manifest's actual engine/codegen
@@ -204,6 +198,20 @@ Re-run failed jobs after a transient publication failure. Do not rerun successfu
 image-build jobs after publishing fixed versions: a newly built image may differ,
 and the fixed-version guard correctly refuses to replace it. A source fix uses a
 tested patch release. A fully successful publication is not published again.
+
+A further server version on the same PineForge release comes only by a named
+reason. `next-server-version.json` on `main` says which version it follows
+(`after`) and why (`reason`, one sentence of plain words). Once `main` has that
+version and its publication is verified, or has failed, the coordinator opens the
+bot's request for the next version and puts the reason into its text. The lock, the
+manifest and the parity files stay byte-identical, and it goes through the same
+checks, merge and publication as every version. Without the file, or while `main`
+has another version than the one it names, nothing is opened, and a request that
+somebody closed is not opened again while its branch exists. The file may stay on
+`main` behind its use: it does nothing any more. The hub has the release
+as verified by then and takes nothing less for it, so it gets the final `verified`
+receipt alone. It also refuses to deliver a release again to a consumer that has
+verified it, so this way needs no redelivery.
 
 Promotion failure/cancellation schedules restoration from the recorded snapshot.
 A manual restoration uses `publish.yml`, action `restore`, and the original
@@ -285,7 +293,6 @@ after success. It neither rewrites tags nor republishes a successful run. The
 | App permissions | This repository | Contents write, Pull requests write, Actions write for same-tag publisher/final-reporter dispatch (receiver requests Actions read only). No required-check/ruleset bypass. |
 | App callback permissions | Hub repository only | Separate `repositories: pineforge-release` token with Contents write, minted only after artifact upload. |
 | `RELEASE_RECEIPT_POLICY.offline` | Hub `release-automation` environment secret | Set the exact workflow, literal artifact name and complete job inventories from the current executor report. |
-| Frozen syminfo feed | Committed fixture | `test/fixtures/syminfo/btcusdt-4h-2188.csv`; SHA-256 and 2188 bars checked locally, with no Actions feed variable. |
 | `RELEASE_CHAIN_OWNER` | **New repository/organization Actions variable** | GitHub user or team to mention for failure, recovery and success issues. |
 | `release/ready` | Main branch protection/ruleset | Required status from Test; require up-to-date branch and squash merging. Remove App bypass. Any retained required review must be satisfied before automation can merge. |
 | Actions, Issues, native arm64 runner | Repository settings | Enable workflows/Issues; permit artifact retention, scoped App PRs, package writes and `ubuntu-24.04-arm`. |

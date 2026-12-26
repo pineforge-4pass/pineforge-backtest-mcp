@@ -25,15 +25,17 @@ import {
   type RuntimeArgsLike,
 } from "./engine.js";
 import {
+  LOT_HINT,
   NOT_APPLIED_WARNING,
+  NO_LOT_REASON,
   SyminfoArgSchema,
   appliedWarnings,
+  describeInstrument,
   instrumentFromBinance,
   redactCredentials,
   removeSidecar,
   resolveInstrument,
   syminfoFile,
-  tvLotFor,
   unresolvedInstrument,
   writeSidecar,
   type BinanceMarket,
@@ -159,7 +161,7 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
   const tmp = await mkdtemp(join(tmpdir(), "pineforge-bt-"));
   try {
     const inputPath = await backtestCsvInput(runner, csvPath, tmp);
-    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, undefined, inputPath);
+    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, inputPath);
     const instrument = resolution.instrument;
     const syminfoPath = await writeSyminfo(runner, tmp, instrument);
     const cpp = await runner.transpile(args.source, args.image);
@@ -182,10 +184,12 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
         ...reportWarnings(fromEngine),
       ]),
     ];
-    // `instrument` is what this server handed over and where it is from; the report beside it is the engine's own.
+    // `instrument` is what this server handed over and where it is from, the text the same in one line; the report beside
+    // them is the engine's own.
+    const facts = { instrument, instrument_text: describeInstrument(instrument) };
     const full = {
       ...(warnings.length ? { warnings } : {}),
-      instrument,
+      ...facts,
       ...engineReport,
       _meta: { strategy_cpp_bytes: cpp.length, image: runner.mode === "docker" ? image : "local" },
     };
@@ -199,7 +203,7 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     const trades = Array.isArray(r.trades) ? r.trades : undefined;
     return {
       ...(warnings.length ? { warnings } : {}),
-      instrument,
+      ...facts,
       summary: r.summary,
       applied_inputs: r.applied_inputs,
       applied_overrides: r.applied_overrides,
@@ -247,8 +251,9 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
   try {
     // Finish both inputs before any worker starts. Workers only read this request's copies.
     const inputPath = await backtestCsvInput(runner, csvPath, tmp);
-    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, undefined, inputPath);
+    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, inputPath);
     const instrument = resolution.instrument;
+    const facts = { instrument, instrument_text: describeInstrument(instrument) };
     const syminfoPath = await writeSyminfo(runner, tmp, instrument);
     const engineWarnings = new Set<string>(syminfoPath ? [] : [NOT_APPLIED_WARNING]);
     let checkedQuantities = false; // one report is enough to see whether the engine floors to the lot size
@@ -322,7 +327,7 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
       failed: failed.length,
       sort_by: sortBy,
       image: runner.mode === "docker" ? image : "local",
-      instrument,
+      ...facts,
       _meta: { strategy_cpp_bytes: cpp.length, concurrency },
       best: succeeded[0] ?? null,
       results: [...succeeded, ...failed],
@@ -341,7 +346,7 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
       failed: full.failed,
       sort_by: full.sort_by,
       image: full.image,
-      instrument,
+      ...facts,
       _meta: full._meta,
       best: full.best,
       top_results: succeeded.slice(0, TOP),
@@ -689,11 +694,12 @@ async function recordInstrument(
   try {
     const info = await lookupBinanceSymbol(market, name);
     if (!info) throw new Error(`${name} is not in Binance ${market} exchangeInfo`);
-    const { reading, usual } = tvLotFor(market, name);
-    const instrument = instrumentFromBinance(info, market, reading, usual);
-    if (!instrument.resolved) throw new Error(instrument.reason);
+    const instrument = instrumentFromBinance(info, market);
     instrument.source = { ...instrument.source!, fetched_at: new Date().toISOString() };
-    return { instrument, path: await writeSidecar(csvPath, instrument, feed), warnings: [] };
+    return {
+      instrument, path: await writeSidecar(csvPath, instrument, feed),
+      warnings: [`no lot size recorded for Binance ${market} ${name} (${NO_LOT_REASON}). ${LOT_HINT}`],
+    };
   } catch (e) {
     await removeSidecar(csvPath).catch(() => undefined);
     const why = redactCredentials(e instanceof Error ? e.message : String(e));
@@ -701,7 +707,7 @@ async function recordInstrument(
       instrument: unresolvedInstrument(why),
       path: null,
       warnings: [
-        `no instrument recorded next to the CSV (${why}): backtest_pine will not know its lot size; ` +
+        `no instrument recorded next to the CSV (${why}): backtest_pine will not know its tick size and currencies; ` +
         "pass `symbol` or `syminfo` to it",
       ],
     };
@@ -815,24 +821,23 @@ const ParamGridSchema = z.record(
 const MarketSchema = z.enum(["spot", "usdt_perp"]);
 const IntervalSchema = z.enum(BINANCE_INTERVALS);
 
-// Where the instrument's numbers come from: one statement, in the words the tool texts and the README share.
-const LOT_AND_TICK_SOURCES =
-  "The lot size is TradingView's own reading for the symbol, from a measured table shipped with this server " +
-  "(Binance's LOT_SIZE.stepSize only for a symbol TradingView does not list; TradingView's usual 0.001 for a " +
-  "listing newer than the table); the tick size and currencies come from Binance's public exchangeInfo " +
-  "(or from the sidecar next to a CSV fetched by fetch_binance_ohlcv).";
+// Where the instrument's numbers come from, in the words the tool texts and the README share.
+const TICK_SOURCE =
+  "The tick size and currencies of a Binance symbol come from Binance's public exchangeInfo (or from the sidecar " +
+  "next to a CSV fetched by fetch_binance_ohlcv).";
+const LOT_AND_TICK_SOURCES = TICK_SOURCE +
+  " The lot size is yours to give, as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
+  "`syminfo.mincontract`). Without one the result says so.";
 
 // The instrument of a backtest (shared by backtest_pine and backtest_pine_grid).
 const instrumentArgs = {
   symbol: z.string().min(2).max(40).optional().describe(
-    "Binance symbol the CSV holds, e.g. 'BTCUSDT'. " + LOT_AND_TICK_SOURCES + " TradingView's reading differs " +
-    "from Binance's step for most symbols (USDT-M BTCUSDT is 0.000001 on TradingView, 0.001 on Binance), so " +
-    "order quantities are floored as on TradingView; 0.001 is what TradingView reads for 90.6% of Binance spot " +
-    "symbols and 97.5% of USDT-M ones, and a lot size that is Binance's or that usual 0.001 comes with a warning. " +
+    "Binance symbol the CSV holds, e.g. 'BTCUSDT'. " + LOT_AND_TICK_SOURCES + " Binance's own lot step is not " +
+    "taken for it: TradingView's is another one for most symbols. " +
     "Without a lot size the engine cuts an order down to six significant digits, and trades can differ from " +
     "TradingView's. A CSV written by " +
-    "fetch_binance_ohlcv needs neither `symbol` nor `syminfo`: the instrument is recorded next to it " +
-    "(<csv>.instrument.json) and used. If nothing can be resolved the run still goes ahead without a lot grid " +
+    "fetch_binance_ohlcv needs no `symbol`: its tick size and currencies are recorded next to it " +
+    "(<csv>.instrument.json) and used. The run goes ahead without a lot grid " +
     "and says so in `warnings` and `instrument`."
   ),
   market: MarketSchema.optional().describe(
@@ -840,10 +845,11 @@ const instrumentArgs = {
     "up in. A CSV fetched by fetch_binance_ohlcv for the same symbol keeps the market it was fetched for."
   ),
   syminfo: SyminfoArgSchema.optional().describe(
-    "The instrument's own values, for a CSV of any other instrument; they win over what `symbol` or the " +
-    "CSV's sidecar gives. Applied to the engine: qty_step (the lot grid) and mincontract, mintick, " +
+    "The instrument's own values, for a CSV of any other instrument; they win over what `symbol` or the CSV's " +
+    "sidecar gives. Applied to the engine: qty_step (the lot grid) and mincontract, mintick, " +
     "pointvalue, type, currency, basecurrency. Without a qty_step (or mincontract) the lot grid stays off " +
-    "and the result carries a warning; without a mintick the engine's 0.01 applies. ticker, tickerid, " +
+    "and the result carries a warning; without a mintick the engine's 0.01 applies, and the result says so when the " +
+    "file's prices move in another step. ticker, tickerid, " +
     "timezone and session are not applied (engine defaults)."
   ),
 };
@@ -1149,11 +1155,11 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "slippage, default_qty_type, commission_type, process_orders_on_close). " +
         "Returns the parsed JSON report (summary, trades, applied_inputs, " +
         "applied_overrides, applied_runtime, elapsed_seconds). The instrument matters: pass `symbol` " +
-        "(a Binance symbol) or `syminfo` (your own qty_step, mintick, ...); a CSV from fetch_binance_ohlcv " +
-        "carries its instrument and needs neither. " + LOT_AND_TICK_SOURCES + " `syminfo` goes over all of it. " +
-        "The result's `instrument` shows what the engine was given and where it is from; the engine's own record of " +
-        "what it applied is applied_runtime.syminfo. When the lot grid is unknown, or its lot size is not a " +
-        "TradingView reading, the result has a `warnings` entry. If the report is too large to " +
+        "(a Binance symbol) and `syminfo` (your own qty_step, mintick, ...); a CSV from fetch_binance_ohlcv " +
+        "carries its tick size and currencies. " + LOT_AND_TICK_SOURCES + " `syminfo` goes over all of it. " +
+        "The result's `instrument` shows what the engine was given and where it is from, `instrument_text` the same " +
+        "in one line; the engine's own record of what it applied is applied_runtime.syminfo. When the lot grid is " +
+        "unknown the result has a `warnings` entry. If the report is too large to " +
         "return inline it is written to report_path and a compact summary " +
         "(with that path) is returned instead. Use backtest_pine_grid for sweeps.",
       inputSchema: {
@@ -1195,10 +1201,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         ),
       },
     },
-    async ({ source, ohlcv_csv_path, image, symbol, market, syminfo, inputs, overrides, runtime, report_path }) =>
-      asTextResult(await runBacktest(runner, {
-        source, ohlcv_csv_path, image, symbol, market, syminfo, inputs, overrides, runtime, report_path,
-      })),
+    async (args) => asTextResult(await runBacktest(runner, args)),
   );
 
   server.registerTool(
@@ -1269,7 +1272,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
       const { collected } = await collectKlines(market, symbol, interval, startMs, endMs, limit);
       return { csv: klinesCsv(collected), bars: collected.length };
     },
-    resolveInstrument: (req, csvPath, inputPath) => resolveInstrument(req, csvPath, lookupBinanceSymbol, undefined, inputPath),
+    resolveInstrument: (req, csvPath, inputPath) => resolveInstrument(req, csvPath, lookupBinanceSymbol, inputPath),
   };
   const parityWhere = runner.mode === "docker"
     ? "The run and the grading use the pineforge-release Docker image (no network inside the container)."
@@ -1295,11 +1298,11 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "(coarser than 1 minute, at most 1 day) unless runtime.bar_magnifier is false. With your own bars, optionally pass " +
         "magnifier_ohlcv_csv or magnifier_ohlcv_csv_path; a script that declares the magnifier but runs without one " +
         "gets a warning that fills inside bars may differ from TradingView's. Settings the XLSX Properties sheet states " +
-        "are used; an explicit input that disagrees with one is an error. The run applies the instrument's lot " +
-        "size and tick size as backtest_pine does, for BINANCE:<SYMBOL> and BINANCE:<SYMBOL>.P. " +
-        LOT_AND_TICK_SOURCES + " `syminfo` gives your own values and goes over all of it. The result's " +
-        "`applied_instrument` shows what was applied, and `warnings` says when no lot size could be found or its " +
-        "lot size is not a TradingView reading. " + parityWhere,
+        "are used; an explicit input that disagrees with one is an error. The run needs the symbol's lot size and " +
+        "price step and uses only what you say: `syminfo` (qty_step, mintick, ...). " +
+        "An XLSX report states the price step itself. " + TICK_SOURCE + " Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which " +
+        "your list's sizes and your bars' prices move, as the `syminfo` to pass on if they are the symbol's. The result's " +
+        "`applied_instrument` shows what was applied. " + parityWhere,
       inputSchema: {
         pine: z.string().describe("The Pine v6 strategy source TradingView ran (at most 262,144 bytes of UTF-8)."),
         tradingview_trades: z.string().describe(
@@ -1344,8 +1347,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         ),
         syminfo: SyminfoArgSchema.optional().describe(
           "The instrument's own values (qty_step, mintick, pointvalue, ...), as in backtest_pine: they win over " +
-          "what the symbol resolves, and are the whole instrument for a market other than Binance. Without a lot " +
-          "size the run floors nothing and the result warns."
+          "what the symbol gives, and are the whole instrument for a market other than Binance."
         ),
         ohlcv_csv: z.string().optional().describe(
           "Your bars as CSV text: header timestamp,open,high,low,close,volume (epoch ms), or " +
@@ -1379,11 +1381,10 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "CSV (header: timestamp,open,high,low,close,volume; timestamp = open time " +
         "in UNIX ms UTC). Supports `spot` and `usdt_perp` (USDT-margined " +
         "perpetual futures). Requests larger than 1000 bars are paginated " +
-        "automatically. Also records the symbol's instrument in <output_path>.instrument.json (lot size: " +
-        "TradingView's own reading from a measured table shipped with this server, Binance's LOT_SIZE.stepSize " +
-        "for a symbol TradingView does not list, TradingView's usual 0.001 for a listing newer than the table; " +
-        "tick size and currencies from Binance's public exchangeInfo), which backtest_pine and " +
-        "backtest_pine_grid pick up; the result's `instrument` shows what was recorded. The output path must " +
+        "automatically. Also records the symbol's tick size and currencies, from Binance's public exchangeInfo, " +
+        "in <output_path>.instrument.json, which backtest_pine and " +
+        "backtest_pine_grid pick up; the result's `instrument` shows what was recorded. The lot size is not in it: " +
+        "give it as `syminfo.qty_step`. The output path must " +
         "live inside the MCP cwd unless PINEFORGE_ALLOW_ANYWHERE=1.",
       inputSchema: {
         symbol: z.string().min(2).describe("Binance symbol, e.g. 'BTCUSDT'. Use binance_symbols to validate."),

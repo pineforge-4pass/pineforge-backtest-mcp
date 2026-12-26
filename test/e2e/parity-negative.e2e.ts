@@ -1,60 +1,75 @@
 /**
- * stdio E2E, negative cases and export formats for check_tradingview_parity.
- * Same env as parity-stdio.e2e.ts; run the server with a short
- * PINEFORGE_PARITY_TIMEOUT_MS (e.g. 60000) for the infinite-loop case.
+ * stdio E2E, negative cases and export formats for check_tradingview_parity, on a made market
+ * (test/fixtures/made.ts): the list that is checked is the server's own backtest of the made script,
+ * written as TradingView exports a list, so an unchanged one is excellent and each change shows.
+ * Run the server with a short PINEFORGE_PARITY_TIMEOUT_MS (e.g. 60000) for the infinite-loop case.
+ *
+ *   PF_E2E_SERVER, PF_E2E_PATH_MAP: as parity-stdio.e2e.ts
  *
  * Run: node --import tsx --test test/e2e/parity-negative.e2e.ts
  */
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { FIRST_MS, MADE_PINE, listOfTrades, madeBars, type ReportTrade } from "../fixtures/made.js";
 import { buildXlsx, tradesSheetFromCsv, zip } from "../fixtures/parity/xlsx.js";
 import { parseCsv, toCsv } from "../../src/parity/csv.js";
-import { callParity, connect, pathMapper, type CallOutcome } from "./client.js";
-import { SHOW, env, listProbes, probeCall, type Probe } from "./corpus.js";
+import { binanceStub, type BinanceStub } from "./binance-stub.js";
+import { callOnce, callParity, connect, pathMapper, type CallOutcome } from "./client.js";
 
-const SMALL = "risk-max-contracts-held-gate-pyramid-01"; // 5 trades
-const LARGER = "ta-sma-152-close-cross-01";
-
-let client: Client;
-let probes: Map<string, Probe>;
-let feed15: string;
-let feed1: string;
+const BARS = madeBars();
+const LOT = { qty_step: 0.0001 }; // a made one
 const map = pathMapper();
+let binance: BinanceStub;
+let client: Client;
+let dir: string;
+let trades: ReportTrade[];
 
 before(async () => {
-  probes = new Map(listProbes(env("PF_E2E_CORPUS")).map((p) => [p.slug, p]));
-  feed15 = env("PF_E2E_FEED_15M");
-  feed1 = env("PF_E2E_FEED_1M");
-  client = await connect();
+  // The default server is cwd-scoped (bars outside its cwd are refused), so the bars lie under the cwd,
+  // not in the OS temp directory.
+  const scratch = join(process.cwd(), ".release-ci", "e2e-tmp");
+  mkdirSync(scratch, { recursive: true });
+  dir = mkdtempSync(join(scratch, "e2e-parity-"));
+  writeFileSync(join(dir, "made-4h.csv"), BARS);
+  binance = await binanceStub(BARS);
+  client = await connect({ env: { ...binance.env, PINEFORGE_MAX_INLINE_BYTES: "50000000" } });
+  const run = await client.callTool({ name: "backtest_pine", arguments: {
+    source: MADE_PINE, ohlcv_csv_path: map(join(dir, "made-4h.csv")), symbol: "BTCUSDT", market: "spot", syminfo: LOT,
+  } }, undefined, { timeout: 600_000 });
+  const text = (run.content as Array<{ text?: string }>)[0]?.text ?? "";
+  assert.notEqual(run.isError, true, text.slice(0, 600));
+  ({ trades } = JSON.parse(text) as { trades: ReportTrade[] });
+  assert.ok(trades.length >= 5, `${trades.length} trades are too few for these cases`);
 });
 
 after(async () => {
   await client?.close();
+  await binance?.close();
+  if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-function args(slug: string): Record<string, unknown> {
-  return probeCall(probes.get(slug)!, feed15, feed1, map).args;
-}
+/** A check of the made strategy against its own list; `list` changes the list. */
+const args = (list = listOfTrades(trades)): Record<string, unknown> => ({
+  pine: MADE_PINE, tradingview_trades: list, symbol: "BINANCE:BTCUSDT", timeframe: "240", chart_timezone: "UTC",
+  range_start: new Date(FIRST_MS).toISOString(), ohlcv_csv_path: map(join(dir, "made-4h.csv")), syminfo: LOT,
+});
 
+/** What everybody may read of a run: how it ended. */
 function report(name: string, out: CallOutcome): void {
   const d = out.data ?? {};
   console.log(`--- ${name}: isError=${out.isError} ok=${d.ok} tier=${d.tier ?? "-"} error=${d.error ?? "-"}`);
-  if (SHOW) console.log(out.formatted);
 }
 
-/** The trade list with one row's price column changed by `factor`. */
-function movePrice(csv: string, trade: string, kind: "Entry" | "Exit", factor: number): string {
-  const rows = parseCsv(csv.replace(/^﻿/, ""));
-  const h = rows[0]!;
-  const iPrice = h.findIndex((c) => c.startsWith("Price"));
-  const row = rows.find((r) => r[0] === trade && r[1]!.startsWith(kind))!;
-  row[iPrice] = (Number(row[iPrice]) * factor).toFixed(2);
-  return toCsv(rows);
+/** The list with the cells of its rows changed; `column` is found by the start of its name. */
+function edited(change: (row: string[], column: (name: string) => number) => void): string {
+  const [head = [], ...rows] = parseCsv(listOfTrades(trades));
+  for (const row of rows) change(row, (name) => head.findIndex((c) => c.startsWith(name)));
+  return toCsv([head, ...rows]);
 }
 
 async function stillServes(): Promise<void> {
@@ -62,17 +77,20 @@ async function stillServes(): Promise<void> {
   assert.ok(tools.some((t) => t.name === "check_tradingview_parity"), "server stopped answering");
 }
 
-test("baseline: the small probe is excellent", async () => {
-  const out = await callParity(client, args(SMALL));
+test("baseline: the engine's own trades are excellent; without a lot size the tool asks first and nothing runs", async () => {
+  const out = await callParity(client, args());
   report("baseline", out);
-  assert.equal(out.data?.tier, "excellent");
+  assert.deepEqual([out.data?.tier, out.data?.matched], ["excellent", trades.length], out.formatted);
+  const asked = await callOnce(client, { ...args(), syminfo: undefined });
+  report("no lot size", asked);
+  assert.deepEqual([asked.data?.error, asked.data?.syminfo], ["facts_needed", LOT], asked.formatted);
 });
 
-test("one TradingView exit price moved 1% lowers the tier and lists that trade", async () => {
-  const a = args(SMALL);
-  a.tradingview_trades = movePrice(String(a.tradingview_trades), "3", "Exit", 1.01);
-  const out = await callParity(client, a);
-  report("exit +1%", out);
+test("TradingView's exit price moved 1% in every third trade lowers the tier and lists those trades", async () => {
+  const out = await callParity(client, args(edited((row, column) => {
+    if (Number(row[0]) % 3 === 0 && row[1]!.startsWith("Exit")) row[column("Price")] = (Number(row[column("Price")]) * 1.01).toFixed(2);
+  })));
+  report("every third exit +1%", out);
   assert.equal(out.data?.ok, true);
   assert.notEqual(out.data?.tier, "excellent");
   const mm = out.data?.mismatches as Array<Record<string, any>>;
@@ -80,44 +98,36 @@ test("one TradingView exit price moved 1% lowers the tier and lists that trade",
 });
 
 test("a dropped trade shows as unmatched", async () => {
-  const a = args(SMALL);
-  const rows = parseCsv(String(a.tradingview_trades).replace(/^﻿/, ""));
-  a.tradingview_trades = toCsv(rows.filter((r, i) => i === 0 || r[0] !== "2"));
-  const out = await callParity(client, a);
+  const out = await callParity(client, args(listOfTrades(trades.filter((_, i) => i !== 1))));
   report("dropped trade 2", out);
   assert.equal(out.data?.ok, true);
   assert.equal(out.data?.unmatched_pineforge, 1);
+  const entered = new Date(trades[1]!.entry_time).toISOString().slice(0, 16).replace("T", " ");
   const mm = out.data?.mismatches as Array<Record<string, any>>;
-  assert.ok(mm.some((m) => m.kind === "unmatched_pineforge" && String(m.pineforge?.entry_time).startsWith("2025-03-31 09:15")));
+  assert.ok(mm.some((m) => m.kind === "unmatched_pineforge" && String(m.pineforge?.entry_time).startsWith(entered)), JSON.stringify(mm));
 });
 
-test("a chart timezone 8 h off is reported, not absorbed", async () => {
-  const a = args(LARGER);
-  a.chart_timezone = "UTC";
-  const out = await callParity(client, a);
-  report("timezone UTC (8 h off)", out);
+/** The list has its times in UTC; read in another zone, each lies off by as many hours. */
+async function offBy(zone: string): Promise<CallOutcome> {
+  const out = await callParity(client, { ...args(), chart_timezone: zone });
+  report(`the chart timezone given as ${zone}`, out);
   assert.equal(out.data?.ok, true);
-  assert.notEqual(out.data?.tier, "excellent");
   const tz = out.data?.timezone as Record<string, any>;
   assert.ok(tz?.better || tz?.note, "no timezone finding");
   assert.match(out.text, /Timezone:/);
+  return out;
+}
+
+test("a chart timezone 8 h off is reported, not absorbed", async () => {
+  assert.notEqual((await offBy("Asia/Taipei")).data?.tier, "excellent");
 });
 
 test("a chart timezone 1 h off is reported, not absorbed", async () => {
-  const a = args(LARGER);
-  a.chart_timezone = "Asia/Tokyo";
-  const out = await callParity(client, a);
-  report("timezone Asia/Tokyo (1 h off)", out);
-  assert.equal(out.data?.ok, true);
-  const tz = out.data?.timezone as Record<string, any>;
-  assert.ok(tz?.note || tz?.better, "the 1 h offset was not reported");
-  assert.match(out.text, /Timezone: /);
+  await offBy("Africa/Lagos");
 });
 
 test("a malformed trade list gets a plain error", async () => {
-  const a = args(SMALL);
-  a.tradingview_trades = "Trade number,Type,When,Price USDT\n1,Entry long,yesterday,10\n";
-  const out = await callParity(client, a);
+  const out = await callParity(client, args("Trade number,Type,When,Price USDT\n1,Entry long,yesterday,10\n"));
   report("malformed CSV", out);
   assert.equal(out.isError, true);
   assert.equal(out.data?.error, "bad_trades_csv");
@@ -126,10 +136,7 @@ test("a malformed trade list gets a plain error", async () => {
 });
 
 test("a symbol with no bars source asks for bars", async () => {
-  const a = args(SMALL);
-  delete a.ohlcv_csv_path;
-  a.symbol = "NASDAQ:AAPL";
-  const out = await callParity(client, a);
+  const out = await callParity(client, { ...args(), ohlcv_csv_path: undefined, symbol: "NASDAQ:AAPL" });
   report("NASDAQ:AAPL without bars", out);
   assert.equal(out.isError, true);
   assert.equal(out.data?.error, "no_bars");
@@ -138,9 +145,7 @@ test("a symbol with no bars source asks for bars", async () => {
 });
 
 test("an input named like a grader key is refused", async () => {
-  const a = args(SMALL);
-  a.inputs = { expected_tier: "excellent" };
-  const out = await callParity(client, a);
+  const out = await callParity(client, { ...args(), inputs: { expected_tier: "excellent" } });
   report("input expected_tier", out);
   assert.equal(out.isError, true);
   assert.equal(out.data?.error, "reserved_input_name");
@@ -148,8 +153,7 @@ test("an input named like a grader key is refused", async () => {
 });
 
 test("an infinite loop is stopped with a timeout error", async () => {
-  const a = args(SMALL);
-  a.pine = [
+  const pine = [
     "//@version=6",
     'strategy("loop forever", overlay = true)',
     "var int n = 0",
@@ -159,7 +163,7 @@ test("an infinite loop is stopped with a timeout error", async () => {
     '    strategy.entry("L", strategy.long)',
   ].join("\n");
   const t0 = Date.now();
-  const out = await callParity(client, a);
+  const out = await callParity(client, { ...args(), pine });
   report(`infinite loop (${Math.round((Date.now() - t0) / 1000)} s)`, out);
   assert.equal(out.isError, true);
   assert.equal(out.data?.error, "timeout");
@@ -167,15 +171,14 @@ test("an infinite loop is stopped with a timeout error", async () => {
 });
 
 test("a huge allocation fails with a plain error", async () => {
-  const a = args(SMALL);
-  a.pine = [
+  const pine = [
     "//@version=6",
     'strategy("allocate", overlay = true)',
     "var a = array.new_float(1000000000000, 0.0)",
     "if array.size(a) > 0",
     '    strategy.entry("L", strategy.long)',
   ].join("\n");
-  const out = await callParity(client, a);
+  const out = await callParity(client, { ...args(), pine });
   report("huge allocation", out);
   assert.equal(out.isError, true);
   assert.ok(["backtest", "compile", "transpile", "timeout"].includes(String(out.data?.error)), String(out.data?.error));
@@ -183,10 +186,8 @@ test("a huge allocation fails with a plain error", async () => {
 });
 
 test("the XLSX report grades exactly like the CSV it came from", async () => {
-  const a = args(SMALL);
-  const fromCsv = await callParity(client, a);
-  const b = { ...a, tradingview_trades: buildXlsx([tradesSheetFromCsv(String(a.tradingview_trades))]).toString("base64") };
-  const fromXlsx = await callParity(client, b);
+  const fromCsv = await callParity(client, args());
+  const fromXlsx = await callParity(client, args(buildXlsx([tradesSheetFromCsv(listOfTrades(trades))]).toString("base64")));
   report("xlsx", fromXlsx);
   // Equal but for the export block and the XLSX's own note that it has no Properties sheet.
   const pick = (o: CallOutcome) => {
@@ -199,8 +200,6 @@ test("the XLSX report grades exactly like the CSV it came from", async () => {
   assert.deepEqual(pick(fromXlsx), pick(fromCsv));
 });
 
-const WINDOWED = "ta-dmi-adx-di-cross-01"; // range start 2025-04-05: a year of 15m bars
-
 function sansSource(o: CallOutcome): Record<string, unknown> {
   const d = { ...(o.data ?? {}) };
   delete d.bars_source;
@@ -209,97 +208,79 @@ function sansSource(o: CallOutcome): Record<string, unknown> {
 }
 
 test("bars in TradingView's chart-export format grade like the engine CSV", async () => {
-  const a = args(WINDOWED);
-  const fromEngine = await callParity(client, a);
-  const startMs = Date.parse(String(a.range_start));
-  const lines = readFileSync(feed15, "utf8").split("\n").slice(1).filter(Boolean)
-    .filter((l) => Number(l.split(",")[0]) >= startMs);
-  const tv = ["time,open,high,low,close,Volume", ...lines.map((l) => {
-    const [t, ...rest] = l.split(",");
-    return [Number(t) / 1000, ...rest].join(",");
-  })].join("\n") + "\n";
-  // The default server is cwd-scoped (bars outside its cwd are refused), so the
-  // converted export lives under the cwd, not in the OS temp directory.
-  const scratch = join(process.cwd(), ".release-ci", "e2e-tmp");
-  mkdirSync(scratch, { recursive: true });
-  const dir = mkdtempSync(join(scratch, "e2e-parity-tvbars-"));
+  const fromEngine = await callParity(client, args());
   const path = join(dir, "tv-chart-export.csv");
-  writeFileSync(path, tv);
-  const fromTv = await callParity(client, { ...a, ohlcv_csv_path: map(path) });
+  writeFileSync(path, ["time,open,high,low,close,Volume", ...BARS.trim().split("\n").slice(1).map((line) => {
+    const [t, ...rest] = line.split(",");
+    return [Number(t) / 1000, ...rest].join(",");
+  })].join("\n") + "\n");
+  const fromTv = await callParity(client, { ...args(), ohlcv_csv_path: map(path) });
   report("TradingView chart-export bars", fromTv);
   assert.equal(fromTv.data?.ok, true);
   assert.match(String(fromTv.data?.bars_source), /TradingView chart export, converted/);
   assert.deepEqual(sansSource(fromTv), sansSource(fromEngine));
 });
 
-test("without bars, BINANCE:ETHUSDT.P is fetched from Binance's public API", async () => {
-  const a = args(WINDOWED);
-  delete a.ohlcv_csv_path;
-  const out = await callParity(client, a);
+test("without bars, BINANCE:BTCUSDT is fetched from Binance's public API, and grades the same", async () => {
+  binance.hits.length = 0;
+  const out = await callParity(client, { ...args(), ohlcv_csv_path: undefined });
   report("bars fetched from Binance", out);
-  assert.equal(out.data?.ok, true, out.text.slice(0, 300));
-  assert.match(String(out.data?.bars_source), /^Binance USDT-M perpetual ETHUSDT 15m klines/);
-  assert.ok(Number(out.data?.matched) > 0);
-  console.log(`Binance-fetched bars: tier ${out.data?.tier} (published ${probes.get(WINDOWED)!.expectedTier} on the corpus feed)`);
+  assert.match(String(out.data?.bars_source), /^Binance spot BTCUSDT 4h klines/, out.text.slice(0, 300));
+  assert.ok(binance.hits.includes("/api/v3/klines"));
+  assert.deepEqual([out.data?.tier, out.data?.matched], ["excellent", trades.length]);
 });
 
 test("no trade lines up: minimal, with the trade counts the grader measured", async () => {
-  const a = args(SMALL);
-  const rows = parseCsv(String(a.tradingview_trades).replace(/^\uFEFF/, ""));
-  const iPrice = rows[0]!.findIndex((c) => c.startsWith("Price"));
-  for (const r of rows.slice(1)) r[iPrice] = (Number(r[iPrice]) + 1000).toFixed(2);
-  a.tradingview_trades = toCsv(rows);
-  const out = await callParity(client, a);
+  const out = await callParity(client, args(edited((row, column) => {
+    row[column("Price")] = (Number(row[column("Price")]) + 1000).toFixed(2);
+  })));
   report("prices +1000 (nothing lines up)", out);
   assert.equal(out.data?.tier, "minimal");
   const checks = out.data?.checks as Array<Record<string, any>>;
-  assert.equal(checks[0]!.tradingview, 5);
-  assert.equal(checks[0]!.pineforge, 5);
+  assert.deepEqual([checks[0]!.tradingview, checks[0]!.pineforge], [trades.length, trades.length]);
   assert.ok(checks.slice(1).every((c) => c.value === null), JSON.stringify(checks));
-  assert.match(out.formatted, /\| trade count \| TradingView 5, PineForge 5 Δ 10 \(200\.00%\) \|/);
+  assert.ok(out.formatted.includes(`| trade count | TradingView ${trades.length}, PineForge ${trades.length} Δ ${2 * trades.length} (200.00%) |`), out.formatted);
 });
 
 test("a non-finite P&L is refused before any run, as a plain error", async () => {
-  const a = args(SMALL);
-  const rows = parseCsv(String(a.tradingview_trades).replace(/^\uFEFF/, ""));
-  const iPnl = rows[0]!.findIndex((c) => c.startsWith("Net PnL") && !c.endsWith("%"));
-  rows[1]![iPnl] = "NaN";
-  a.tradingview_trades = toCsv(rows);
-  const out = await callParity(client, a);
+  const out = await callParity(client, args(edited((row, column) => {
+    if (row[0] === "1") row[column("Net PnL")] = "NaN";
+  })));
   report("NaN P&L", out);
   assert.equal(out.data?.error, "bad_trades_csv");
   assert.match(String(out.data?.message), /is not a finite number/);
   await stillServes();
 });
 
+/** An XLSX report whose "List of trades" sheet is `sheet`. */
+const workbook = (sheet: string) => zip([
+  { name: "xl/workbook.xml", data: Buffer.from('<workbook><sheets><sheet name="List of trades" r:id="rId1"/></sheets></workbook>') },
+  { name: "xl/_rels/workbook.xml.rels", data: Buffer.from('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>') },
+  { name: "xl/worksheets/sheet1.xml", data: Buffer.from(sheet) },
+]).toString("base64");
+
 test("a sparse-coordinate XLSX gets a typed error over stdio and the server keeps serving", async () => {
-  const a = args(SMALL);
-  a.tradingview_trades = zip([
-    { name: "xl/workbook.xml", data: Buffer.from('<workbook><sheets><sheet name="List of trades" r:id="rId1"/></sheets></workbook>') },
-    { name: "xl/_rels/workbook.xml.rels", data: Buffer.from('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>') },
-    { name: "xl/worksheets/sheet1.xml", data: Buffer.from('<worksheet><sheetData><row r="1"><c r="ZZZZZ1" t="inlineStr"><is><t>x</t></is></c></row></sheetData></worksheet>') },
-  ]).toString("base64");
-  const out = await callParity(client, a);
+  const out = await callParity(client, args(workbook(
+    '<worksheet><sheetData><row r="1"><c r="ZZZZZ1" t="inlineStr"><is><t>x</t></is></c></row></sheetData></worksheet>')));
   report("XLSX cell ZZZZZ1", out);
   assert.equal(out.data?.error, "bad_trades_csv");
   await stillServes();
 });
 
 test("a cwd-scoped server refuses bars paths that leave its cwd ('..', symlink)", async () => {
+  const bars = join(dir, "made-4h.csv");
   const cwd = mkdtempSync(join(tmpdir(), "e2e-parity-scope-"));
-  const { symlinkSync } = await import("node:fs");
-  symlinkSync(feed15, join(cwd, "link.csv"));
+  symlinkSync(bars, join(cwd, "link.csv"));
   const argv = (JSON.parse(process.env.PF_E2E_SERVER ?? '["node","dist/index.js"]') as string[])
     .map((x) => (x === "dist/index.js" ? resolve("dist/index.js") : x));
-  const scoped = await connect({ env: { PINEFORGE_ALLOW_ANYWHERE: "0" }, cwd, argv });
+  const scoped = await connect({ env: { ...binance.env, PINEFORGE_ALLOW_ANYWHERE: "0" }, cwd, argv });
   try {
-    const a = args(SMALL);
-    for (const p of [`${cwd}/${"../".repeat(cwd.split("/").length)}${feed15.slice(1)}`, join(cwd, "link.csv")]) {
-      const out = await callParity(scoped, { ...a, ohlcv_csv_path: p });
-      report(`scoped server, ${p}`, out);
+    for (const p of [`${cwd}/${"../".repeat(cwd.split("/").length)}${bars.slice(1)}`, join(cwd, "link.csv")]) {
+      const out = await callParity(scoped, { ...args(), ohlcv_csv_path: p });
+      report("scoped server, a path that leaves its cwd", out);
       assert.equal(out.data?.error, "no_bars");
       assert.match(String(out.data?.message), /outside cwd/);
-      const fine = await callParity(scoped, { ...a, ohlcv_csv_path: undefined,
+      const fine = await callParity(scoped, { ...args(), ohlcv_csv_path: undefined,
         ohlcv_csv: "timestamp,open,high,low,close,volume\n1743379200000,1,1,1,1,1\n",
         magnifier_ohlcv_csv_path: p });
       assert.equal(fine.data?.error, "no_bars");
@@ -307,24 +288,20 @@ test("a cwd-scoped server refuses bars paths that leave its cwd ('..', symlink)"
     }
     // A dangling link: its target does not exist, so a write through it would land outside cwd.
     symlinkSync(join(tmpdir(), `e2e-parity-missing-${Date.now()}.csv`), join(cwd, "dangle.csv"));
-    const dangling = await callParity(scoped, { ...a, ohlcv_csv_path: join(cwd, "dangle.csv") });
+    const dangling = await callParity(scoped, { ...args(), ohlcv_csv_path: join(cwd, "dangle.csv") });
     report("scoped server, dangling symlink", dangling);
     assert.equal(dangling.data?.error, "no_bars");
     assert.match(String(dangling.data?.message), /symbolic link whose target does not exist/);
   } finally {
     await scoped.close();
+    rmSync(cwd, { recursive: true, force: true });
   }
 });
 
 test("320,000 unclosed <row> tags: a plain error at once over stdio, and the server keeps serving", async () => {
-  const a = args(SMALL);
-  a.tradingview_trades = zip([
-    { name: "xl/workbook.xml", data: Buffer.from('<workbook><sheets><sheet name="List of trades" r:id="rId1"/></sheets></workbook>') },
-    { name: "xl/_rels/workbook.xml.rels", data: Buffer.from('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>') },
-    { name: "xl/worksheets/sheet1.xml", data: Buffer.from("<worksheet><sheetData>" + "<row>".repeat(320_000)) },
-  ]).toString("base64");
+  const list = workbook("<worksheet><sheetData>" + "<row>".repeat(320_000));
   const t0 = Date.now();
-  const out = await callParity(client, a);
+  const out = await callParity(client, args(list));
   const ms = Date.now() - t0;
   report(`XLSX with 320,000 unclosed rows (${ms} ms)`, out);
   assert.equal(out.data?.error, "bad_trades_csv");
@@ -334,6 +311,6 @@ test("320,000 unclosed <row> tags: a plain error at once over stdio, and the ser
 });
 
 test("after all of that the server still grades", async () => {
-  const out = await callParity(client, args(SMALL));
+  const out = await callParity(client, args());
   assert.equal(out.data?.tier, "excellent");
 });

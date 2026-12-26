@@ -7,6 +7,9 @@
 export { ParityInputError } from "./errors.js";
 export { declaresMagnifier, magnifiesChart, magnifierNotRun, magnifierEndMs, magnifierWindow } from "./magnifier.js";
 export { parseCsv, toCsv, csvCell } from "./csv.js";
+export { factsQuestion, DEFAULT_PRICE_STEP, type FactsQuestion, type StepFacts } from "./facts.js";
+export { lotOfList } from "./lot.js";
+export { priceStep, type PriceStep } from "./price-step.js";
 export {
   readTradingViewExport,
   settingsFromProperties,

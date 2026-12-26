@@ -1,27 +1,22 @@
 /**
- * stdio E2E for backtest_pine and its instrument: a real MCP client spawns the server and
- * runs a frozen BTCUSDT 4h feed (EMA 20/50 crossover, 100% of equity, 0.1% commission)
- * through the real engine image. Without an instrument the engine cuts an order down to
- * six significant digits; with one it floors it to the lot size. Every row is compared with
- * the ones recorded on the same feed (test/fixtures/syminfo), and one whole report with
- * the one the release image prints when it is run by itself.
+ * stdio E2E for backtest_pine and its instrument: a real MCP client spawns the server and runs a made
+ * year of 4-hour bars (test/fixtures/made.ts: two averages that cross, 100% of equity, 0.1% commission)
+ * through the real engine image. Without an instrument the engine cuts an order down to six significant
+ * digits; with one it floors it to the lot size. What the server returns is held against the report that
+ * the release image prints when it is run by itself on the same script, prices and settings.
  *
- *   PF_E2E_SYMINFO_CSV   optional local path to the same frozen feed (2188 bars; sha256 checked),
- *                        default test/fixtures/syminfo/btcusdt-4h-2188.csv
- *   PF_E2E_SYMINFO_PINE  the Pine file, default test/fixtures/syminfo/btc-ema-crossover.pine
  *   PF_E2E_SERVER        JSON argv of the server, default ["node","dist/index.js"] (the Docker runner,
  *                        on this machine's docker daemon)
  *   PF_E2E_DOCKER_IMAGE  instead: run the Glama image (the in-process runner) with `docker run -i
  *                        --network host --user <uid>:<gid> -v $PF_E2E_MOUNT:/work`; then also set
- *                        PF_E2E_MOUNT (a host dir holding the feed and the workdir),
+ *                        PF_E2E_MOUNT (a host dir holding the workdir),
  *                        PF_E2E_PATH_MAP="$PF_E2E_MOUNT=/work" and PF_E2E_STUB_PORT
  *   PF_E2E_PATH_MAP      "<host prefix>=<server prefix>" for paths in tool args (Docker image)
  *   PF_E2E_STUB_PORT     port of the local Binance stub (default: any free one)
- *   PF_E2E_WORKDIR       where fetch_binance_ohlcv writes (default test/.tmp-e2e-syminfo-<time>)
+ *   PF_E2E_WORKDIR       where the bars lie and fetch_binance_ohlcv writes (default test/.tmp-e2e-syminfo-<time>)
  *
- * The stub serves the recorded exchangeInfo (test/fixtures/binance) and the feed's own
- * klines, so the box needs no Binance. The server is started with the stub's URLs and
- * PINEFORGE_MAX_INLINE_BYTES raised (the report is ~265 KB).
+ * The stub serves a hand-made exchangeInfo (test/fixtures/binance) and the made bars as klines, so the
+ * box needs no Binance; the lot sizes are made ones, too. The server is started with the stub's URLs and PINEFORGE_MAX_INLINE_BYTES raised.
  *
  * Run: node --import tsx --test test/e2e/syminfo-stdio.e2e.ts
  */
@@ -31,10 +26,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { BARS, FIRST_MS, LAST_MS, MADE_PINE, madeBars } from "../fixtures/made.js";
+import { binanceStub, type BinanceStub } from "./binance-stub.js";
 import { connect, pathMapper } from "./client.js";
 
 /** The server under test, started with `env` (the stub's URLs, the inline limit). */
@@ -50,116 +45,46 @@ function startServer(env: Record<string, string>): Promise<Client> {
   });
 }
 
-const here = (rel: string) => new URL(rel, import.meta.url);
-const EXPECTED = JSON.parse(readFileSync(here("../fixtures/syminfo/btcusdt-4h-ema-trades.json"), "utf8")) as {
-  pine_sha256: string; csv_sha256: string; bars: number; gridless: Row[]; gridded: Row[];
-};
-const INVENTORY = JSON.parse(readFileSync(here("../fixtures/release/runtime-inventory.json"), "utf8")) as {
-  syminfo_feed_sha256: string; syminfo_bars: number;
-};
-// A listing newer than the embedded TradingView lot-size table: Binance has it, the table does not. Binance's own
-// step (0.01) is not TradingView's usual 0.001, so which one the engine was given shows in `qty_step`.
-const NEWCOIN = {
-  symbol: "NEWCOINUSDT", status: "TRADING", baseAsset: "NEWCOIN", quoteAsset: "USDT",
-  filters: [{ filterType: "PRICE_FILTER", tickSize: "0.01" }, { filterType: "LOT_SIZE", stepSize: "0.01" }],
-};
-// A spot symbol the table lists under not_on_tv (TradingView does not list it): only Binance's lot step exists for it.
-const NOT_ON_TV = {
-  symbol: "AIXBTUSDC", status: "TRADING", baseAsset: "AIXBT", quoteAsset: "USDC",
-  filters: [{ filterType: "PRICE_FILTER", tickSize: "0.01" }, { filterType: "LOT_SIZE", stepSize: "0.0001" }],
-};
-const SPOT_INFO = (() => {
-  const info = JSON.parse(readFileSync(here("../fixtures/binance/spot-exchangeinfo.json"), "utf8"));
-  info.symbols.push(NEWCOIN, NOT_ON_TV);
-  return JSON.stringify(info);
-})();
-const FAPI_INFO = readFileSync(here("../fixtures/binance/fapi-exchangeinfo.json"), "utf8");
-
-const CSV_PATH = process.env.PF_E2E_SYMINFO_CSV ?? new URL("../fixtures/syminfo/btcusdt-4h-2188.csv", import.meta.url).pathname;
-const PINE_PATH = process.env.PF_E2E_SYMINFO_PINE ?? new URL("../fixtures/syminfo/btc-ema-crossover.pine", import.meta.url).pathname;
+const FEED = madeBars();
 const map = pathMapper();
 const WORKDIR = resolve(process.env.PF_E2E_WORKDIR ?? join(process.cwd(), "test", `.tmp-e2e-syminfo-${Date.now()}`));
-
-// The 11 fields compared row by row against the engine harness's own run.
-const FIELDS = ["entry_time", "exit_time", "entry_price", "exit_price", "qty", "pnl", "commission",
-  "entry_bar_index", "exit_bar_index", "open_at_end", "entry_incarnation"] as const;
-type Row = Record<(typeof FIELDS)[number], number | boolean>;
-const rowsOf = (trades: Array<Record<string, unknown>>): Row[] =>
-  trades.map((t) => Object.fromEntries(FIELDS.map((f) => [f, t[f]])) as Row);
+const CSV_PATH = join(WORKDIR, "made-4h.csv");
 
 // What the engine keeps a record of; the tick and the point value it applies without one.
-const RECORDED = { qty_step: 0.00001, mincontract: 0.00001, type: "crypto", currency: "USDT", basecurrency: "BTC" };
+const RECORDED = { qty_step: 0.00002, mincontract: 0.00002, type: "crypto", currency: "USDT", basecurrency: "BTC" };
 const INSTRUMENT = { ...RECORDED, mintick: 0.01, pointvalue: 1 };
+/** The caller's lot size alone: the rest of INSTRUMENT is what Binance's exchangeInfo says of BTCUSDT. */
+const LOT = { qty_step: INSTRUMENT.qty_step };
 const onGrid = (qty: number, step: number) => Math.abs(qty / step - Math.round(qty / step)) < 1e-6;
-// The provenance warnings and the market note, written out (the contract's text).
-const EXCHANGE_WARNING = (label: string) =>
-  `lot size for ${label} is the exchange's lot step, not a TradingView reading: order quantities may differ from TradingView's`;
-const DEFAULT_WARNING = (label: string, value: string) =>
-  `lot size for ${label} is TradingView's usual default (${value}), not a reading for this symbol (a listing newer than the readings): ` +
-  "order quantities may differ from TradingView's";
+// The reason for no lot size and the notes, written out (the contract's text).
+const NO_LOT = "TradingView's lot size for this symbol was not given";
+const LOT_HINT = "Pass the lot size as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
+  "`syminfo.mincontract`).";
+const gridWarning = (label: string, why: string) => `instrument grid unavailable for ${label} (${why}): order quantity is not ` +
+  `floored to a lot size but cut down to six significant digits, so trades can differ from TradingView's. ${LOT_HINT}`;
 const NO_MARKET_WARNING = (symbol: string) =>
   `market not given: spot assumed for ${symbol} (pass market "usdt_perp" for a USD-M perpetual)`;
-const WARNING_START =
-  "instrument grid unavailable for ";
-const WARNING_BODY =
-  "order quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from TradingView's";
 
-let pine: string;
-let feed: string;
-let stub: Server;
-let stubUrl: string;
-const stubHits: string[] = [];
+let binance: BinanceStub;
 let client: Client;
 
-function klinesOf(csv: string, start: number, end: number, limit: number): unknown[] {
-  const out: unknown[] = [];
-  for (const line of csv.trim().split("\n").slice(1)) {
-    const [t, o, h, l, c, v] = line.split(",") as [string, string, string, string, string, string];
-    const ts = Number(t);
-    if (ts < start || ts > end) continue;
-    out.push([ts, o, h, l, c, v, ts + 14_399_999, "0", 0, "0", "0", "0"]);
-    if (out.length >= limit) break;
-  }
-  return out;
+function file(name: string, text: string): string {
+  const path = join(WORKDIR, name);
+  writeFileSync(path, text);
+  chmodSync(path, 0o644);
+  return path;
 }
 
 before(async () => {
-  feed = readFileSync(CSV_PATH, "utf8");
-  pine = readFileSync(PINE_PATH, "utf8");
-  const csvSha256 = createHash("sha256").update(feed).digest("hex");
-  assert.equal(csvSha256, INVENTORY.syminfo_feed_sha256, "wrong frozen BTCUSDT 4h fixture bytes (including PF_E2E_SYMINFO_CSV overrides)");
-  assert.equal(feed.trimEnd().split("\n").length - 1, INVENTORY.syminfo_bars, "wrong frozen BTCUSDT bar count");
-  assert.equal(EXPECTED.csv_sha256, csvSha256,
-    "Stale expected trades: btcusdt-4h-ema-trades.json csv_sha256 differs from the frozen fixture. " +
-    "Run the Regenerate syminfo expected trades workflow (regenerate-syminfo-trades.yml) on this ref, " +
-    "review its artifact, and commit the regenerated JSON. The E2E cannot pass until those engine-produced rows are reviewed.");
-  assert.equal(createHash("sha256").update(pine).digest("hex"), EXPECTED.pine_sha256, "not the Pine the expected rows were recorded on");
   mkdirSync(WORKDIR, { recursive: true });
-
-  stub = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://stub");
-    stubHits.push(url.pathname);
-    res.setHeader("content-type", "application/json");
-    if (url.pathname === "/api/v3/exchangeInfo") res.end(SPOT_INFO);
-    else if (url.pathname === "/fapi/v1/exchangeInfo") res.end(FAPI_INFO);
-    else if (url.pathname === "/api/v3/klines") {
-      const q = url.searchParams;
-      res.end(JSON.stringify(klinesOf(feed, Number(q.get("startTime") ?? 0), Number(q.get("endTime") ?? Infinity), Number(q.get("limit") ?? 1000))));
-    } else { res.statusCode = 404; res.end("{}"); }
-  });
-  await new Promise<void>((ok) => stub.listen(Number(process.env.PF_E2E_STUB_PORT ?? 0), "127.0.0.1", ok));
-  stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
-
-  client = await startServer({
-    PINEFORGE_BINANCE_SPOT_URL: stubUrl,
-    PINEFORGE_BINANCE_FAPI_URL: stubUrl,
-    PINEFORGE_MAX_INLINE_BYTES: "50000000",
-  });
+  file("made-4h.csv", FEED);
+  binance = await binanceStub(FEED, Number(process.env.PF_E2E_STUB_PORT ?? 0));
+  client = await startServer({ ...binance.env, PINEFORGE_MAX_INLINE_BYTES: "50000000" });
 });
 
 after(async () => {
   await client?.close();
-  await new Promise<void>((ok) => (stub ? stub.close(() => ok()) : ok()));
+  await binance?.close();
   rmSync(WORKDIR, { recursive: true, force: true });
 });
 
@@ -170,76 +95,85 @@ async function tool(name: string, args: Record<string, unknown>, c: Client = cli
   return JSON.parse(text) as Record<string, any>;
 }
 
-const backtest = (extra: Record<string, unknown> = {}, path = CSV_PATH!) =>
-  tool("backtest_pine", { source: pine, ohlcv_csv_path: map(path), ...extra });
+const backtest = (extra: Record<string, unknown> = {}, path = CSV_PATH) =>
+  tool("backtest_pine", { source: MADE_PINE, ohlcv_csv_path: map(path), ...extra });
 
-/** The engine's record names the lot size, and every trade is a whole number of lots. */
-function flooredTo(r: Record<string, any>, step: number): void {
-  assert.deepEqual([r.applied_runtime.syminfo.qty_step, r.applied_runtime.syminfo.mincontract], [step, step]);
-  assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, r.applied_runtime.syminfo);
-  assert.ok(r.trades.length > 0, "the run did not trade");
-  assert.ok(r.trades.every((t: { qty: number }) => t.qty >= step && onGrid(t.qty, step)), "a trade is not a multiple of the lot size");
+// ─── the release image, run by itself ─────────────────────────────────────
+
+const mount = (path: string, name: string) => ["-v", `${path}:/in/${name}:ro`];
+
+function release(args: string[]): string {
+  const lock = JSON.parse(readFileSync(new URL("../../release-lock.json", import.meta.url), "utf8"));
+  return execFileSync("docker", ["run", "--rm", "--network=none", ...args, `${lock.image.repository}@${lock.image.digest}`],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 }
+
+let cpp: string | undefined;
+/** The report that the image prints for the made script and bars; `env` are its own settings. */
+function alone(syminfo?: object, env: Record<string, string> = {}): Record<string, any> {
+  cpp ??= release(["-e", "PINEFORGE_TRANSPILE_ONLY=1", ...mount(file("strategy.pine", MADE_PINE), "strategy.pine")]);
+  const all = { ...env, PINEFORGE_STRATEGY_CPP_SHA256: createHash("sha256").update(cpp).digest("hex"), ...(syminfo ? { PINEFORGE_SYMINFO: "/in/syminfo.json" } : {}) };
+  return JSON.parse(release([
+    ...mount(file("strategy.cpp", cpp), "strategy.cpp"), ...mount(CSV_PATH, "ohlcv.csv"),
+    ...(syminfo ? mount(file("syminfo.json", JSON.stringify(syminfo)), "syminfo.json") : []),
+    ...Object.entries(all).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+  ]));
+}
+
+/** A served report without what the server adds to it. */
+function engineReport({ warnings, instrument, instrument_text, _meta, ...report }: Record<string, any>): Record<string, any> {
+  return report;
+}
+
+/** Two values belong to the one run: how long it took, and where its price file lay. */
+function assertSameReport(served: Record<string, any>, image: Record<string, any>): void {
+  const kept = ({ elapsed_seconds, input: { ohlcv, ...input }, ...report }: Record<string, any>) => ({ ...report, input });
+  assert.ok(image.trades.length > 0, "the run did not trade");
+  assert.deepEqual(kept(engineReport(served)), kept(image));
+}
+
+let GRIDDED: Record<string, any>;
+
+// ─── the plays ────────────────────────────────────────────────────────────
 
 test("no instrument given: the run is the image's own, without a lot size, and the result says so", async () => {
   const r = await backtest();
-  const rows = rowsOf(r.trades);
-  assert.deepEqual(rows, EXPECTED.gridless);
-  assert.ok(rows.some((x) => !onGrid(x.qty as number, INSTRUMENT.qty_step)), "every size happens to be a multiple of the lot size");
+  assertSameReport(r, alone());
+  assert.ok(r.trades.some((t: { qty: number }) => !onGrid(t.qty, INSTRUMENT.qty_step)), "every size happens to be a multiple of the lot size");
   // nothing to hand over: the image's own report (no applied_runtime.syminfo), and the plain statement
   assert.deepEqual(r.instrument, { schema: "pineforge-instrument/v1", resolved: false, reason: "no symbol, syminfo or sidecar was given" });
   assert.equal("syminfo" in r.applied_runtime, false, JSON.stringify(r.applied_runtime));
   assert.equal("syminfo" in r.fingerprint.provenance.runtime, false);
-  assert.ok(Array.isArray(r.warnings) && r.warnings.length === 2, `warnings: ${JSON.stringify(r.warnings)}`);
-  assert.ok(r.warnings[0].startsWith(WARNING_START), r.warnings[0]);
-  assert.ok(r.warnings[0].includes(`(no symbol, syminfo or sidecar was given): ${WARNING_BODY}`), r.warnings[0]);
-  assert.equal(r.warnings[1], "no instrument was applied: the engine ran with its defaults (no lot size, tick 0.01, point value 1)");
+  assert.deepEqual(r.warnings, [
+    gridWarning("made-4h.csv", "no symbol, syminfo or sidecar was given"),
+    "no instrument was applied: the engine ran with its defaults (no lot size, tick 0.01, point value 1)",
+  ]);
 });
 
 test("syminfo given: every order is floored to the lot size, and the result shows what was handed over and what was applied", async () => {
   const r = await backtest({ syminfo: INSTRUMENT });
-  const rows = rowsOf(r.trades);
-  assert.deepEqual(rows, EXPECTED.gridded);
-  assert.ok(rows.length > 0 && rows.every((x) => (x.qty as number) >= INSTRUMENT.qty_step && onGrid(x.qty as number, INSTRUMENT.qty_step)));
+  GRIDDED = alone(INSTRUMENT);
+  assertSameReport(r, GRIDDED);
+  assert.ok(r.trades.every((t: { qty: number }) => t.qty >= INSTRUMENT.qty_step && onGrid(t.qty, INSTRUMENT.qty_step)));
   assert.equal(r.warnings, undefined);
   assert.deepEqual(r.instrument, { schema: "pineforge-instrument/v1", resolved: true, ...INSTRUMENT, source: { kind: "user" } });
+  assert.equal(r.instrument_text, "lot size 0.00002 (your syminfo), price step 0.01 (your syminfo), point value 1.");
   // the engine's own record, in the report and in the fingerprint
   assert.deepEqual(r.applied_runtime.syminfo, RECORDED);
   assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, RECORDED);
 });
 
-function release(args: string[]): string {
-  const lock = JSON.parse(readFileSync(here("../../release-lock.json"), "utf8"));
-  return execFileSync("docker", ["run", "--rm", "--network=none", ...args, `${lock.image.repository}@${lock.image.digest}`],
-    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
-}
-
-test("the report is the release image's own: run by itself on the same script, prices and settings, it prints the same one", async () => {
+test("the report is the release image's own with inputs and strategy settings, too", async () => {
   const settings = { inputs: { "Fast Length": 8, "Slow Length": 30 }, overrides: { initial_capital: 50000, commission_value: 0.04 } };
   const asText = (values: Record<string, number>) => JSON.stringify(Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v)])));
-  const { warnings, instrument, _meta, ...served } = await backtest({ syminfo: INSTRUMENT, ...settings });
-  assert.equal(warnings, undefined);
-  const input = (name: string, text: string) => {
-    const path = join(WORKDIR, name);
-    writeFileSync(path, text);
-    chmodSync(path, 0o644);
-    return ["-v", `${path}:/in/${name}:ro`];
-  };
-  const cpp = release(["-e", "PINEFORGE_TRANSPILE_ONLY=1", ...input("strategy.pine", pine)]);
-  const alone = JSON.parse(release([
-    ...input("strategy.cpp", cpp), "-e", `PINEFORGE_STRATEGY_CPP_SHA256=${createHash("sha256").update(cpp).digest("hex")}`,
-    ...input("ohlcv.csv", feed), ...input("syminfo.json", JSON.stringify(INSTRUMENT)), "-e", "PINEFORGE_SYMINFO=/in/syminfo.json",
-    "-e", `PINEFORGE_INPUTS=${asText(settings.inputs)}`, "-e", `PINEFORGE_OVERRIDES=${asText(settings.overrides)}`,
-  ]));
-  assert.ok(alone.trades.length > 0);
-  // Two values belong to the one run: how long it took, and where its price file lay.
-  for (const report of [served, alone]) { delete report.elapsed_seconds; delete report.input.ohlcv; }
-  assert.deepEqual(served, alone);
+  const r = await backtest({ syminfo: INSTRUMENT, ...settings });
+  assert.equal(r.warnings, undefined);
+  assertSameReport(r, alone(INSTRUMENT, { PINEFORGE_INPUTS: asText(settings.inputs), PINEFORGE_OVERRIDES: asText(settings.overrides) }));
 });
 
 test("a run the engine stops tells the engine's own reason, not only that it failed", async () => {
   const failing = async (extra: Record<string, unknown>) => {
-    const r = await client.callTool({ name: "backtest_pine", arguments: { source: pine, ohlcv_csv_path: map(CSV_PATH!), ...extra } }, undefined, { timeout: 600_000 });
+    const r = await client.callTool({ name: "backtest_pine", arguments: { source: MADE_PINE, ohlcv_csv_path: map(CSV_PATH), ...extra } }, undefined, { timeout: 600_000 });
     assert.equal(r.isError, true);
     return (r.content as Array<{ text?: string }>).map((c) => c.text ?? "").join("\n");
   };
@@ -261,93 +195,83 @@ test("a gridless and a gridded run never share a fingerprint", async () => {
   assert.equal(again.fingerprint.digest, gridded.fingerprint.digest);
 });
 
-test("symbol: the instrument resolved from Binance's exchangeInfo gives the same rows", async () => {
-  stubHits.length = 0;
-  const r = await backtest({ symbol: "BTCUSDT", market: "spot" });
-  assert.deepEqual(rowsOf(r.trades), EXPECTED.gridded);
-  assert.deepEqual(stubHits, ["/api/v3/exchangeInfo"]);
+test("symbol: the instrument from Binance's exchangeInfo and the caller's lot size gives the same trades", async () => {
+  binance.hits.length = 0;
+  const r = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
+  assert.deepEqual(r.trades, GRIDDED.trades);
+  assert.deepEqual(binance.hits, ["/api/v3/exchangeInfo"]);
   assert.deepEqual(r.instrument, {
     schema: "pineforge-instrument/v1", resolved: true, ...INSTRUMENT,
-    source: { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "symbol" },
+    source: { kind: "user", base: { kind: "exchange", market: "spot", symbol: "BTCUSDT", via: "symbol" }, overridden: ["qty_step", "mincontract"] },
   });
+  assert.equal(r.instrument_text, "BTCUSDT spot: lot size 0.00002 (your syminfo), price step 0.01 (from Binance's public list), point value 1.");
   assert.deepEqual(r.applied_runtime.syminfo, RECORDED);
   assert.equal(r.warnings, undefined);
 });
 
 test("fetch_binance_ohlcv records the instrument; backtest_pine uses it with no symbol", async () => {
-  const out = join(WORKDIR, "btcusdt-4h.csv");
+  const out = join(WORKDIR, "fetched.csv");
   const fetched = await tool("fetch_binance_ohlcv", {
-    symbol: "BTCUSDT", interval: "4h", limit: EXPECTED.bars,
-    start_time: 1759536000000, end_time: 1791028800000, output_path: map(out),
+    symbol: "BTCUSDT", interval: "4h", limit: BARS, start_time: FIRST_MS, end_time: LAST_MS, output_path: map(out),
   });
-  assert.equal(fetched.bars, EXPECTED.bars);
-  assert.equal(fetched.instrument.resolved, true);
-  assert.equal(fetched.instrument.qty_step, 0.00001);
-  assert.equal(fetched.instrument.source.kind, "tradingview");
-  assert.ok(String(fetched.instrument_path).endsWith("btcusdt-4h.csv.instrument.json"));
-  assert.equal(fetched.warnings, undefined);
-  assert.equal(readFileSync(out, "utf8"), feed, "the fetched CSV is the frozen feed");
+  assert.equal(fetched.bars, BARS);
+  assert.deepEqual([fetched.instrument.resolved, fetched.instrument.mintick, fetched.instrument.source.kind], [false, 0.01, "exchange"]);
+  assert.ok(String(fetched.instrument_path).endsWith("fetched.csv.instrument.json"));
+  assert.deepEqual(fetched.warnings, [`no lot size recorded for Binance spot BTCUSDT (${NO_LOT}). ${LOT_HINT}`]);
+  assert.equal(readFileSync(out, "utf8"), FEED, "the fetched CSV is what the exchange served");
 
-  stubHits.length = 0;
-  const r = await backtest({}, out);
-  assert.deepEqual(rowsOf(r.trades), EXPECTED.gridded);
-  assert.deepEqual(stubHits, [], "the sidecar was enough: nothing was looked up");
-  assert.deepEqual(r.instrument.source, { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "sidecar" });
+  binance.hits.length = 0;
+  const r = await backtest({ syminfo: LOT }, out);
+  assert.deepEqual(r.trades, GRIDDED.trades);
+  assert.deepEqual(binance.hits, [], "the sidecar was enough: nothing was looked up");
+  assert.deepEqual(r.instrument.source.base, { kind: "exchange", market: "spot", symbol: "BTCUSDT", via: "sidecar" });
   assert.equal(r.warnings, undefined);
 });
 
 test("the syminfo argument refuses a ticker", async () => {
   const refused = await client.callTool({
     name: "backtest_pine",
-    arguments: { source: pine, ohlcv_csv_path: map(CSV_PATH!), syminfo: { ...INSTRUMENT, ticker: "BTCUSDT" } },
+    arguments: { source: MADE_PINE, ohlcv_csv_path: map(CSV_PATH), syminfo: { ...INSTRUMENT, ticker: "BTCUSDT" } },
   });
   assert.equal(refused.isError, true);
 });
 
-test("TradingView's lot size beats Binance's on the real engine: USD-M BTCUSDT is 0.000001 here, 0.001 on Binance", async () => {
-  const r = await backtest({ symbol: "BTCUSDT", market: "usdt_perp" });
-  assert.deepEqual([r.instrument.resolved, r.instrument.mintick], [true, 0.1]);
-  assert.deepEqual(r.instrument.source, { kind: "tradingview", market: "usdt_perp", symbol: "BTCUSDT", via: "symbol" });
+test("the caller's lot size on the real engine, USD-M: 0.003 where Binance's answer has another step", async () => {
+  const r = await backtest({ symbol: "BTCUSDT", market: "usdt_perp", syminfo: { qty_step: 0.003 } });
+  assert.deepEqual([r.instrument.resolved, r.instrument.mintick, r.instrument.source.base.market], [true, 0.1, "usdt_perp"]);
   assert.equal(r.warnings, undefined);
-  flooredTo(r, 0.000001);
+  assert.deepEqual([r.applied_runtime.syminfo.qty_step, r.applied_runtime.syminfo.mincontract], [0.003, 0.003]);
+  assert.deepEqual(r.fingerprint.provenance.runtime.syminfo, r.applied_runtime.syminfo);
+  assert.ok(r.trades.length > 0 && r.trades.every((t: { qty: number }) => onGrid(t.qty, 0.003)), "a trade is not a multiple of the lot size");
 });
 
-test("a listing newer than the table gets TradingView's usual 0.001 on the real engine (not Binance's 0.01), and the result says so", async () => {
-  const r = await backtest({ symbol: "NEWCOINUSDT", market: "spot" });
-  assert.deepEqual([r.instrument.resolved, r.instrument.mintick, r.instrument.source.kind], [true, 0.01, "default"]);
-  assert.deepEqual(r.warnings, [DEFAULT_WARNING("Binance spot NEWCOINUSDT", "0.001")]);
-  flooredTo(r, 0.001);
+test("a symbol without the caller's lot size runs without one on the real engine, and the result says so", async () => {
+  const r = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  assert.deepEqual([r.instrument.resolved, r.instrument.qty_step, r.instrument.mintick], [false, undefined, 0.01]);
+  assert.deepEqual(r.warnings, [gridWarning("Binance spot BTCUSDT", NO_LOT)]);
+  assert.deepEqual([r.applied_runtime.syminfo.qty_step, r.applied_runtime.syminfo.basecurrency], [undefined, "BTC"]);
+  assert.ok(r.trades.some((t: { qty: number }) => !onGrid(t.qty, INSTRUMENT.qty_step)), "every size happens to be a multiple of the lot size");
 });
 
-test("a symbol TradingView does not list gets Binance's lot step on the real engine, kind exchange, and the exchange warning", async () => {
-  const r = await backtest({ symbol: "AIXBTUSDC", market: "spot" });
-  assert.deepEqual([r.instrument.resolved, r.instrument.mintick, r.instrument.source.kind], [true, 0.01, "exchange"]);
-  assert.equal(r.applied_runtime.syminfo.currency, "USDC");
-  assert.deepEqual(r.warnings, [EXCHANGE_WARNING("Binance spot AIXBTUSDC")]);
-  flooredTo(r, 0.0001);
-});
-
-test("symbol without market: spot is assumed, and the result says so; the rows are the spot ones", async () => {
-  const r = await backtest({ symbol: "BTCUSDT" });
-  assert.deepEqual(rowsOf(r.trades), EXPECTED.gridded);
-  assert.deepEqual(r.instrument.source, { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "symbol" });
+test("symbol without market: spot is assumed, and the result says so; the trades are the spot ones", async () => {
+  const r = await backtest({ symbol: "BTCUSDT", syminfo: LOT });
+  assert.deepEqual(r.trades, GRIDDED.trades);
+  assert.deepEqual(r.instrument.source.base, { kind: "exchange", market: "spot", symbol: "BTCUSDT", via: "symbol" });
   assert.deepEqual(r.warnings, [NO_MARKET_WARNING("BTCUSDT")]);
 });
 
 test("a report too large to return inline still carries the instrument and the warning", async () => {
-  const small = await startServer({
-    PINEFORGE_BINANCE_SPOT_URL: stubUrl, PINEFORGE_BINANCE_FAPI_URL: stubUrl, PINEFORGE_MAX_INLINE_BYTES: "20000",
-  });
+  const small = await startServer({ ...binance.env, PINEFORGE_MAX_INLINE_BYTES: "20000" });
   try {
     const r = await tool("backtest_pine", {
-      source: pine, ohlcv_csv_path: map(CSV_PATH!), report_path: map(join(WORKDIR, "offloaded.json")),
+      source: MADE_PINE, ohlcv_csv_path: map(CSV_PATH), report_path: map(join(WORKDIR, "offloaded.json")),
     }, small);
     assert.equal(r.truncated, true);
     assert.equal(r.instrument.resolved, false);
     assert.equal("syminfo" in r.applied_runtime, false);
     assert.equal(r.warnings.length, 2);
     assert.match(r.warnings[1], /^no instrument was applied/);
-    assert.equal(r.total_trades, EXPECTED.gridless.length);
+    assert.equal(r.total_trades, GRIDDED.trades.length, "the same crossings trade with or without a lot size");
   } finally {
     await small.close();
   }

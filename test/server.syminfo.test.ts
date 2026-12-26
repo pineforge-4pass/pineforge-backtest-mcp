@@ -1,6 +1,6 @@
 // The instrument through the public MCP interface: a real Client on an in-memory
 // transport to the server createServer() builds, a runner that records its calls,
-// and a stubbed Binance (the recorded exchangeInfo fixtures and three klines).
+// and a stubbed Binance (hand-made exchangeInfo answers and three klines).
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,30 +14,14 @@ import { INSTRUMENT_SCHEMA, sidecarPath } from "../src/instrument.js";
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(`./fixtures/binance/${name}`, import.meta.url), "utf8"));
 const SPOT_INFO = fixture("spot-exchangeinfo.json");
 const FAPI_INFO = fixture("fapi-exchangeinfo.json");
-// A listing newer than the embedded TradingView table: Binance has it, the table does not.
-SPOT_INFO.symbols.push({
-  symbol: "NEWCOINUSDT", status: "TRADING", baseAsset: "NEWCOIN", quoteAsset: "USDT",
-  filters: [{ filterType: "PRICE_FILTER", tickSize: "0.0001" }, { filterType: "LOT_SIZE", stepSize: "0.1" }],
-});
-// A symbol Binance lists and TradingView does not (the table's not_on_tv): only Binance's lot step exists for it.
-SPOT_INFO.symbols.push({
-  symbol: "AIXBTUSDC", status: "TRADING", baseAsset: "AIXBT", quoteAsset: "USDC",
-  filters: [{ filterType: "PRICE_FILTER", tickSize: "0.0001" }, { filterType: "LOT_SIZE", stepSize: "0.01" }],
-});
-// ... and the same on USD-M (the table's usdt_perp not_on_tv has this one symbol).
-FAPI_INFO.symbols.push({
-  symbol: "STGUSDT", status: "TRADING", contractType: "PERPETUAL", baseAsset: "STG", quoteAsset: "USDT",
-  filters: [{ filterType: "PRICE_FILTER", tickSize: "0.0001" }, { filterType: "LOT_SIZE", stepSize: "1" }],
-});
-FAPI_INFO.symbols.push({
-  symbol: "NEWCOINUSDT", status: "TRADING", contractType: "PERPETUAL", baseAsset: "NEWCOIN", quoteAsset: "USDT",
-  filters: [{ filterType: "PRICE_FILTER", tickSize: "0.001" }, { filterType: "LOT_SIZE", stepSize: "10" }],
-});
-const EXCHANGE_WARNING = (label: string) =>
-  `lot size for ${label} is the exchange's lot step, not a TradingView reading: order quantities may differ from TradingView's`;
-const DEFAULT_WARNING = (label: string) =>
-  `lot size for ${label} is TradingView's usual default (0.001), not a reading for this symbol (a listing newer than the readings): ` +
-  "order quantities may differ from TradingView's";
+/** The caller's lot size, here a made one: with it a Binance symbol is whole. */
+const LOT = { qty_step: 0.00002 };
+const NO_LOT = "TradingView's lot size for this symbol was not given";
+const LOT_HINT = "Pass the lot size as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
+  "`syminfo.mincontract`).";
+const NO_LOT_WARNING = (label: string) =>
+  `instrument grid unavailable for ${label} (${NO_LOT}): order quantity is not floored ` +
+  `to a lot size but cut down to six significant digits, so trades can differ from TradingView's. ${LOT_HINT}`;
 const NO_MARKET_WARNING = (symbol: string) =>
   `market not given: spot assumed for ${symbol} (pass market "usdt_perp" for a USD-M perpetual)`;
 const KLINES = [1000, 2000, 3000].map((t) => [t, "1", "2", "0.5", "1.5", "10", t + 999, "1", 1, "1", "1", "0"]);
@@ -64,7 +48,7 @@ function recorded({ mintick, pointvalue, ...rest }: Record<string, unknown>) {
   return Object.keys(rest).length ? rest : undefined;
 }
 
-// The engine's report: what it applied of the instrument is in applied_runtime.
+// The engine's report: what it applied of the instrument is in applied_runtime.syminfo.
 const runner = {
   mode: "local",
   transpile: async () => "// cpp",
@@ -132,9 +116,10 @@ beforeEach(() => {
 });
 
 let n = 0;
-function bars(): string {
+/** Three bars, their prices in steps of 0.01, which is also what the engine takes by itself. */
+function bars(row = "1.01,2,0.5,1.5,10"): string {
   const path = join(dir, `bars-${++n}.csv`);
-  writeFileSync(path, `${HEADER}\n1000,1,2,0.5,1.5,10\n2000,1,2,0.5,1.5,10\n3000,1,2,0.5,1.5,10\n`);
+  writeFileSync(path, `${HEADER}\n1000,${row}\n2000,${row}\n3000,${row}\n`);
   return path;
 }
 
@@ -159,7 +144,7 @@ test("backtest_pine and backtest_pine_grid take symbol, market and a strict symi
     assert.deepEqual(Object.keys(props.syminfo.properties).sort(),
       ["basecurrency", "currency", "mincontract", "mintick", "pointvalue", "qty_step", "type"], name);
     assert.equal(props.syminfo.additionalProperties, false, name);
-    assert.match(props.symbol.description, /TradingView's own reading for the symbol/);
+    assert.match(props.symbol.description, /The lot size is yours to give, as `syminfo\.qty_step`/);
     assert.match(props.symbol.description, /exchangeInfo/);
     assert.match(props.syminfo.description, /ticker, tickerid, timezone and session are not applied/);
   }
@@ -178,110 +163,87 @@ test("bad syminfo values are refused with the reason, not silently dropped", asy
 
 // ─── backtest_pine ────────────────────────────────────────────────────────
 
-test("symbol: TradingView's lot size from the embedded table reaches the runner; tick and currencies from exchangeInfo", async () => {
-  const r = await backtest({ symbol: "btcusdt", market: "spot" });
+test("symbol and the caller's lot size reach the runner; tick and currencies from exchangeInfo", async () => {
+  const r = await backtest({ symbol: "btcusdt", market: "spot", syminfo: LOT });
   assert.equal(r.isError, false, r.text);
   assert.equal(calls.length, 1);
   const values = {
-    qty_step: 0.00001, mincontract: 0.00001, mintick: 0.01, pointvalue: 1, type: "crypto", currency: "USDT", basecurrency: "BTC",
+    qty_step: 0.00002, mincontract: 0.00002, mintick: 0.01, pointvalue: 1, type: "crypto", currency: "USDT", basecurrency: "BTC",
   };
   assert.deepEqual(handed, [values], "the engine is handed the values and nothing else: every text and number becomes a fact of the market");
   assert.deepEqual(r.data.instrument, {
     schema: INSTRUMENT_SCHEMA, resolved: true, ...values,
-    source: { kind: "tradingview", market: "spot", symbol: "BTCUSDT", via: "symbol" },
+    source: { kind: "user", base: { kind: "exchange", market: "spot", symbol: "BTCUSDT", via: "symbol" }, overridden: ["qty_step", "mincontract"] },
   }, "beside the report: what was handed over and where it is from");
+  assert.equal(r.data.instrument_text, "BTCUSDT spot: lot size 0.00002 (your syminfo), price step 0.01 (from Binance's public list), point value 1.");
   assert.deepEqual(r.data.applied_runtime.syminfo, recorded(values), "the engine's own record goes through as it is");
   assert.equal(r.data.warnings, undefined);
   assert.equal(existsSync(calls[0]!.syminfoPath!), false, "the file is gone with the request");
   assert.equal(hits.filter((u) => u.includes("/exchangeInfo")).length, 1);
 });
 
-test("symbol with market usdt_perp: the USD-M exchangeInfo for the tick, TradingView's 0.000001 over Binance's 0.001 for the lot", async () => {
-  const r = await backtest({ symbol: "BTCUSDT", market: "usdt_perp" });
-  assert.equal(r.isError, false, r.text);
-  const inst = r.data.instrument;
-  assert.deepEqual([inst.qty_step, inst.mincontract, inst.mintick, inst.source!.kind], [0.000001, 0.000001, 0.1, "tradingview"]);
-  assert.ok(hits.some((u) => u.includes("/fapi/v1/exchangeInfo")));
-  assert.equal(r.data.warnings, undefined);
-});
-
-test("a listing newer than the table gets TradingView's usual 0.001 (not Binance's 0.1), and the result says so", async () => {
-  const r = await backtest({ symbol: "NEWCOINUSDT", market: "spot" });
-  assert.equal(r.isError, false, r.text);
-  const inst = r.data.instrument;
-  assert.deepEqual([inst.resolved, inst.qty_step, inst.mintick, inst.source!.kind], [true, 0.001, 0.0001, "default"]);
-  assert.deepEqual(r.data.warnings, [DEFAULT_WARNING("Binance spot NEWCOINUSDT")]);
-});
-
-test("a symbol TradingView does not list gets Binance's lot step, kind exchange, and the exchange warning", async () => {
-  const r = await backtest({ symbol: "AIXBTUSDC", market: "spot" });
-  assert.equal(r.isError, false, r.text);
-  const inst = r.data.instrument;
-  assert.deepEqual([inst.resolved, inst.qty_step, inst.mintick, inst.source!.kind], [true, 0.01, 0.0001, "exchange"]);
-  assert.deepEqual(r.data.warnings, [EXCHANGE_WARNING("Binance spot AIXBTUSDC")]);
-});
-
-test("USD-M: a listing newer than the table gets 0.001 too; the one symbol TradingView does not list there gets Binance's step", async () => {
-  const fresh = await backtest({ symbol: "NEWCOINUSDT", market: "usdt_perp" });
-  assert.equal(fresh.isError, false, fresh.text);
-  const { qty_step, mintick, source } = fresh.data.instrument;
-  assert.deepEqual([qty_step, mintick, source.kind], [0.001, 0.001, "default"]);
-  assert.deepEqual(fresh.data.warnings, [DEFAULT_WARNING("Binance usdt_perp NEWCOINUSDT")]);
-  const unlisted = await backtest({ symbol: "STGUSDT", market: "usdt_perp" });
-  assert.equal(unlisted.isError, false, unlisted.text);
-  assert.deepEqual([unlisted.data.instrument.qty_step, unlisted.data.instrument.source.kind], [1, "exchange"]);
-  assert.deepEqual(unlisted.data.warnings, [EXCHANGE_WARNING("Binance usdt_perp STGUSDT")]);
+test("a symbol alone, spot or USD-M: its tick size from that market's exchangeInfo, no lot size (not Binance's step), and the result says so", async () => {
+  for (const [market, mintick, address] of [["spot", 0.01, "/api/v3/exchangeInfo"], ["usdt_perp", 0.1, "/fapi/v1/exchangeInfo"]] as const) {
+    const r = await backtest({ symbol: "BTCUSDT", market });
+    assert.equal(r.isError, false, r.text);
+    assert.ok(hits.at(-1)!.includes(address), hits.at(-1));
+    const inst = r.data.instrument;
+    assert.deepEqual([inst.resolved, inst.qty_step, inst.mincontract, inst.mintick, inst.source.kind], [false, undefined, undefined, mintick, "exchange"]);
+    assert.deepEqual(r.data.warnings, [NO_LOT_WARNING(`Binance ${market} BTCUSDT`)]);
+    assert.deepEqual(handed.at(-1), { mintick, pointvalue: 1, type: "crypto", currency: "USDT", basecurrency: "BTC" }, "the engine is told what is known");
+  }
 });
 
 // ─── `symbol` without `market` ────────────────────────────────────────────
 
 test("symbol without market and no sidecar: spot is assumed and the result says so, for backtest_pine and backtest_pine_grid", async () => {
-  const r = await backtest({ symbol: "BTCUSDT" });
+  const r = await backtest({ symbol: "BTCUSDT", syminfo: LOT });
   assert.equal(r.isError, false, r.text);
-  assert.equal(r.data.instrument.source.market, "spot");
+  assert.equal(r.data.instrument.source.base.market, "spot");
   assert.deepEqual(r.data.warnings, [NO_MARKET_WARNING("BTCUSDT")]);
-  const grid = await call("backtest_pine_grid", { source: PINE, ohlcv_csv_path: bars(), symbol: "BTCUSDT", overrides: { commission_value: [0.04, 0.1] } });
+  const grid = await call("backtest_pine_grid", { source: PINE, ohlcv_csv_path: bars(), symbol: "BTCUSDT", syminfo: LOT, overrides: { commission_value: [0.04, 0.1] } });
   assert.equal(grid.isError, false, grid.text);
   assert.deepEqual(grid.data.warnings, [NO_MARKET_WARNING("BTCUSDT")]);
   // given, it is not an assumption
-  assert.equal((await backtest({ symbol: "BTCUSDT", market: "spot" })).data.warnings, undefined);
-  assert.equal((await backtest({ symbol: "BTCUSDT", market: "usdt_perp" })).data.warnings, undefined);
+  assert.equal((await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT })).data.warnings, undefined);
+  assert.equal((await backtest({ symbol: "BTCUSDT", market: "usdt_perp", syminfo: LOT })).data.warnings, undefined);
 });
 
 // ─── the engine's own warnings never replace ours ─────────────────────────
 
 test("a report that has its own top-level warnings: ours first, then the engine's strings (bounded), never instead of ours", async () => {
+  const ours = NO_LOT_WARNING("Binance spot BTCUSDT");
   engineOwnWarnings = ["engine says one", 7, null, "", { text: "not a string" }, "engine says two"];
-  const r = await backtest({ symbol: "NEWCOINUSDT", market: "spot" });
+  const r = await backtest({ symbol: "BTCUSDT", market: "spot" });
   assert.equal(r.isError, false, r.text);
-  assert.deepEqual(r.data.warnings, [DEFAULT_WARNING("Binance spot NEWCOINUSDT"), "engine says one", "engine says two"]);
+  assert.deepEqual(r.data.warnings, [ours, "engine says one", "engine says two"]);
   assert.equal(Object.keys(r.data)[0], "warnings");
   assert.equal(r.data.engine, "pineforge", "the rest of the report is as it was");
   // a repeat of one of ours is not said twice; a very long one is cut; at most 20 of the engine's are kept
-  engineOwnWarnings = [DEFAULT_WARNING("Binance spot NEWCOINUSDT"), "x".repeat(5000), ...Array.from({ length: 40 }, (_, i) => `engine ${i}`)];
-  const many = await backtest({ symbol: "NEWCOINUSDT", market: "spot" });
-  assert.equal(many.data.warnings[0], DEFAULT_WARNING("Binance spot NEWCOINUSDT"));
-  assert.equal(many.data.warnings.filter((w: string) => w === DEFAULT_WARNING("Binance spot NEWCOINUSDT")).length, 1);
+  engineOwnWarnings = [ours, "x".repeat(5000), ...Array.from({ length: 40 }, (_, i) => `engine ${i}`)];
+  const many = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  assert.equal(many.data.warnings[0], ours);
+  assert.equal(many.data.warnings.filter((w: string) => w === ours).length, 1);
   assert.equal(many.data.warnings[1].length, 1000);
   assert.equal(many.data.warnings.length, 1 + 19, "ours, then the first 20 of the engine's (one of which was ours again)");
   assert.equal(many.data.warnings.at(-1), "engine 17");
   // not a list: ignored, ours stand
   engineOwnWarnings = "just a string";
-  const text = await backtest({ symbol: "NEWCOINUSDT", market: "spot" });
-  assert.deepEqual(text.data.warnings, [DEFAULT_WARNING("Binance spot NEWCOINUSDT")]);
+  const text = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  assert.deepEqual(text.data.warnings, [ours]);
   // with nothing of ours to say, theirs are still reported
   engineOwnWarnings = ["only the engine's"];
-  const alone = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  const alone = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
   assert.deepEqual(alone.data.warnings, ["only the engine's"]);
 });
 
 test("a report too large to return inline keeps ours and the engine's warnings in its summary", async () => {
   bigReport = true;
   engineOwnWarnings = ["engine says one"];
-  const r = await backtest({ symbol: "NEWCOINUSDT", market: "spot", report_path: join(dir, "big-report-warnings.json") });
+  const r = await backtest({ symbol: "BTCUSDT", market: "spot", report_path: join(dir, "big-report-warnings.json") });
   assert.equal(r.isError, false, r.text);
   assert.equal(r.data.truncated, true);
-  assert.deepEqual(r.data.warnings, [DEFAULT_WARNING("Binance spot NEWCOINUSDT"), "engine says one"]);
+  assert.deepEqual(r.data.warnings, [NO_LOT_WARNING("Binance spot BTCUSDT"), "engine says one"]);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "big-report-warnings.json"), "utf8")).warnings, r.data.warnings);
 });
 
@@ -307,7 +269,7 @@ test("syminfo wins over symbol", async () => {
   const r = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: { mintick: 0.5 } });
   assert.equal(r.isError, false, r.text);
   const inst = r.data.instrument;
-  assert.deepEqual([inst.qty_step, inst.mintick, inst.source!.kind, inst.source!.overridden], [0.00001, 0.5, "user", ["mintick"]]);
+  assert.deepEqual([inst.mintick, inst.currency, inst.source!.kind, inst.source!.overridden], [0.5, "USDT", "user", ["mintick"]]);
 });
 
 test("nothing given and no sidecar: nothing is passed to the runner (the run is the image's own), and the result says so", async () => {
@@ -323,24 +285,18 @@ test("nothing given and no sidecar: nothing is passed to the runner (the run is 
   assert.deepEqual(hits, []);
 });
 
-test("Binance unreachable, symbol not in the table: still runs, unresolved, the reason and a warning", async () => {
-  binanceDown = true;
-  const r = await backtest({ symbol: "NEWCOINUSDT", market: "spot" });
-  assert.equal(r.isError, false, r.text);
-  assert.equal(calls[0]!.syminfoPath, undefined);
-  assert.match(r.data.warnings[0], /^instrument grid unavailable for Binance spot NEWCOINUSDT \(Binance spot exchangeInfo unavailable: Binance 451/);
-  assert.match(r.data.warnings[1], /^no instrument was applied: the engine ran with its defaults/);
-});
-
-test("Binance unreachable, symbol in the table: TradingView's lot size is applied, the missing tick is said", async () => {
+test("Binance unreachable: still runs, unresolved, the reason and a warning; the caller's lot size is applied, and the missing tick is said", async () => {
   binanceDown = true;
   const r = await backtest({ symbol: "BTCUSDT", market: "spot" });
   assert.equal(r.isError, false, r.text);
-  const inst = r.data.instrument;
-  assert.deepEqual([inst.resolved, inst.qty_step, inst.mintick, inst.source!.kind], [true, 0.00001, undefined, "tradingview"]);
-  assert.equal(r.data.warnings.length, 2);
-  assert.match(r.data.warnings[0], /^Binance spot exchangeInfo unavailable \(Binance 451.*\): the lot size is TradingView's, from the embedded table, but the tick size and currencies are not known$/);
-  assert.match(r.data.warnings[1], /no mintick, so the engine's default tick of 0\.01 applies/);
+  assert.equal(calls[0]!.syminfoPath, undefined);
+  assert.match(r.data.warnings[0], /^instrument grid unavailable for Binance spot BTCUSDT \(Binance spot exchangeInfo unavailable: Binance 451/);
+  assert.match(r.data.warnings[1], /^no instrument was applied: the engine ran with its defaults/);
+  const given = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT, ohlcv_csv_path: bars("1.0005,2,0.5,1.5,10") });
+  assert.deepEqual([given.data.instrument.resolved, given.data.instrument.qty_step, given.data.instrument.mintick], [true, 0.00002, undefined]);
+  assert.deepEqual(handed, [{ qty_step: 0.00002, mincontract: 0.00002 }], "the step of the file's prices is told, not applied");
+  assert.equal(given.data.warnings.length, 1);
+  assert.match(given.data.warnings[0], /^the instrument has no mintick \(Binance spot exchangeInfo unavailable: Binance 451.*\), so the engine's default tick of 0\.01 applies .* The prices in the file are multiples of 0\.0005; if that is the symbol's price step: `"syminfo": \{"qty_step":0\.00002,"mintick":0\.0005\}`$/);
 });
 
 test("a symbol Binance does not list: still runs, unresolved", async () => {
@@ -353,11 +309,11 @@ test("a symbol Binance does not list: still runs, unresolved", async () => {
 
 test("a report too large to return inline still states the instrument and the warnings", async () => {
   bigReport = true;
-  const r = await backtest({ symbol: "BTCUSDT", market: "spot", report_path: join(dir, "big-report.json") });
+  const r = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT, report_path: join(dir, "big-report.json") });
   assert.equal(r.isError, false, r.text);
   assert.equal(r.data.truncated, true);
-  assert.equal(r.data.applied_runtime.syminfo.qty_step, 0.00001);
-  assert.deepEqual([r.data.instrument.resolved, r.data.instrument.mintick, r.data.instrument.source.kind], [true, 0.01, "tradingview"]);
+  assert.equal(r.data.applied_runtime.syminfo.qty_step, 0.00002);
+  assert.deepEqual([r.data.instrument.resolved, r.data.instrument.mintick, r.data.instrument.source.kind], [true, 0.01, "user"]);
   const whole = JSON.parse(readFileSync(join(dir, "big-report.json"), "utf8"));
   assert.deepEqual([whole.instrument, whole.applied_runtime], [r.data.instrument, r.data.applied_runtime]);
   bigReport = true;
@@ -370,14 +326,14 @@ test("a report too large to return inline still states the instrument and the wa
 
 test("an engine image that does not report or apply the instrument is named in the result", async () => {
   engineRecords = "nothing"; // it doesn't read the file at all
-  const missing = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  const missing = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
   assert.equal(missing.isError, false, missing.text);
   assert.deepEqual(missing.data.warnings, [
     "the engine's report does not show qty_step, mincontract, type, currency, basecurrency of the instrument as applied " +
     "(applied_runtime.syminfo): its image may be too old to take them, so the lot size was probably not applied",
   ]);
   engineRecords = "lot only"; // releases before 2.0.0 read the lot size, the tick and the point value from it
-  const part = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  const part = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
   assert.deepEqual(part.data.warnings, [
     "the engine's report does not show type, currency, basecurrency of the instrument as applied " +
     "(applied_runtime.syminfo): its image may be too old to take them",
@@ -392,17 +348,17 @@ test("a tick and a point value alone: the engine keeps no record of them, and th
   assert.match(r.data.warnings[0], /^instrument grid unavailable/);
 });
 
-const FLOORED = [0.08166, 0.08031, 0.5, 0.00001].map((qty) => ({ qty }));
+const FLOORED = [0.08166, 0.08032, 0.5, 0.00002].map((qty) => ({ qty }));
 
 test("the engine says the lot size is applied and its trades are multiples of it: nothing to add", async () => {
   tradeQuantities = FLOORED;
-  const r = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  const r = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
   assert.equal(r.data.warnings, undefined);
 });
 
 test("quantities that are not multiples of the reported lot size: the older-engine warning, counts exact", async () => {
   tradeQuantities = [...FLOORED, { qty: 2.5981822415754863e-8 }, { qty: 0.0816684 }];
-  const r = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  const r = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
   assert.deepEqual(r.data.warnings, [
     "the engine reported the lot size applied, but 2 of 6 trade quantities are not multiples of it (an older engine ignores it)",
   ]);
@@ -413,19 +369,19 @@ test("quantities that are not multiples of the reported lot size: the older-engi
 
 test("a lone range-end mark that is not a multiple is not counted; with others it is", async () => {
   tradeQuantities = [...FLOORED, { qty: 0.123456789, open_at_end: true }];
-  const lone = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  const lone = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
   assert.equal(lone.data.warnings, undefined);
   tradeQuantities = [...FLOORED, { qty: 0.123456789, open_at_end: true }, { qty: 1e-8 }];
-  const both = await backtest({ symbol: "BTCUSDT", market: "spot" });
+  const both = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
   assert.match(both.data.warnings[0], /but 2 of 6 trade quantities are not multiples of it/);
 });
 
 test("the quantity check tolerates float rounding (1e-6 of a step) and the grid reports it once", async () => {
   tradeQuantities = [{ qty: 0.08166000000000001 }, { qty: 0.0816600000001 }, { qty: 0.3 }];
-  const r = await backtest({ symbol: "BTCUSDT", market: "spot" });
-  assert.equal(r.data.warnings, undefined, "0.08166 + 1e-13 is within 1e-6 of one 0.00001 step");
+  const r = await backtest({ symbol: "BTCUSDT", market: "spot", syminfo: LOT });
+  assert.equal(r.data.warnings, undefined, "0.08166 + 1e-13 is within 1e-6 of one 0.00002 step");
   tradeQuantities = [{ qty: 1e-8 }, { qty: 0.5 }];
-  const grid = await call("backtest_pine_grid", { source: PINE, ohlcv_csv_path: bars(), symbol: "BTCUSDT", market: "spot", overrides: { commission_value: [0.04, 0.1, 0.2] } });
+  const grid = await call("backtest_pine_grid", { source: PINE, ohlcv_csv_path: bars(), symbol: "BTCUSDT", market: "spot", syminfo: LOT, overrides: { commission_value: [0.04, 0.1, 0.2] } });
   assert.equal(grid.data.warnings.length, 1);
   assert.match(grid.data.warnings[0], /1 of 2 trade quantities/);
 });
@@ -439,7 +395,7 @@ test("without a lot step in what the engine reports, quantities are not judged",
 test("the grid names an engine that did not apply the instrument once, not once per combination", async () => {
   engineRecords = "nothing";
   const r = await call("backtest_pine_grid", {
-    source: PINE, ohlcv_csv_path: bars(), symbol: "BTCUSDT", market: "spot", overrides: { commission_value: [0.04, 0.1, 0.2] },
+    source: PINE, ohlcv_csv_path: bars(), symbol: "BTCUSDT", market: "spot", syminfo: LOT, overrides: { commission_value: [0.04, 0.1, 0.2] },
   });
   assert.equal(r.isError, false, r.text);
   assert.equal(calls.length, 3);
@@ -451,24 +407,24 @@ test("the grid names an engine that did not apply the instrument once, not once 
 const fetchArgs = (out: string, extra: Record<string, unknown> = {}) =>
   ({ symbol: "BTCUSDT", interval: "4h", limit: 3, start_time: 1000, end_time: 3000, output_path: out, ...extra });
 
-test("fetch_binance_ohlcv records the instrument next to the CSV and says so", async () => {
+test("fetch_binance_ohlcv records the instrument next to the CSV and says so, and that the lot size isn't in it", async () => {
   const out = join(dir, "btc-4h.csv");
   const r = await call("fetch_binance_ohlcv", fetchArgs(out));
   assert.equal(r.isError, false, r.text);
   assert.equal(r.data.bars, 3);
   assert.equal(r.data.instrument_path, `${out}.instrument.json`);
-  assert.equal(r.data.warnings, undefined);
+  assert.deepEqual(r.data.warnings, [`no lot size recorded for Binance spot BTCUSDT (${NO_LOT}). ${LOT_HINT}`]);
   const inst = r.data.instrument;
-  assert.deepEqual([inst.resolved, inst.qty_step, inst.mintick, inst.currency], [true, 0.00001, 0.01, "USDT"]);
+  assert.deepEqual([inst.resolved, inst.qty_step, inst.mintick, inst.currency], [false, undefined, 0.01, "USDT"]);
   assert.equal("tickerid" in inst, false);
-  assert.equal(inst.source.kind, "tradingview");
+  assert.equal(inst.source.kind, "exchange");
   assert.match(inst.source.fetched_at, /^\d{4}-\d\d-\d\dT/);
   const onDisk = JSON.parse(readFileSync(sidecarPath(out), "utf8"));
   assert.match(onDisk.csv.sha256, /^[0-9a-f]{64}$/);
   assert.deepEqual(onDisk, { ...inst, csv: { interval: "4h", first_open_time: 1000, last_open_time: 3000, bars: 3, sha256: onDisk.csv.sha256 } });
 });
 
-test("backtest_pine finds the sidecar of a fetched CSV: no symbol, no lookup, no warning", async () => {
+test("backtest_pine finds the sidecar of a fetched CSV: no symbol, no lookup; the lot size is all that the caller adds", async () => {
   const out = join(dir, "eth-4h.csv");
   await call("fetch_binance_ohlcv", fetchArgs(out, { symbol: "ETHUSDT" }));
   hits = [];
@@ -476,10 +432,13 @@ test("backtest_pine finds the sidecar of a fetched CSV: no symbol, no lookup, no
   assert.equal(r.isError, false, r.text);
   assert.deepEqual(hits, []);
   const inst = r.data.instrument;
-  assert.deepEqual([inst.resolved, inst.qty_step, inst.currency], [true, 0.0001, "USDT"]);
-  assert.deepEqual(inst.source, { kind: "tradingview", market: "spot", symbol: "ETHUSDT", via: "sidecar" });
-  assert.equal(inst.source!.fetched_at, undefined, "a fetch time would change the fingerprint of an identical run");
-  assert.equal(r.data.warnings, undefined);
+  assert.deepEqual([inst.resolved, inst.mintick, inst.currency], [false, 0.01, "USDT"]);
+  const source = { kind: "exchange", market: "spot", symbol: "ETHUSDT", via: "sidecar" };
+  assert.deepEqual(inst.source, source, "without the fetch time, which would change the fingerprint of an identical run");
+  assert.deepEqual(r.data.warnings, [NO_LOT_WARNING("Binance spot ETHUSDT")]);
+  const given = await call("backtest_pine", { source: PINE, ohlcv_csv_path: out, syminfo: { qty_step: 0.0003 } });
+  assert.deepEqual([given.data.instrument.qty_step, given.data.instrument.mintick, given.data.instrument.source.base, given.data.warnings], [0.0003, 0.01, source, undefined]);
+  assert.deepEqual(hits, []);
 });
 
 test("a sidecar the CSV no longer matches is ignored, and says why", async () => {
@@ -497,13 +456,13 @@ test("symbol without market keeps the market the CSV was fetched for; a market t
   await call("fetch_binance_ohlcv", fetchArgs(out, { symbol: "DOGEUSDT", market: "usdt_perp" }));
   shift += 6 * 60_000; // exchangeInfo is cached for 5 minutes: look it up again
   hits = [];
-  const same = await call("backtest_pine", { source: PINE, ohlcv_csv_path: out, symbol: "DOGEUSDT" });
+  const same = await call("backtest_pine", { source: PINE, ohlcv_csv_path: out, symbol: "DOGEUSDT", syminfo: LOT });
   assert.equal(same.isError, false, same.text);
   assert.ok(hits.some((u) => u.includes("/fapi/v1/exchangeInfo")), "the perpetual's exchangeInfo, not spot's");
-  assert.equal(same.data.instrument.source.market, "usdt_perp");
+  assert.equal(same.data.instrument.source.base.market, "usdt_perp");
   assert.equal(same.data.warnings, undefined);
-  const other = await call("backtest_pine", { source: PINE, ohlcv_csv_path: out, symbol: "DOGEUSDT", market: "spot" });
-  assert.equal(other.data.instrument.source.market, "spot");
+  const other = await call("backtest_pine", { source: PINE, ohlcv_csv_path: out, symbol: "DOGEUSDT", market: "spot", syminfo: LOT });
+  assert.equal(other.data.instrument.source.base.market, "spot");
   assert.deepEqual(other.data.warnings, [
     "the CSV was fetched for usdt_perp (its sidecar says so), but market spot was given: the instrument is DOGEUSDT on spot",
   ]);
@@ -513,29 +472,7 @@ test("usdt_perp fetch records the USD-M instrument", async () => {
   const out = join(dir, "btc-perp.csv");
   const r = await call("fetch_binance_ohlcv", fetchArgs(out, { market: "usdt_perp" }));
   assert.equal(r.isError, false, r.text);
-  assert.deepEqual([r.data.instrument.qty_step, r.data.instrument.mintick, r.data.instrument.source.kind], [0.000001, 0.1, "tradingview"]);
-});
-
-test("fetch_binance_ohlcv records the lot size by the same tiers, and backtest_pine then warns from the sidecar", async () => {
-  // a listing newer than the table: TradingView's usual 0.001, kind default
-  const fresh = join(dir, "newcoin-4h.csv");
-  const f = await call("fetch_binance_ohlcv", fetchArgs(fresh, { symbol: "NEWCOINUSDT" }));
-  assert.equal(f.isError, false, f.text);
-  assert.deepEqual([f.data.instrument.resolved, f.data.instrument.qty_step, f.data.instrument.source.kind], [true, 0.001, "default"]);
-  assert.equal(JSON.parse(readFileSync(sidecarPath(fresh), "utf8")).source.kind, "default");
-  hits = [];
-  const r = await call("backtest_pine", { source: PINE, ohlcv_csv_path: fresh });
-  assert.equal(r.isError, false, r.text);
-  assert.deepEqual(hits, [], "the sidecar was enough: nothing was looked up");
-  assert.deepEqual(r.data.instrument.source, { kind: "default", market: "spot", symbol: "NEWCOINUSDT", via: "sidecar" });
-  assert.deepEqual(r.data.warnings, [DEFAULT_WARNING("Binance spot NEWCOINUSDT")]);
-  // a symbol TradingView does not list: Binance's lot step, kind exchange
-  const unlisted = join(dir, "aixbt-4h.csv");
-  const g = await call("fetch_binance_ohlcv", fetchArgs(unlisted, { symbol: "AIXBTUSDC" }));
-  assert.equal(g.isError, false, g.text);
-  assert.deepEqual([g.data.instrument.qty_step, g.data.instrument.source.kind], [0.01, "exchange"]);
-  const r2 = await call("backtest_pine", { source: PINE, ohlcv_csv_path: unlisted });
-  assert.deepEqual(r2.data.warnings, [EXCHANGE_WARNING("Binance spot AIXBTUSDC")]);
+  assert.deepEqual([r.data.instrument.qty_step, r.data.instrument.mintick, r.data.instrument.source.market], [undefined, 0.1, "usdt_perp"]);
 });
 
 test("exchangeInfo down: the CSV is still written, no instrument, a warning, and a stale sidecar is removed", async () => {
@@ -558,15 +495,15 @@ test("exchangeInfo down: the CSV is still written, no instrument, a warning, and
 
 test("backtest_pine_grid applies one instrument to every combination and shows it", async () => {
   const r = await call("backtest_pine_grid", {
-    source: PINE, ohlcv_csv_path: bars(), symbol: "BTCUSDT", market: "spot",
+    source: PINE, ohlcv_csv_path: bars(), symbol: "BTCUSDT", market: "spot", syminfo: LOT,
     overrides: { commission_value: [0.04, 0.1] },
   });
   assert.equal(r.isError, false, r.text);
   assert.equal(calls.length, 2);
   assert.equal(new Set(calls.map((c) => c.syminfoPath)).size, 1, "one file for the whole sweep");
-  assert.deepEqual(handed.map((h: any) => h.qty_step), [0.00001, 0.00001]);
+  assert.deepEqual(handed.map((h: any) => h.qty_step), [0.00002, 0.00002]);
   assert.equal(r.data.instrument.resolved, true);
-  assert.equal(r.data.instrument.source.symbol, "BTCUSDT");
+  assert.equal(r.data.instrument.source.base.symbol, "BTCUSDT");
   assert.equal(r.data.warnings, undefined);
 });
 

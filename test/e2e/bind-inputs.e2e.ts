@@ -11,8 +11,8 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { MADE_PINE as source, madeBars } from "../fixtures/made.js";
 import { callParity, connect } from "./client.js";
-import { env, listProbes, probeCall } from "./corpus.js";
 
 const required = (name: string) => {
   const value = process.env[name];
@@ -60,12 +60,10 @@ writeFileSync(observer, readFileSync(new URL("./bind-input-observer.py", import.
 chmodSync(observer, 0o755);
 const controlBytes = "public disposable access control\n";
 
-const fixture = (name: string) => readFileSync(new URL(`../fixtures/syminfo/${name}`, import.meta.url), "utf8");
-const source = fixture("btc-ema-crossover.pine");
-const csv = fixture("btcusdt-4h-2188.csv");
+const csv = madeBars();
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const sourceOf = { kind: "tradingview", market: "spot", symbol: "BTCUSDT" };
-const step = 0.00001;
+const step = 0.00002; // a made lot size
 const instrument = { schema: "pineforge-instrument/v1", resolved: true, qty_step: step, mincontract: step,
   mintick: 0.01, pointvalue: 1, type: "crypto", currency: "USDT", basecurrency: "BTC", source: sourceOf };
 
@@ -382,7 +380,7 @@ strategy.exit("X", "L", limit=110)
   tradingview_trades: "Trade #,Type,Date and time,Signal,Price USDT,Size (qty),Net P&L USDT\n" +
     "1,Exit long,2026-09-01 00:30,X,110,1,10\n1,Entry long,2026-09-01 00:15,L,100,1,10\n",
   timeframe: "15", chart_timezone: "UTC", range_start: new Date(start).toISOString(),
-  range_end: new Date(start + 1_800_000).toISOString(),
+  range_end: new Date(start + 1_800_000).toISOString(), syminfo: { qty_step: 1, mintick: 1 },
 };
 
 function assertParityBinds(c: Case, e: any, chartOrigin?: string, fineOrigin?: string) {
@@ -502,16 +500,12 @@ for (const [label, fineName, fineMode, blockedSnapshot] of [
 
 test("parity fetched chart and magnifier", async () => {
   const c = setup("parity-fetched");
-  const p = listProbes(env("PF_E2E_CORPUS")).find((p) => p.slug === "barstate-isconfirmed-magnifier-on-01a");
-  assert.ok(p);
-  const { args } = probeCall(p, env("PF_E2E_FEED_15M"), env("PF_E2E_FEED_1M"));
-  delete args.ohlcv_csv_path;
-  args.tradingview_trades = readFileSync(join(p.dir, "tv_trades.csv"), "utf8")
-    .split(/\r?\n/).slice(0, 11).join("\n") + "\n";
-  args.range_start = "2025-03-31T00:00:00Z";
   const client = await c.launch("077");
   await use(c, client, async () => {
-    const result = await callParity(client, args);
+    const result = await callParity(client, {
+      ...parity, symbol: "BINANCE:ETHUSDT.P", range_start: "2025-03-31T00:00:00Z", range_end: "2025-03-31T00:30:00Z",
+      tradingview_trades: parity.tradingview_trades.replaceAll("2026-09-01", "2025-03-31"),
+    });
     save(join(c.traces, "mcp.json"), result);
     assert.equal(result.data?.ok, true, result.text);
     assert.match(String(result.data?.bars_source), /Binance.*15m/);

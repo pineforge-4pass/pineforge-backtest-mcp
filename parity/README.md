@@ -37,9 +37,10 @@ Request fields: `pine`, `tradingview_trades_csv`, `chart_timezone`,
 `inputs`, `strategy_overrides`, `runtime` (`input_tf`, `script_tf`,
 `bar_magnifier`, `magnifier_samples`, `magnifier_dist`), `ohlcv_csv_path`
 (`timestamp,open,high,low,close,volume`, epoch ms), `magnifier_ohlcv_csv_path`,
-`max_mismatches` (default 10, max 50), `workdir`. `meta_passthrough` is for the
-corpus test only: a probe's whole inputs.json used as is; the MCP tools never
-send it.
+`instrument` (`pineforge-instrument/v1`: lot size, tick, point value, type,
+currencies), `max_mismatches` (default 10, max 50), `workdir`. `meta_passthrough` is
+for the corpus test only: a probe's whole inputs.json used as is; the MCP tools
+never send it.
 
 ## What a runner must do
 
@@ -140,7 +141,7 @@ PR. Run the tests and release-image corpus checks on the designated proof host.
 
 - `python3 parity/pf_parity_selftest.py`: request validation and the
   timezone check (no engine needed).
-- `scripts/parity-corpus/run.py`: every corpus probe through the driver,
-  tiers compared with the published validation report (in the image).
-- `scripts/parity-corpus/negative.py`: changed tapes and wrong settings on
-  real probes (in the image).
+- `test/e2e/parity-stdio.e2e.ts`: corpus strategies through the public tool,
+  tiers compared with the published validation report.
+- `test/e2e/parity-negative.e2e.ts`: changed lists and wrong settings on a
+  made market.

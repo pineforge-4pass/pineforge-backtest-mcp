@@ -77,11 +77,11 @@ test("CSV row problems point at the row", async () => {
   lines[4] = lines[4]!.replace("2025-03-31 09:15", "31/03/2025 09:15");
   await inputError(readTradingViewExport(lines.join("\n"), inflate), "bad_trades_csv", /Row 5: 'Date and time' is '31\/03\/2025 09:15'/);
   await inputError(readTradingViewExport("hello", inflate), "bad_trades_csv", /empty or not CSV/);
-  const price = CSV.replace("1821.59", "n/a");
+  const price = CSV.replace("2031.5", "n/a");
   await inputError(readTradingViewExport(price, inflate), "bad_trades_csv", /Row 2: price 'n\/a' is not a number/);
 });
 
-test("XLSX round trip: a corpus trade list read from the report equals the CSV", async () => {
+test("XLSX round trip: a trade list read from the report equals the CSV", async () => {
   const b64 = reportXlsx(CSV).toString("base64");
   assert.ok(b64.startsWith("UEsDB"));
   const r = await readTradingViewExport(b64, inflate);
@@ -121,6 +121,7 @@ test("XLSX Properties become tool settings; strategy inputs are reported, not ap
       process_orders_on_close: false,
     },
     runtime: { bar_magnifier: false },
+    syminfo: { mintick: 0.01, pointvalue: 1, currency: "USDT" },
   });
   assert.deepEqual(r.strategyInputs.map((p) => p.name), ["Max contracts"]);
   assert.ok(r.warnings.some((w) => /1 strategy input\(s\); they are not applied/.test(w)));
@@ -146,6 +147,20 @@ test("XLSX settings: units, combined fill orders, ambiguous ranges", () => {
   assert.ok(warnings.some((w) => /"Slippage" \(a few\)/.test(w)));
   const cash = settingsFromProperties([{ section: "", name: "Order size", value: "1,000 USDT" }]);
   assert.deepEqual(cash.settings.strategy_overrides, { default_qty_value: 1000, default_qty_type: "cash" });
+});
+
+test("XLSX facts of the symbol: a whole number or nothing, never the first digits of another form", () => {
+  const facts = (name: string, value: string) => settingsFromProperties([{ section: "Symbol info", name, value }]);
+  for (const [value, n] of [["0.01", 0.01], ["0.00000001", 1e-8], ["1e-8", 1e-8], ["5", 5], ["1,000", 1000], [".5", 0.5]] as const) {
+    assert.deepEqual(facts("Tick size", value), { settings: { syminfo: { mintick: n } }, warnings: [] }, value);
+  }
+  for (const value of ["1/32", "0.01 / 0.005", "0", "-1", "1 000", "", "Default"]) {
+    assert.deepEqual(facts("Tick size", value), {
+      settings: {}, warnings: [`Could not read the export's "Tick size" (${value}); pass \`syminfo.mintick\` if it matters.`],
+    }, value);
+  }
+  assert.deepEqual(facts("Point value", "50").settings.syminfo, { pointvalue: 50 });
+  assert.deepEqual([facts("Currency", "TWD"), facts("Currency", "Default")], [{ settings: { syminfo: { currency: "TWD" } }, warnings: [] }, { settings: {}, warnings: [] }]);
 });
 
 test("XLSX with date strings, no Properties sheet, and a missing List of trades", async () => {
@@ -187,6 +202,7 @@ test("tickers", () => {
   assert.deepEqual(parseTicker("BINANCE:ETHUSDT.P"), { ticker: "BINANCE:ETHUSDT.P", exchange: "BINANCE", symbol: "ETHUSDT", perpetual: true });
   assert.deepEqual(parseTicker("binance:btcusdt"), { ticker: "BINANCE:BTCUSDT", exchange: "BINANCE", symbol: "BTCUSDT", perpetual: false });
   assert.deepEqual(parseTicker("NASDAQ:AAPL"), { ticker: "NASDAQ:AAPL", exchange: "NASDAQ", symbol: "AAPL", perpetual: false });
+  assert.equal(parseTicker("NSE:M&M").symbol, "M&M");
   assert.equal(parseTicker("ETHUSDT").exchange, null);
   assert.throws(() => parseTicker("BINANCE:"), /not a TradingView ticker/);
 });
@@ -258,9 +274,9 @@ test("result text: tier, checks, counts, mismatches, timezone, versions, methodo
     deviating_pairs: 1,
     mismatches: [{
       kind: "deviating_pair",
-      tradingview: { trade: 1, side: "long", entry_time: "2025-03-31 08:15", entry_price: 1807.82, exit_time: "2025-04-01 08:00", exit_price: 1839.81, qty: 1, pnl: 31.99, signal: "pyramid-add", open_at_range_end: false },
-      pineforge: { trade: 1, side: "long", entry_time: "2025-03-31 08:15", entry_price: 1807.82, exit_time: "2025-04-01 08:00", exit_price: 1821.59, qty: 1, pnl: 13.77, signal: null, open_at_range_end: false },
-      deltas: { entry: 0, exit: 0.0099, pnl: 0.5695, qty: 0, entry_seconds: 0, exit_abs: -18.22, pnl_abs: -18.22 },
+      tradingview: { trade: 1, side: "long", entry_time: "2025-03-31 08:15", entry_price: 2000, exit_time: "2025-04-01 08:00", exit_price: 2051.75, qty: 1, pnl: 51.75, signal: "add", open_at_range_end: false },
+      pineforge: { trade: 1, side: "long", entry_time: "2025-03-31 08:15", entry_price: 2000, exit_time: "2025-04-01 08:00", exit_price: 2031.5, qty: 1, pnl: 31.5, signal: null, open_at_range_end: false },
+      deltas: { entry: 0, exit: 0.0099, pnl: 0.3913, qty: 0, entry_seconds: 0, exit_abs: -20.25, pnl_abs: -20.25 },
       hint: null,
     }],
     timezone: {
@@ -285,8 +301,8 @@ test("result text: tier, checks, counts, mismatches, timezone, versions, methodo
   assert.match(text, /\| position size \| 3 mismatches \| 0 mismatches \| < 6% of the trades \| - \| below strong \|/);
   assert.match(text, /\| distinct entries \| 0 mismatches \| 0 mismatches \| - \| - \| meets excellent \|/);
   assert.match(text, /Matched 5 of 5 TradingView trades; 0 TradingView-only, 0 PineForge-only\./);
-  assert.match(text, /1\. matched, outside the threshold\n {3}TradingView: #1 long 2025-03-31 08:15 @ 1807\.82 -> 2025-04-01 08:00 @ 1839\.81 qty 1 P&L 31\.99 signal pyramid-add/);
-  assert.match(text, /deltas: entry 0\.0000%, exit 0\.9900%, P&L 56\.9500%, qty 0\.0000%, exit price Δ -18\.22, P&L Δ -18\.22/);
+  assert.match(text, /1\. matched, outside the threshold\n {3}TradingView: #1 long 2025-03-31 08:15 @ 2000 -> 2025-04-01 08:00 @ 2051\.75 qty 1 P&L 51\.75 signal add/);
+  assert.match(text, /deltas: entry 0\.0000%, exit 0\.9900%, P&L 39\.1300%, qty 0\.0000%, exit price Δ -20\.25, P&L Δ -20\.25/);
   assert.match(text, /Timezone: Every matched trade sits 8 h later/);
   assert.match(text, /Timezone: read in Asia\/Taipei, 5 trades match instead of 0 under UTC; the tier above uses UTC\./);
   assert.match(text, /Window: first bar 2020-01-01 00:00 UTC, range end 2025-04-01 00:00 UTC, set by tape\./);
@@ -457,9 +473,9 @@ test("the review's 5,000 x 200-cell sheet: a plain error, refused before allocat
   assert.ok(performance.now() - t1 < 2_000);
 });
 
-test("the hosted retention sentence names the 512 KiB offload threshold and the 7 days", () => {
+test("the hosted retention sentence names the 512 KiB offload threshold and the one day", () => {
   assert.match(RETENTION_HOSTED, /larger than 512 KiB/);
-  assert.match(RETENTION_HOSTED, /deleted after 7 days/);
+  assert.match(RETENTION_HOSTED, /deleted after a day at the latest/);
   assert.match(RETENTION_HOSTED, /deleted when grading ends/);
 });
 
