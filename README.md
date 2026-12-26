@@ -175,6 +175,8 @@ claude mcp add pineforge-backtest \
 
 **Honest limits.** Offline; PineScript v6 only; needs Docker; PineForge implements a subset of Pine v6 (see [Coverage tools](#coverage-tools)). A backtest measures a strategy's historical behavior — it is not a prediction of future returns and not investment advice. Naive or approximated backtests routinely overstate profit (unmodeled slippage and commissions, fill-at-close assumptions, look-ahead bias); the value here is a deterministic, parity-validated run so a user can verify a strategy before risking capital.
 
+**In PineForge 2.0.2 two kinds of `request.security()` calls give a wrong value, and no message comes.** One asks for a single function of your script and nothing else, and that function reads a variable which the script changes from bar to bar: write what the function calculates into the call itself. The other stands in one arm of an `if` or a `switch` and reads a variable which only another arm changes: write the call above the block and use its value in the arm. [The converter's public list](https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867) has a script for both, and three more kinds of requests that go wrong.
+
 ## `list_engine_params` — discover knobs
 
 Free, local, zero-I/O catalog of every key accepted by `backtest_pine` /
