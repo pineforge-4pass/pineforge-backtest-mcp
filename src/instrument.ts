@@ -5,12 +5,11 @@
  * (`qty_step`) it cuts an order down to six significant digits, and trades can differ
  * from TradingView's. This module builds the `pineforge-instrument/v1` object;
  * `syminfoFile` is the part of it that the engine reads itself, one flat JSON file
- * (PINEFORGE_SYMINFO). The lot size is the user's own, else TradingView's own reading for that
- * Binance symbol (the embedded table, src/tv-grid.ts), else for a symbol TradingView does not
- * list Binance's LOT_SIZE.stepSize, else for a listing newer than the table TradingView's usual
- * 0.001 (a market the table has no usual lot size for takes Binance's step); the tick size and
- * currencies come from Binance's public exchangeInfo, or from the sidecar file
- * fetch_binance_ohlcv writes next to the CSV.
+ * (PINEFORGE_SYMINFO). The lot size is the user's to give: TradingView's differs from the lot
+ * step of the exchange for most symbols, so Binance's step is not taken for it. The tick size
+ * and currencies come from Binance's public exchangeInfo, or from the sidecar file
+ * fetch_binance_ohlcv writes next to the CSV. The steps in which the user's own prices and
+ * sizes move are measured and told, for the user to pass on, and never applied by themselves.
  *
  * Every number is finite and within 1e-12..1e12 and every string is at most 64
  * printable ASCII characters, or it is dropped (and named in `source.dropped`).
@@ -22,8 +21,9 @@ import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { open, rm, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
+import { createInterface } from "node:readline";
 import { z } from "zod";
-import { tvDefaultLot, tvGrid, tvLotStep, tvNotListed } from "./tv-grid.js";
+import { DEFAULT_PRICE_STEP, priceStep } from "./parity/index.js";
 
 export type BinanceMarket = "spot" | "usdt_perp";
 
@@ -38,10 +38,9 @@ export const NUMBER_KEYS = ["qty_step", "mincontract", "mintick", "pointvalue"] 
 export const STRING_KEYS = ["type", "currency", "basecurrency"] as const;
 
 /**
- * Where the lot size came from: a TradingView reading in the table, Binance's exchangeInfo, TradingView's
- * usual lot size for a listing newer than the table, or the user.
+ * Where the lot size came from: the user, or a CSV's sidecar of an earlier version, which had TradingView's or Binance's.
  */
-export type LotOrigin = "tradingview" | "exchange" | "default" | "user";
+export type LotOrigin = "tradingview" | "exchange" | "user";
 
 export interface InstrumentSource {
   kind: LotOrigin;
@@ -168,73 +167,28 @@ function filterOf(info: BinanceSymbolInfo, type: string): Record<string, unknown
   return found as Record<string, unknown> | undefined;
 }
 
-/**
- * What the embedded table says of a symbol's lot size: TradingView's own reading, else the market's usual lot
- * size (a listing newer than the readings), unless the table says TradingView does not list the symbol. Neither
- * means the exchange's lot step is the only one there is (so also for a table that has no such sections).
- * `reading` is where the readings come from (the tests pass their own).
- */
-export function tvLotFor(
-  market: BinanceMarket,
-  symbol: string,
-  reading: (market: BinanceMarket, symbol: string) => number | undefined = tvLotStep,
-): { reading?: number; usual?: number } {
-  const own = reading(market, symbol);
-  if (own !== undefined) return { reading: own };
-  if (tvNotListed(market, symbol)) return {};
-  const usual = tvDefaultLot(market)?.mincontract;
-  return usual === undefined ? {} : { usual };
-}
+/** Why a Binance symbol has no lot size here. At most 64 characters: the grading core takes no longer reason. */
+export const NO_LOT_REASON = "TradingView's lot size for this symbol was not given";
+/** What a warning then tells the caller to do. */
+export const LOT_HINT =
+  "Pass the lot size as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as `syminfo.mincontract`).";
 
 /**
- * The instrument of one Binance symbol. Lot size (also mincontract): `tvStep`, TradingView's own reading
- * for the symbol, when given, else `usualStep`, TradingView's usual lot size for a listing newer than its
- * readings, when given, else the exchange's LOT_SIZE.stepSize. Tick = PRICE_FILTER.tickSize, point value 1,
- * type crypto, currencies from the exchange record.
+ * What Binance knows of one of its symbols: tick size (PRICE_FILTER.tickSize), currencies, point value 1, type crypto.
+ * No lot size: LOT_SIZE.stepSize is the exchange's own and not what TradingView has for most symbols.
  */
-export function instrumentFromBinance(
-  info: BinanceSymbolInfo,
-  market: BinanceMarket,
-  tvStep?: number,
-  usualStep?: number,
-): Instrument {
-  const symbol = info.symbol.toUpperCase();
-  const tv = cleanNumber(tvStep);
-  const usual = tv === undefined ? cleanNumber(usualStep) : undefined;
-  const step = tv ?? usual ?? binanceNumber(filterOf(info, "LOT_SIZE")?.stepSize);
+export function instrumentFromBinance(info: BinanceSymbolInfo, market: BinanceMarket): Instrument {
+  const out: Instrument = { schema: INSTRUMENT_SCHEMA, resolved: false, reason: NO_LOT_REASON };
   const tick = binanceNumber(filterOf(info, "PRICE_FILTER")?.tickSize);
-  const out: Instrument = {
-    schema: INSTRUMENT_SCHEMA,
-    resolved: step !== undefined,
-    ...(step === undefined ? { reason: reasonText(`Binance ${market} exchangeInfo has no usable LOT_SIZE.stepSize for ${symbol}`) } : {}),
-  };
+  if (tick !== undefined) out.mintick = tick;
+  out.pointvalue = 1;
   const text = { type: "crypto", currency: info.quoteAsset, basecurrency: info.baseAsset };
-  const numbers = { qty_step: step, mincontract: step, mintick: tick, pointvalue: 1 };
-  const dropped = NUMBER_KEYS.filter((k) => numbers[k] === undefined);
-  for (const k of NUMBER_KEYS) if (numbers[k] !== undefined) out[k] = numbers[k];
   for (const k of STRING_KEYS) {
     const v = cleanToken(text[k]);
     if (v !== undefined) out[k] = v;
   }
-  const kind: LotOrigin = tv !== undefined ? "tradingview" : usual !== undefined ? "default" : "exchange";
-  out.source = { kind, market, symbol, ...(dropped.length ? { dropped } : {}) };
+  out.source = { kind: "exchange", market, symbol: info.symbol.toUpperCase(), ...(tick === undefined ? { dropped: ["mintick"] } : {}) };
   return out;
-}
-
-/**
- * The instrument of a Binance symbol the table has and the exchange does not give (unreachable, or no
- * longer listed): TradingView's lot size, point value 1, type crypto; no tick size, no currencies.
- */
-export function instrumentFromTable(market: BinanceMarket, symbol: string, tvStep: number): Instrument {
-  return {
-    schema: INSTRUMENT_SCHEMA,
-    resolved: true,
-    qty_step: tvStep,
-    mincontract: tvStep,
-    pointvalue: 1,
-    type: "crypto",
-    source: { kind: "tradingview", market, symbol: symbol.toUpperCase() },
-  };
 }
 
 /** Where the instrument's lot size came from, if it has one. */
@@ -248,16 +202,27 @@ export function lotOrigin(i: Instrument): LotOrigin | undefined {
 const ORIGIN_TEXT: Record<LotOrigin, string> = {
   tradingview: "TradingView's",
   exchange: "Binance's",
-  default: "TradingView's usual default",
   user: "your syminfo",
 };
 
-/** One line for the result text: what instrument the run has and where its lot size is from. */
-export function describeInstrument(i: Instrument): string {
+/** Where the price step came from: the user, Binance's public exchangeInfo (now, or when the CSV was fetched), or nobody. */
+function tickText(i: Instrument, exported: boolean): string {
+  if (i.mintick === undefined) return `${DEFAULT_PRICE_STEP} (the engine's default)`;
+  const s = i.source;
+  const own = s?.kind === "user" && (!s.base || s.overridden?.includes("mintick"));
+  return `${i.mintick} (${!own ? "from Binance's public list" : exported ? "from your export's Properties" : "your syminfo"})`;
+}
+
+/**
+ * One line for the result: what instrument the run has and where its lot size and price step are from. `exported`: the
+ * user's price step stands in their TradingView export.
+ */
+export function describeInstrument(i: Instrument, exported = false): string {
   const s = i.source?.kind === "user" ? (i.source.base ?? i.source) : i.source;
   const what = s?.symbol ? `${s.symbol} ${s.market === "usdt_perp" ? "USDT-M perpetual" : "spot"}: ` : "";
-  if (!i.resolved) return `${what}no lot size (${i.reason ?? "unknown"}), so order quantity is not floored`;
-  return `${what}lot size ${i.qty_step} (${ORIGIN_TEXT[lotOrigin(i)!]}), tick ${i.mintick ?? "0.01 (the engine's default)"}, point value ${i.pointvalue ?? 1}.`;
+  const lot = i.resolved ? `lot size ${i.qty_step} (${ORIGIN_TEXT[lotOrigin(i)!]}), `
+    : `no lot size (${i.reason ?? "unknown"}), so order quantity is not floored to one but cut down to six significant digits; `;
+  return `${what}${lot}price step ${tickText(i, exported)}, point value ${i.pointvalue ?? 1}.`;
 }
 
 /**
@@ -304,29 +269,17 @@ export function layerUserSyminfo(base: Instrument | undefined, user: UserSyminfo
 
 // ─── Warnings ─────────────────────────────────────────────────────────────
 
-const BACKTEST_HINT =
-  "Pass `symbol` (a Binance symbol) or `syminfo` (qty_step, mintick, ...), or fetch the CSV with " +
-  "fetch_binance_ohlcv, which records the instrument next to it.";
-
 /** The warning for an instrument whose lot grid is unknown (docs: "what unresolved means"). */
-export function unresolvedWarning(label: string, reason: string, detail?: string, hint = BACKTEST_HINT): string {
+export function unresolvedWarning(label: string, reason: string, detail?: string): string {
   return (
     `instrument grid unavailable for ${label} (${reason}${detail ? `: ${detail}` : ""}): order quantity is not floored to a lot size ` +
-    `but cut down to six significant digits, so trades can differ from TradingView's. ${hint}`
+    `but cut down to six significant digits, so trades can differ from TradingView's. ${LOT_HINT}`
   );
 }
 
 /** The provenance warning for a lot size that is the exchange's lot step, not a TradingView reading. */
 export function exchangeLotWarning(label: string): string {
   return `lot size for ${label} is the exchange's lot step, not a TradingView reading: order quantities may differ from TradingView's`;
-}
-
-/** The provenance warning for TradingView's usual lot size, applied to a listing newer than the readings. */
-export function defaultLotWarning(label: string, step: number): string {
-  return (
-    `lot size for ${label} is TradingView's usual default (${String(step)}), not a reading for this symbol ` +
-    "(a listing newer than the readings): order quantities may differ from TradingView's"
-  );
 }
 
 /** Trade quantities that are not multiples of the lot step (tolerance: 1e-6 of one step, or float rounding of the quantity). */
@@ -436,6 +389,7 @@ const KNOWN_REASONS: ReadonlySet<string> = new Set([
   "sidecar ignored",
   "syminfo has no qty_step or mincontract",
   "the sidecar has no usable qty_step",
+  NO_LOT_REASON,
 ]);
 
 /** A sidecar's `reason` is text anyone may have written, and it ends up in text a model reads: fixed text only. */
@@ -459,15 +413,20 @@ function sanitize(raw: Record<string, unknown>): Instrument {
   // As for the user's values: either one is the lot size.
   if (out.qty_step === undefined && out.mincontract !== undefined) out.qty_step = out.mincontract;
   if (out.mincontract === undefined && out.qty_step !== undefined) out.mincontract = out.qty_step;
-  out.resolved = out.qty_step !== undefined;
-  if (!out.resolved) out.reason = sidecarReason(raw.reason);
   const src = (typeof raw.source === "object" && raw.source !== null ? raw.source : {}) as Record<string, unknown>;
+  // An earlier version marked a lot size `default` where it had none for the symbol and took the usual one. Not taken.
+  const guessed = src.kind === "default";
+  if (guessed) {
+    delete out.qty_step;
+    delete out.mincontract;
+  }
+  out.resolved = out.qty_step !== undefined;
+  if (!out.resolved) out.reason = guessed ? NO_LOT_REASON : sidecarReason(raw.reason);
   const market = src.market === "spot" || src.market === "usdt_perp" ? src.market : undefined;
   const symbol = typeof src.symbol === "string" && /^[A-Z0-9_]{2,40}$/.test(src.symbol) ? src.symbol : undefined;
   out.source = {
     kind: src.kind === "tradingview" ? "tradingview"
-      : src.kind === "default" ? "default"
-      : src.kind === "exchange" || src.kind === "binance_exchange_info" ? "exchange"
+      : guessed || src.kind === "exchange" || src.kind === "binance_exchange_info" ? "exchange"
       : "user",
     ...(market ? { market } : {}),
     ...(symbol ? { symbol } : {}),
@@ -552,13 +511,15 @@ export interface InstrumentRequest {
   symbol?: string;
   market?: BinanceMarket;
   syminfo?: UserSyminfo;
-  /** What an unresolved warning tells the caller to pass (default: backtest_pine's arguments). */
-  hint?: string;
+  /** The file whose own price step is told where no tick size is known (default: the CSV of the run). */
+  pricesPath?: string;
 }
 
 export interface Resolution {
   instrument: Instrument;
   warnings: string[];
+  /** The step in which the file's prices move; measured only where no tick size is known. */
+  fileStep?: number;
 }
 
 /** `syminfo: {}` says nothing. */
@@ -570,26 +531,25 @@ export function givenSyminfo(syminfo: UserSyminfo | undefined): UserSyminfo | un
  * The user's values over `base`, then the warnings the result carries. `detail` is what
  * the unresolved warning adds to the short reason in the instrument (the reason is part
  * of the fingerprint, so it is fixed text; error text, which varies, is not). `notes` go in as they are.
+ * Where no tick size is known, the step in which the prices of `pricesPath` move is told, never applied.
  */
-export function settleInstrument(input: {
+export async function settleInstrument(input: {
   base: Instrument | undefined;
   user?: UserSyminfo;
   label: string;
   detail?: string;
   notes?: string[];
-  hint?: string;
-}): Resolution {
+  pricesPath?: string;
+}): Promise<Resolution> {
   const user = givenSyminfo(input.user);
   const instrument = user ? layerUserSyminfo(input.base, user) : input.base!;
   const warnings: string[] = [];
-  if (!instrument.resolved) warnings.push(unresolvedWarning(input.label, instrument.reason ?? "unknown", input.detail, input.hint));
+  if (!instrument.resolved) warnings.push(unresolvedWarning(input.label, instrument.reason ?? "unknown", input.detail));
   warnings.push(...(input.notes ?? []));
-  // A lot size the user gave is theirs, even when it equals the base's (a user who confirms TradingView's usual
-  // 0.001 must be able to silence the warning that says it is only the usual one).
+  // A lot size the user gave is theirs, even when it equals the base's (a user who confirms Binance's step must be
+  // able to silence the warning that says it is only the exchange's).
   const userLot = user !== undefined && (cleanNumber(user.qty_step) !== undefined || cleanNumber(user.mincontract) !== undefined);
-  const origin = userLot ? "user" : lotOrigin(instrument);
-  if (origin === "exchange") warnings.push(exchangeLotWarning(input.label));
-  else if (origin === "default") warnings.push(defaultLotWarning(input.label, instrument.qty_step!));
+  if (!userLot && lotOrigin(instrument) === "exchange") warnings.push(exchangeLotWarning(input.label));
   const dropped = instrument.source?.dropped;
   if (dropped?.length) {
     warnings.push(
@@ -597,29 +557,41 @@ export function settleInstrument(input: {
       `${dropped.join(", ")}; the engine's default applies to them`,
     );
   }
-  if (instrument.resolved && instrument.mintick === undefined) {
+  if (instrument.mintick !== undefined) return { instrument, warnings };
+  const fileStep = input.pricesPath === undefined ? undefined : await csvPriceStep(input.pricesPath);
+  if (fileStep === undefined ? instrument.resolved : fileStep !== DEFAULT_PRICE_STEP) {
+    const reason = input.base?.reason;
+    const why = !instrument.resolved || reason === undefined || reason === NO_LOT_REASON ? ""
+      : ` (${reason}${input.detail ? `: ${input.detail}` : ""})`;
     warnings.push(
-      "the instrument has no mintick, so the engine's default tick of 0.01 applies and rounds every fill to it " +
-      "(a price below 0.01 fills at 0): pass `syminfo.mintick`",
+      `the instrument has no mintick${why}, so the engine's default tick of ${DEFAULT_PRICE_STEP} applies and rounds every fill to it ` +
+      "(a price below 0.01 fills at 0): pass `syminfo.mintick`" +
+      (fileStep === undefined ? "" : `. The prices in the file are multiples of ${fileStep}; if that is the symbol's price step: ` +
+        `\`"syminfo": ${JSON.stringify({ ...user, mintick: fileStep })}\``),
     );
   }
-  return { instrument, warnings };
+  return { instrument, warnings, ...(fileStep === undefined ? {} : { fileStep }) };
+}
+
+/** The step in which the opens, highs, lows and closes of a CSV move (src/parity/price-step.ts). */
+async function csvPriceStep(csvPath: string): Promise<number | undefined> {
+  const step = priceStep();
+  for await (const line of createInterface({ input: createReadStream(csvPath), crlfDelay: Infinity })) {
+    if (/^\d/.test(line)) for (const price of line.split(",", 5).slice(1)) step.add(price.trim());
+  }
+  return step.value();
 }
 
 /**
  * Settle the instrument of one run. The base is the Binance `symbol`, or without one the sidecar
- * next to the CSV; `syminfo` is the user's own values and goes over it. For a symbol the lot size
- * is TradingView's reading from the embedded table (`tv`); for a symbol the table says TradingView
- * does not list, Binance's exchangeInfo (`lookup`), which also gives the tick size and currencies;
- * for one in neither, TradingView's usual lot size of the market (the table's `defaults`), or
- * Binance's where the table has none. Without Binance's record (and no reading) there is no lot
- * size: nothing resolvable is not an error, the result is an unresolved instrument and a warning.
+ * next to the CSV; `syminfo` is the user's own values and goes over it. For a symbol Binance's
+ * exchangeInfo (`lookup`) gives the tick size and currencies, and the lot size is only ever the
+ * user's: without one the result is an unresolved instrument and a warning, never an error.
  */
 export async function resolveInstrument(
   req: InstrumentRequest,
   csvPath: string | undefined,
   lookup: (market: BinanceMarket, symbol: string) => Promise<BinanceSymbolInfo | undefined>,
-  tv: (market: BinanceMarket, symbol: string) => number | undefined = tvLotStep,
   inputPath: string | undefined = csvPath,
 ): Promise<Resolution> {
   const symbol = req.symbol?.trim().toUpperCase();
@@ -651,33 +623,15 @@ export async function resolveInstrument(
 
   if (symbol) {
     label = `Binance ${market} ${symbol}`;
-    const table = tvGrid();
-    if (table.error) notes.push(table.error);
-    const lot: { reading?: number; usual?: number } = table.grid ? tvLotFor(market, symbol, tv) : {};
-    const { reading, usual } = lot;
-    const source: InstrumentSource = { kind: reading !== undefined ? "tradingview" : "exchange", market, symbol, via: "symbol" };
-    let info: BinanceSymbolInfo | undefined;
-    let unavailable: string | undefined;
+    const source: InstrumentSource = { kind: "exchange", market, symbol, via: "symbol" };
     try {
-      info = await lookup(market, symbol);
+      const info = await lookup(market, symbol);
+      base = info ? instrumentFromBinance(info, market) : unresolvedInstrument(`${symbol} is not in Binance ${market} exchangeInfo`);
     } catch (e) {
-      unavailable = reasonText(redactCredentials(e instanceof Error ? e.message : String(e)));
+      base = unresolvedInstrument(`Binance ${market} exchangeInfo unavailable`);
+      detail = reasonText(redactCredentials(e instanceof Error ? e.message : String(e)));
     }
-    const why = unavailable !== undefined ? `Binance ${market} exchangeInfo unavailable` : `${symbol} is not in Binance ${market} exchangeInfo`;
-    if (info) {
-      const found = instrumentFromBinance(info, market, reading, usual);
-      base = { ...found, source: { ...found.source!, via: "symbol" } };
-    } else if (reading !== undefined) {
-      const found = instrumentFromTable(market, symbol, reading);
-      base = { ...found, source: { ...found.source!, via: "symbol" } };
-      notes.push(
-        `${why}${unavailable ? ` (${unavailable})` : ""}: the lot size is TradingView's, from the embedded table, ` +
-        "but the tick size and currencies are not known",
-      );
-    } else {
-      base = unresolvedInstrument(why, source);
-      detail = unavailable;
-    }
+    base.source = { ...base.source, ...source };
   } else {
     // The CSV's own instrument; the user's values, if any, go over it.
     const read = csvPath ? await readSidecar(csvPath, inputPath) : {};
@@ -694,5 +648,5 @@ export async function resolveInstrument(
       base = unresolvedInstrument("no symbol, syminfo or sidecar was given");
     }
   }
-  return settleInstrument({ base, user, label, detail, notes, hint: req.hint });
+  return settleInstrument({ base, user, label, detail, notes, pricesPath: req.pricesPath ?? inputPath });
 }

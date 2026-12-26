@@ -4,12 +4,11 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { compareVersions } from "../../scripts/release-version.mjs";
 import { normalizedVersion, readLock } from "../../scripts/release-contract.mjs";
+import { MADE_PINE, madeBars } from "../fixtures/made.js";
 
-const PINE = resolve("test/fixtures/syminfo/btc-ema-crossover.pine");
-const FEED = resolve("test/fixtures/syminfo/btcusdt-4h-2188.csv");
 const MIN_VOUCH_RELEASE = "1.9.1";
 const LEGACY_SKIP_REASON = "legacy release before 1.9.1: pinned image predates strategy.cpp vouch enforcement";
 const VOUCH_TEST_NAME = "the pinned release image accepts its generated C++ vouch and refuses changed mounted bytes";
@@ -69,8 +68,8 @@ async function runVouchControl(): Promise<void> {
   const pinePath = join(work, "strategy.pine");
   const cppPath = join(work, "strategy.cpp");
   const feedPath = join(work, "ohlcv.csv");
-  writeFileSync(pinePath, readFileSync(PINE));
-  writeFileSync(feedPath, readFileSync(FEED));
+  writeFileSync(pinePath, MADE_PINE);
+  writeFileSync(feedPath, madeBars());
 
   const transpiled = await runDocker([
     "run", "--rm", "--network=none",

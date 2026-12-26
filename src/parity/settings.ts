@@ -1,7 +1,8 @@
 /**
  * The settings of one parity check: the tool's explicit inputs merged with
  * what an XLSX export's Properties sheet states. An explicit input and the
- * export may both state a setting only when they agree.
+ * export may both state a setting only when they agree; of the symbol's own
+ * facts (`syminfo`) the explicit one counts.
  */
 
 import { ParityInputError } from "./errors.js";
@@ -18,6 +19,7 @@ export interface ParityArgs {
   chart_timezone?: string;
   strategy_overrides?: Record<string, Scalar>;
   runtime?: Record<string, Scalar>;
+  syminfo?: Record<string, Scalar>;
 }
 
 export interface ResolvedSettings {
@@ -30,6 +32,8 @@ export interface ResolvedSettings {
   rangeEndMs: number | null;
   strategyOverrides: Record<string, Scalar>;
   runtime: Record<string, Scalar>;
+  /** The caller's facts of the symbol, and under them the export's. */
+  syminfo: Record<string, Scalar>;
   /** Settings taken from the export, for the result text. */
   fromExport: string[];
 }
@@ -139,5 +143,7 @@ export function resolveSettings(
       fromExport.push(`runtime.${k}`);
     }
   }
-  return { symbol, timeframe, chartTimezone, rangeStartMs, rangeEndMs, strategyOverrides, runtime, fromExport };
+  const syminfo: Record<string, Scalar> = { ...(exp.syminfo ?? {}), ...(args.syminfo ?? {}) };
+  for (const k of Object.keys(exp.syminfo ?? {})) if (args.syminfo?.[k] === undefined) fromExport.push(`syminfo.${k}`);
+  return { symbol, timeframe, chartTimezone, rangeStartMs, rangeEndMs, strategyOverrides, runtime, syminfo, fromExport };
 }

@@ -13,7 +13,7 @@ export const RETENTION_LOCAL =
 export const RETENTION_HOSTED =
   "The script and trade list are written to a temporary folder in the sandbox and deleted when grading ends. " +
   "Nothing else is kept, except a result larger than 512 KiB: that is stored under an unguessable link and " +
-  "deleted after 7 days.";
+  "deleted after a day at the latest.";
 
 type Json = Record<string, unknown>;
 
@@ -131,7 +131,8 @@ export function formatParityResult(response: unknown, opts: FormatOptions): stri
   const r = isObj(response) ? response : {};
   const lines: string[] = [];
   if (r.ok !== true) {
-    lines.push(`Parity check failed (${str(r.error) || "error"}): ${str(r.message) || "no message"}`);
+    const what = r.error === "facts_needed" ? "The check asks before it runs" : `Parity check failed (${str(r.error) || "error"})`;
+    lines.push(`${what}: ${str(r.message) || "no message"}`);
     for (const n of opts.notes ?? []) lines.push(n);
     lines.push("", `Methodology: ${METHODOLOGY_URL}`, opts.retention);
     return lines.join("\n");

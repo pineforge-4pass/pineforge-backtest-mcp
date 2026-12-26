@@ -40,7 +40,13 @@ export interface CallOutcome {
   data: Record<string, unknown> | undefined;
 }
 
+/** As an assistant does it: where the tool asks for the lot size and the price step, its own line is passed on. */
 export async function callParity(client: Client, args: Record<string, unknown>): Promise<CallOutcome> {
+  const out = await callOnce(client, args);
+  return out.data?.error === "facts_needed" ? callOnce(client, { ...args, syminfo: out.data.syminfo }) : out;
+}
+
+export async function callOnce(client: Client, args: Record<string, unknown>): Promise<CallOutcome> {
   const r = await client.callTool({ name: TOOL, arguments: args }, undefined, {
     timeout: CALL_TIMEOUT_MS,
   });

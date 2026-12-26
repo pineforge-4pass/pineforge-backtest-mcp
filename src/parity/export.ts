@@ -61,6 +61,8 @@ export interface ExportSettings {
   range_end_wall?: string;
   strategy_overrides?: Record<string, number | string | boolean>;
   runtime?: { bar_magnifier?: boolean };
+  /** What the export says of the symbol itself; a lot size isn't among it. */
+  syminfo?: { mintick?: number; pointvalue?: number; currency?: string };
 }
 
 export interface PropertyRow {
@@ -748,6 +750,7 @@ function onOff(value: string): boolean | null {
 export function settingsFromProperties(rows: PropertyRow[]): { settings: ExportSettings; warnings: string[] } {
   const settings: ExportSettings = {};
   const overrides: Record<string, number | string | boolean> = {};
+  const facts: NonNullable<ExportSettings["syminfo"]> = {};
   const warnings: string[] = [];
   const unread = (row: PropertyRow, input: string) =>
     warnings.push(`Could not read the export's "${row.name}" (${row.value}); pass ${input} if it matters.`);
@@ -821,8 +824,15 @@ export function settingsFromProperties(rows: PropertyRow[]): { settings: ExportS
       const b = onOff(v);
       if (b !== null) settings.runtime = { ...settings.runtime, bar_magnifier: b };
       else unread(row, "`runtime.bar_magnifier`");
+    } else if (k === "ticksize" || k === "pointvalue") {
+      const key = k === "ticksize" ? "mintick" : "pointvalue";
+      // The whole text has to be the number: of a price step like 1/32 the first digits would be another one.
+      const n = /^(\d[\d,]*(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) ? Number(v.replace(/,/g, "")) : 0;
+      if (n > 0) facts[key] = n; else unread(row, `\`syminfo.${key}\``);
+    } else if (k === "currency" && /^[A-Z][A-Z0-9]{2,9}$/.test(v)) {
+      facts.currency = v;
     }
-    // Anything else (chart type, point value, margin, recalculate, ...) is not a tool setting.
+    // Anything else (chart type, margin, recalculate, ...) is not a tool setting.
   }
 
   if (ranges.length === 1) {
@@ -840,5 +850,6 @@ export function settingsFromProperties(rows: PropertyRow[]): { settings: ExportS
   if (rangeStart) settings.range_start_wall = rangeStart;
   if (rangeEnd) settings.range_end_wall = rangeEnd;
   if (Object.keys(overrides).length) settings.strategy_overrides = overrides;
+  if (Object.keys(facts).length) settings.syminfo = facts;
   return { settings, warnings };
 }

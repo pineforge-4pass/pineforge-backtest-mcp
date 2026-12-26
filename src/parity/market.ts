@@ -21,7 +21,7 @@ export interface Ticker {
 
 export function parseTicker(raw: string): Ticker {
   const s = raw.trim().toUpperCase();
-  const m = /^(?:([A-Z0-9_]+):)?([A-Z0-9_!./-]+?)(\.P)?$/.exec(s);
+  const m = /^(?:([A-Z0-9_]+):)?([A-Z0-9_!.&/-]+?)(\.P)?$/.exec(s);
   if (!m || !m[2]) {
     throw new ParityInputError(
       "bad_symbol",

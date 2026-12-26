@@ -10,7 +10,6 @@
   "files": [
     "dist",
     "parity",
-    "src/tv-grid.generated.json",
     "README.md",
     "LICENSE",
     "release-lock.json"

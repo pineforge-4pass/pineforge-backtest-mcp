@@ -202,7 +202,7 @@ export const SAMPLE_PROPERTIES: XCell[][] = [
 /** A full TradingView-style report around a CSV trade list. */
 export function reportXlsx(csv: string, properties: XCell[][] = SAMPLE_PROPERTIES): Buffer {
   return buildXlsx([
-    { name: "Performance", rows: [["", "All", "Long", "Short"], ["Net profit", 79.83, 79.83, 0]] },
+    { name: "Performance", rows: [["", "All", "Long", "Short"], ["Net profit", 156.75, 156.75, 0]] },
     { name: "Trades analysis", rows: [["", "All"], ["Total trades", 5]] },
     { name: "Risk performance ratios", rows: [["", "All"], ["Sharpe ratio", 0]] },
     tradesSheetFromCsv(csv),

@@ -27,10 +27,12 @@ import {
   declaresMagnifier,
   magnifiesChart,
   exportSpan,
+  factsQuestion,
   magnifierNotRun,
   magnifierWindow,
   formatParityResult,
   formatWall,
+  lotOfList,
   parseTicker,
   readTradingViewExport,
   resolveSettings,
@@ -254,42 +256,33 @@ async function findBars(
   };
 }
 
-const PARITY_HINT =
-  "Pass `syminfo` (qty_step, mintick, ...) or, for a Binance chart, `symbol` as BINANCE:<SYMBOL> or BINANCE:<SYMBOL>.P " +
-  "(or bars fetched by fetch_binance_ohlcv, which records the instrument next to them).";
-
 /**
- * The instrument the grading core runs on: the Binance symbol the TradingView ticker names (spot,
- * or `.P` USD-M), resolved as backtest_pine does (the user's `syminfo`, else the lot size by the
- * three tiers of resolveInstrument: TradingView's reading in the embedded table, Binance's step for
- * a symbol TradingView does not list, TradingView's usual 0.001 for a listing newer than the table);
- * without a ticker, the sidecar of the user's own bars file. Any other exchange has no source here:
- * unresolved, unless `syminfo` gives the grid.
+ * The instrument the grading core runs on: the Binance symbol the TradingView ticker names (spot, or `.P` USD-M),
+ * resolved as backtest_pine does (Binance's tick size and currencies, the lot size only from the user); without a
+ * ticker, the sidecar of the user's own bars file. The user's `syminfo`, and what their XLSX export states of the
+ * symbol, go over each of them. Any other exchange has no source here: unresolved, unless `syminfo` gives the grid.
  */
 export async function parityInstrument(
   args: ParityToolArgs,
   symbol: string | null,
-  origin: string | undefined,
+  bars: Pick<Bars, "path" | "origin" | "snapshot">,
   deps: ParityDeps,
-  snapshot?: string,
 ): Promise<Resolution | undefined> {
   if (!deps.resolveInstrument) return undefined;
+  const asked = { syminfo: args.syminfo, pricesPath: bars.path };
   if (symbol) {
     const t = parseTicker(symbol);
     if (t.exchange === "BINANCE") {
-      return deps.resolveInstrument(
-        { symbol: t.symbol, market: t.perpetual ? "usdt_perp" : "spot", syminfo: args.syminfo, hint: PARITY_HINT },
-        undefined,
-      );
+      return deps.resolveInstrument({ symbol: t.symbol, market: t.perpetual ? "usdt_perp" : "spot", ...asked }, undefined);
     }
     return settleInstrument({
       base: unresolvedInstrument(`no instrument source for ${t.exchange ?? "a ticker without an exchange"}`),
       user: args.syminfo,
       label: t.ticker,
-      hint: PARITY_HINT,
+      pricesPath: bars.path,
     });
   }
-  return deps.resolveInstrument({ syminfo: args.syminfo, hint: PARITY_HINT }, origin, snapshot);
+  return deps.resolveInstrument(asked, bars.origin, bars.snapshot);
 }
 
 /**
@@ -347,6 +340,7 @@ export async function checkParity(
       chart_timezone: args.chart_timezone,
       strategy_overrides: args.strategy_overrides,
       runtime: args.runtime as Record<string, Scalar> | undefined,
+      syminfo: args.syminfo as Record<string, Scalar> | undefined,
     },
     exp.settings,
     { symbolRequired: !barsGiven },
@@ -392,8 +386,13 @@ export async function checkParity(
       return { path, source: `Binance ${market === "spot" ? "spot" : "USDT-M perpetual"} ${t.symbol} 1m klines ` +
         `(${fine.bars} bars, fetched from the public API)` };
     };
+    const instrument = await parityInstrument({ ...args, syminfo: s.syminfo }, s.symbol, bars, deps);
+    if (instrument) {
+      const seen = { qty_step: lotOfList(exp.csv), mintick: instrument.fileStep };
+      const question = factsQuestion(instrument.instrument, seen, args.syminfo);
+      if (question) throw new ParityInputError("facts_needed", question.message, { syminfo: question.syminfo });
+    }
     if (chart && mayMagnify && declaresMagnifier(args.pine)) magnifier = await fetchMinutes(chart);
-    const instrument = await parityInstrument(args, s.symbol, bars.origin, deps, bars.snapshot);
     const request: Record<string, unknown> = {
       pine: args.pine,
       tradingview_trades_csv: exp.csv,
@@ -417,7 +416,7 @@ export async function checkParity(
       response = await runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier.path });
     }
     notes.push(`Bars: ${bars.source}.`);
-    if (instrument) notes.push(`Instrument: ${describeInstrument(instrument.instrument)}`);
+    if (instrument) notes.push(`Instrument: ${describeInstrument(instrument.instrument, s.fromExport.includes("syminfo.mintick"))}`);
     if (magnifier) notes.push(`Magnifier bars: ${magnifier.source}.`);
     if (s.rangeEndMs === null) {
       notes.push(`Range end: not given, so the export's last row (${span.lastRow} ${s.chartTimezone}) ends the run.`);
@@ -456,7 +455,7 @@ export async function parityToolResult(runner: EngineRunner, args: ParityToolArg
     response = await checkParity(runner, args, deps, notes);
   } catch (e) {
     response = e instanceof ParityInputError
-      ? { ok: false, error: e.kind, message: e.message }
+      ? { ok: false, error: e.kind, message: e.message, ...e.more }
       : { ok: false, error: "internal", message: e instanceof Error ? e.message : String(e) };
   }
   const text = formatParityResult(response, { retention: RETENTION_LOCAL, notes });

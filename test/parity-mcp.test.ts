@@ -35,7 +35,8 @@ const runner = {
 let client: Client;
 let outside: string;   // a folder outside cwd
 let inside: string;    // a folder inside cwd
-const base = { pine: PINE, tradingview_trades: CSV, timeframe: "15", range_start: "2025-03-31T00:00:00Z", chart_timezone: "Asia/Taipei" };
+const syminfo = { qty_step: 1, mintick: 1 };
+const base = { pine: PINE, tradingview_trades: CSV, timeframe: "15", range_start: "2025-03-31T00:00:00Z", chart_timezone: "Asia/Taipei", syminfo };
 
 before(async () => {
   assert.notEqual(process.env.PINEFORGE_ALLOW_ANYWHERE, "1", "these cases need the cwd scope");
@@ -73,6 +74,16 @@ test("a bars path inside cwd is used", async () => {
   const r = await parity({ ...base, ohlcv_csv_path: join(inside, "bars.csv") });
   assert.equal(r.isError, false, r.text);
   assert.equal(calls.length, n + 1);
+});
+
+test("the question for the lot size comes with the argument that answers it, and the tool takes it back as it is", async () => {
+  const n = calls.length;
+  const asked = await parity({ ...base, syminfo: undefined, ohlcv_csv_path: join(inside, "bars.csv") });
+  assert.deepEqual([asked.isError, asked.data.ok, asked.data.error, calls.length], [true, false, "facts_needed", n]);
+  const answered = await parity({ ...base, syminfo: asked.data.syminfo, ohlcv_csv_path: join(inside, "bars.csv") });
+  assert.equal(answered.isError, false, answered.text);
+  const { qty_step, mintick } = calls[n]!.request.instrument as Record<string, unknown>;
+  assert.deepEqual({ qty_step, mintick }, asked.data.syminfo);
 });
 
 test("bars paths that leave cwd are refused: absolute, absolute with '..', relative '..', symlinked file and folder", async () => {
@@ -133,12 +144,12 @@ test("XLSX Properties range in a DST fold: entry inside it is not 'before the ra
   const props = SAMPLE_PROPERTIES.map((row) => (row[0] === "Trading range" ? ["Trading range", "2025-10-26 02:15 — 2025-10-26 02:45"] : row));
   const xlsx = reportXlsx(tape, props).toString("base64");
   const n = calls.length;
-  const r = await parity({ pine: PINE, tradingview_trades: xlsx, chart_timezone: "Europe/Berlin", ohlcv_csv_path: join(inside, "bars.csv") });
+  const r = await parity({ pine: PINE, tradingview_trades: xlsx, chart_timezone: "Europe/Berlin", syminfo, ohlcv_csv_path: join(inside, "bars.csv") });
   assert.equal(r.isError, false, r.text);
   const req = calls[n]!.request;
   assert.equal(req.range_start_ms, 1761437700000); // 00:15Z, Python's fold=0 reading
   assert.equal(req.range_end_ms, 1761439500000);
-  const same = await parity({ pine: PINE, tradingview_trades: xlsx, chart_timezone: "Europe/Berlin", range_start: "2025-10-26T00:15:00Z", ohlcv_csv_path: join(inside, "bars.csv") });
+  const same = await parity({ pine: PINE, tradingview_trades: xlsx, chart_timezone: "Europe/Berlin", range_start: "2025-10-26T00:15:00Z", syminfo, ohlcv_csv_path: join(inside, "bars.csv") });
   assert.equal(same.isError, false, same.text);
 });
 
