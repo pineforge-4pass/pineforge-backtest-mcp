@@ -1,0 +1,42 @@
+name: Registry status of the old name
+run-name: Mark the old name in the MCP Registry as ${{ inputs.status }}
+
+# Started by hand, once for each change. All versions of the name that this server had until 0.9.18 are marked as deprecated,
+# with the name of today, or made active again: that is the way back. The login is this repository's own.
+on:
+  workflow_dispatch:
+    inputs:
+      status:
+        type: choice
+        options: [deprecated, active]
+        default: deprecated
+        description: What the registry shows for the old name
+
+permissions: {}
+concurrency:
+  group: registry-status
+  cancel-in-progress: false
+
+jobs:
+  status:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install mcp-publisher
+        run: |
+          curl -fL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar xz mcp-publisher
+      - name: Login (GitHub OIDC), mark, read back
+        env:
+          STATUS: ${{ inputs.status }}
+        run: |
+          ./mcp-publisher login github-oidc
+          node scripts/registry-status.mjs "$STATUS"
