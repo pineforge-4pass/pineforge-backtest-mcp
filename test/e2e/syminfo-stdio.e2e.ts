@@ -296,3 +296,26 @@ test("a report too large to return inline still carries the instrument and the w
     await small.close();
   }
 });
+
+test("700,000 bars: the equity curve goes into the file that the call names, and without one the result says that it is left out", async () => {
+  const bars = 700_000, price = (i: number) => (100 + 10 * Math.sin(i / 700)).toFixed(2);
+  const rows = Array.from({ length: bars }, (_, i) => `${FIRST_MS + i * 60_000},${price(i)},115,85,${price(i + 1)},1`);
+  const ask = {
+    source: '//@version=6\nstrategy("Long run", default_qty_type=strategy.fixed, default_qty_value=1)\n' +
+      'if bar_index % 10000 == 100\n    strategy.entry("L", strategy.long)\nif bar_index % 10000 == 5100\n    strategy.close("L")\n',
+    ohlcv_csv_path: map(file("made-1m.csv", `timestamp,open,high,low,close,volume\n${rows.join("\n")}\n`)), syminfo: INSTRUMENT,
+  };
+  const plain = await tool("backtest_pine", ask);
+  assert.deepEqual([plain.summary.bars_processed, plain.trades.length, plain.equity_curve, plain.equity_curve_left_out.count], [bars, 70, undefined, bars]);
+  assert.match(plain.warnings[0], /^The equity curve of 700,000 points \(\d+ MB\) is left out; /);
+
+  const path = join(WORKDIR, "long.json");
+  const named = await tool("backtest_pine", { ...ask, report_path: map(path) });
+  assert.equal(named.warnings, undefined);
+  assert.match(named.report_path, /long\.json$/);
+  assert.deepEqual([named.summary, named.metrics, named.trades], [plain.summary, plain.metrics, plain.trades]);
+  const whole = JSON.parse(readFileSync(path, "utf8"));
+  assert.deepEqual([whole.instrument, whole.summary, whole.trades], [plain.instrument, plain.summary, plain.trades]);
+  assert.equal(whole.equity_curve.length, bars);
+  assert.deepEqual(Object.keys(whole.equity_curve.at(-1)).sort(), ["equity", "open_profit", "time_ms"]);
+});
