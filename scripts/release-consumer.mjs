@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { api, gh, readLock, validateReady, verifyArtifacts, downloadManifest, verifyManifest } from "./release-contract.mjs";
-import { compareVersions, nextVersion } from "./release-version.mjs";
+import { compareVersions, nextVersion, parseVersion } from "./release-version.mjs";
 import { chooseArtifact } from "./release-artifacts.mjs";
 import { verifyEvidence } from "./release-evidence.mjs";
-import { RECEIPT_POLICY, checkEvidence, servedIdentity, writeReceipt } from "./release-receipt.mjs";
+import { RECEIPT_POLICY, checkEvidence, servedIdentity, writeReceipt as sendReceipt } from "./release-receipt.mjs";
 import { parityFiles, prepareParityUpdate, installParityUpdate } from "./release-parity.mjs";
 
 export const ALLOWED = ["VERSION", "package.json", "package-lock.json", "server.json", "release-lock.json", "release-manifest.json"];
@@ -59,6 +59,31 @@ export function decision(current, incoming, desired = []) {
 function lockAt(ref) { return JSON.parse(git("show", `${ref}:release-lock.json`)); }
 const bytesAt = (ref, path) => execFileSync("git", ["show", `${ref}:${path}`]);
 const releaseBranch = (lock) => `${PREFIX}${lock.prerelease ? "next" : "stable"}/${lock.release_version}-${lock.manifest.sha256.slice(0, 12)}`;
+/** The branch of a further server version on a release that main has already. */
+const againBranch = (lock, next) => `${releaseBranch(lock)}-r${next}`;
+const mainVersion = () => git("show", "origin/main:VERSION");
+const versionAfter = (lock) => nextVersion(mainVersion(), lock.release_version, git("tag", "-l", "v*").split("\n"));
+/** After a publication that succeeded, a further server version on the same release comes only by this file on main: the
+ * version it follows (`after`) and why (`reason`). Without it, or with another version in it than main's, there is none. */
+export const NEXT_FILE = "next-server-version.json";
+export function readNext(text) {
+  const { after, reason, ...rest } = JSON.parse(text);
+  assert.deepEqual(rest, {}, `unexpected field in ${NEXT_FILE}`);
+  parseVersion(after);
+  // Plain words on one line: they go into the request's text, beside the marker that this script reads there.
+  assert.match(reason ?? "", /^[^<>\n]{20,300}$/, `${NEXT_FILE} needs a reason in one sentence`);
+  return { after, reason };
+}
+const namedNext = () => git("ls-tree", "--name-only", "origin/main", NEXT_FILE) ? readNext(git("show", `origin/main:${NEXT_FILE}`)) : null;
+/** Whether the hub has this release as verified by the version that the named one follows. It takes nothing less for it then. */
+function verifiedBefore(lock) {
+  const named = namedNext(), tag = `v${named?.after}`;
+  return named !== null && git("tag", "-l", tag) !== "" && lockAt(tag).event_id === lock.event_id &&
+    preserveVerifiedReport(git("rev-list", "-n", "1", tag));
+}
+function writeReceipt(lock, evidence) {
+  if (evidence.state === "verified" || !verifiedBefore(lock)) sendReceipt(lock, evidence);
+}
 function identicalRelease(ref) {
   for (const path of ["release-lock.json", "release-manifest.json"]) {
     assert.deepEqual(ref ? bytesAt(ref, path) : readFileSync(path), bytesAt("origin/main", path), `${path} must remain byte-identical to main`);
@@ -244,32 +269,48 @@ export async function receive() {
   const rerelease = d === "duplicate" && current.release_version === incoming.release_version && current.event_id === incoming.event_id &&
     !desired.some((p) => p.event_id === incoming.event_id) && await failedPublication(current);
   if (d !== "new" && !rerelease) { console.log(`Release delivery: ${d}; the trusted coordinator reports progress`); return; }
-  const next = nextVersion(git("show", "origin/main:VERSION"), incoming.release_version, git("tag", "-l", "v*").split("\n"));
-  const bot = identity();
-  const branch = `${releaseBranch(incoming)}${rerelease ? `-r${next}` : ""}`;
-  // Replays never reset an existing branch or overwrite a maintainer's edits.
-  assert.equal(git("ls-remote", "--heads", "origin", `refs/heads/${branch}`), "", "existing branch without open PR requires repair; history preserved");
-  git("checkout", "-b", branch, "origin/main");
-  installParityUpdate(parityUpdate);
-  writeFileSync("VERSION", `${next}\n`);
-  write("release-lock.json", incoming);
-  writeFileSync("release-manifest.json", manifest);
-  execFileSync("node", ["scripts/sync-version.mjs"], { stdio: "inherit" });
-  if (rerelease) identicalRelease();
-  const allowed = [...allowedFiles(incoming), ...droppedFiles(current, incoming)];
-  git("add", ...allowed);
-  for (const f of git("diff", "--cached", "--name-only").split("\n")) assert.ok(allowed.includes(f), `unexpected staged release file ${f}`);
-  git("commit", "-m", `chore(release): ${next} on PineForge ${incoming.release_version}`);
-  git("push", "origin", `HEAD:refs/heads/${branch}`);
-  const body = `Consume PineForge ${incoming.release_version} with immutable image, package and facts identities.\n\n` +
-    `The required release/ready check tests the packed npm entry point and both image architectures before merge.\n\n` +
-    `<!-- pineforge-release ${JSON.stringify({ event_id: incoming.event_id, release_version: incoming.release_version, base: "main", delivery_run: Number(process.env.GITHUB_RUN_ID), bot })} -->\n`;
-  const p = mutate("POST", `repos/${REPO}/pulls`, { title: `chore(release): PineForge ${incoming.release_version}`, body, head: branch, base: "main" });
-  console.log(`Release PR #${p.number} opened; the trusted coordinator reports progress`);
+  const next = versionAfter(incoming);
+  openRequest(incoming, manifest, { next, branch: rerelease ? againBranch(incoming, next) : releaseBranch(incoming), identical: rerelease,
+    allowed: [...allowedFiles(incoming), ...droppedFiles(current, incoming)], install: () => installParityUpdate(parityUpdate) });
   for (const old of prs) if (compareVersions(marker(old.body).release_version, incoming.release_version) < 0) {
     // Closing the obsolete PR invalidates its promotion eligibility; its branch stays.
     mutate("PATCH", `repos/${REPO}/pulls/${old.number}`, { state: "closed" });
   }
+}
+function openRequest(lock, manifest, { next, branch, identical, allowed, install = () => {},
+  title = `chore(release): PineForge ${lock.release_version}`,
+  text = `Consume PineForge ${lock.release_version} with immutable image, package and facts identities.` }) {
+  const bot = identity();
+  // Replays never reset an existing branch or overwrite a maintainer's edits.
+  assert.equal(git("ls-remote", "--heads", "origin", `refs/heads/${branch}`), "", "existing branch without open PR requires repair; history preserved");
+  git("checkout", "-b", branch, "origin/main");
+  install();
+  writeFileSync("VERSION", `${next}\n`);
+  write("release-lock.json", lock);
+  writeFileSync("release-manifest.json", manifest);
+  execFileSync("node", ["scripts/sync-version.mjs"], { stdio: "inherit" });
+  if (identical) identicalRelease();
+  git("add", ...allowed);
+  for (const f of git("diff", "--cached", "--name-only").split("\n")) assert.ok(allowed.includes(f), `unexpected staged release file ${f}`);
+  git("commit", "-m", `chore(release): ${next} on PineForge ${lock.release_version}`);
+  git("push", "origin", `HEAD:refs/heads/${branch}`);
+  const body = `${text}\n\n` +
+    `The required release/ready check tests the packed npm entry point and both image architectures before merge.\n\n` +
+    `<!-- pineforge-release ${JSON.stringify({ event_id: lock.event_id, release_version: lock.release_version, base: "main", delivery_run: Number(process.env.GITHUB_RUN_ID), bot })} -->\n`;
+  const p = mutate("POST", `repos/${REPO}/pulls`, { title, body, head: branch, base: "main" });
+  console.log(`Release PR #${p.number} opened; the trusted coordinator reports progress`);
+}
+/** Opens the request of the version that NEXT_FILE names, where it follows `version`, whose publication has ended. Once:
+ * a request that somebody closed stays closed, for its branch is there. */
+function openNamed(lock, version) {
+  const named = namedNext();
+  if (named?.after !== version) return false;
+  const next = versionAfter(lock), branch = againBranch(lock, next);
+  if (git("ls-remote", "--heads", "origin", `refs/heads/${branch}`)) return false;
+  openRequest(lock, bytesAt("origin/main", "release-manifest.json"), { next, branch, identical: true, allowed: allowedFiles(lock),
+    title: `chore(release): ${next} on PineForge ${lock.release_version}`,
+    text: `A further version of the server on PineForge ${lock.release_version}, whose image, packages and facts stay the same. The reason: ${named.reason}` });
+  return true;
 }
 export function latestGate(p) {
   const inventory = [pages(`repos/${REPO}/actions/workflows/test.yml/runs?event=pull_request&head_sha=${p.head.sha}&per_page=100`)].flat();
@@ -411,11 +452,11 @@ export async function advance() {
     assert.equal(marker(p.body).bot, process.env.RELEASE_BOT_LOGIN, "re-release marker bot must be the release bot");
     // The open PR itself is allowed; no second candidate for this event is.
     assert.equal(prs.filter((q) => marker(q.body).event_id === lock.event_id).length, 1);
-    const next = nextVersion(git("show", "origin/main:VERSION"), lock.release_version, git("tag", "-l", "v*").split("\n"));
-    assert.equal(p.head.ref, `${releaseBranch(lock)}-r${next}`);
+    const next = versionAfter(lock);
+    assert.equal(p.head.ref, againBranch(lock, next));
     assert.equal(git("show", `${p.head.sha}:VERSION`), next);
     identicalRelease(p.head.sha);
-    assert.ok(await failedPublication(current), "current publication no longer permits re-release");
+    assert.ok(await failedPublication(current) || namedNext()?.after === mainVersion(), "current publication no longer permits re-release");
   } else assert.ok(compareVersions(lock.release_version, current.release_version) > 0, "desired release is no longer newer");
   const main = api(`repos/${REPO}/git/ref/heads/main`).object.sha;
   const gate = latestGate(p);
@@ -457,7 +498,7 @@ async function tagLanded() {
   assert.equal(lockAt(source).event_id, lock.event_id);
   assert.equal(git("show", `${source}:VERSION`), version);
   assert.deepEqual(safePR(pr, { landed: true }), lock);
-  if (preserveVerifiedReport(source)) return;
+  if (preserveVerifiedReport(source)) { openNamed(lock, version); return; }
   const gate = latestGate(pr);
   assert.ok(gate, "merged candidate lacks its original successful PR CI/E2E");
   const evidence = candidateEvidence(pr, lock, gate, source);
@@ -468,7 +509,7 @@ async function tagLanded() {
     const action = publicationAction(runs);
     const latest = runs.sort((a, b) => b.id - a.id)[0];
     if (action === "report") { ensureFinalReport(latest, tag); return; }
-    if (action === "failed") { writeReceipt(lock, { state: "failed" }); return; }
+    if (action === "failed") { if (!openNamed(lock, version)) writeReceipt(lock, { state: "failed" }); return; }
     if (action === "dispatch") gh("workflow", "run", "publish.yml", "--repo", REPO, "--ref", tag, "--field", "action=publish");
     writeReceipt(lock, { state: "deploying", ...evidence });
     return;

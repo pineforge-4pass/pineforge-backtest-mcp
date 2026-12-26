@@ -199,6 +199,20 @@ image-build jobs after publishing fixed versions: a newly built image may differ
 and the fixed-version guard correctly refuses to replace it. A source fix uses a
 tested patch release. A fully successful publication is not published again.
 
+A further server version on the same PineForge release comes only by a named
+reason. `next-server-version.json` on `main` says which version it follows
+(`after`) and why (`reason`, one sentence of plain words). Once `main` has that
+version and its publication is verified, or has failed, the coordinator opens the
+bot's request for the next version and puts the reason into its text. The lock, the
+manifest and the parity files stay byte-identical, and it goes through the same
+checks, merge and publication as every version. Without the file, or while `main`
+has another version than the one it names, nothing is opened, and a request that
+somebody closed is not opened again while its branch exists. The file may stay on
+`main` behind its use: it does nothing any more. The hub has the release
+as verified by then and takes nothing less for it, so it gets the final `verified`
+receipt alone. It also refuses to deliver a release again to a consumer that has
+verified it, so this way needs no redelivery.
+
 Promotion failure/cancellation schedules restoration from the recorded snapshot.
 A manual restoration uses `publish.yml`, action `restore`, and the original
 `receipt_run_id`. It accepts artifacts only from this repository's publisher,

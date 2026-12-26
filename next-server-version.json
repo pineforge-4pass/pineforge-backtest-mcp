@@ -1,0 +1,4 @@
+{
+  "after": "0.9.51",
+  "reason": "The server no longer holds a table of lot sizes: whoever calls it states the symbol's lot size, and the result says where it came from."
+}

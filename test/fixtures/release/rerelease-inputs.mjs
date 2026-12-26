@@ -119,6 +119,7 @@ export function rereleaseState(root) {
     gitResult(s, ["show", `${ref}:release-manifest.json`], manifest);
     gitResult(s, ["show", `${ref}:VERSION`], ref === candidate || ref === newMerge ? "0.9.42\n" : "0.9.41\n");
   }
+  gitResult(s, ["ls-tree", "--name-only", "origin/main", "next-server-version.json"]); // main has no such file
   gitResult(s, ["fetch", "origin", "main", "--tags"]);
   gitResult(s, ["fetch", "origin", oldPR.head.sha]);
   gitResult(s, ["rev-parse", "FETCH_HEAD"], oldPR.head.sha);

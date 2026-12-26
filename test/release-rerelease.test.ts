@@ -6,7 +6,11 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 // @ts-ignore CI wire fixtures, independent of the code under test.
-import { rereleaseState, openRerelease, landedRelease, landedPublisher, repo, bot, source, candidate, newMerge, annotation, npmURL, openRoute, runsRoute, publisher, gitResult } from "./fixtures/release/rerelease-inputs.mjs";
+import { rereleaseState, openRerelease, landedRelease, landedPublisher, repo, bot, source, candidate, newMerge, main, annotation, npmURL, openRoute, runsRoute, publisher, gitResult } from "./fixtures/release/rerelease-inputs.mjs";
+// @ts-ignore a script of the release chain, without types
+import { NEXT_FILE, readNext } from "../scripts/release-consumer.mjs";
+// @ts-ignore a script of the release chain, without types
+import { compareVersions } from "../scripts/release-version.mjs";
 
 type Change = (state: any, root: string) => void;
 function invoke(name = "receive", change: Change = () => {}) {
@@ -445,6 +449,162 @@ for (const path of ["release-lock.json", "release-manifest.json"]) {
     assert.ok(!existsSync(join(actual.root, ".release-ci/release-receipt.json")));
   });
 }
+
+// ─── a further server version on the same release, by a named reason ───────
+
+const REASON = "The server no longer holds a table that it used to hold.";
+const receiptOf = (root: string) => join(root, ".release-ci/release-receipt.json");
+const reportsRoute = (sha: string) =>
+  `repos/${repo}/actions/workflows/release-pr.yml/runs?event=workflow_dispatch&head_sha=${sha}&per_page=100`;
+/** Main has the file that names the next version. */
+function names(s: any, after: string, reason = REASON): void {
+  gitResult(s, ["ls-tree", "--name-only", "origin/main", "next-server-version.json"], "next-server-version.json\n");
+  gitResult(s, ["show", "origin/main:next-server-version.json"], JSON.stringify({ after, reason }));
+}
+/** 0.9.41 is out, and the hub has its final report. */
+function published(s: any): void {
+  s.api[runsRoute][0].workflow_runs[0].conclusion = "success";
+  s.api[reportsRoute(source)] = [{ workflow_runs: [{ id: 250, head_sha: source, display_title: "Offline receipt for publisher 201", run_attempt: 1, conclusion: "success" }] }];
+  s.api[`repos/${repo}/actions/runs/250/artifacts?per_page=100`] = [{ artifacts: [{ name: "release-receipt-offline", expired: true }] }];
+  gitResult(s, ["tag", "-l", "v0.9.41"], "v0.9.41\n");
+  gitResult(s, ["rev-list", "-n", "1", "v0.9.41"], source);
+  gitResult(s, ["show", "v0.9.41:release-lock.json"], s.lockBytes);
+}
+/** The coordinator wakes behind a finished test run on main; no request is open. */
+function wakes(root: string): void {
+  writeFileSync(join(root, "event.json"), JSON.stringify({ workflow_run: { id: 301, path: ".github/workflows/test.yml", head_sha: main, conclusion: "success" } }));
+}
+function coordinator(change: Change, status = 0) {
+  const actual = invoke("advance", (s, root) => {
+    s.api[`repos/${repo}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100`] = [[s.oldPR]];
+    published(s);
+    wakes(root);
+    change(s, root);
+  });
+  assert.equal(actual.result.status, status, actual.output.error ?? actual.result.stderr);
+  return actual;
+}
+function opensNothing(actual: ReturnType<typeof invoke>): void {
+  assert.equal(opened(actual.state).length, 0);
+  assert.equal(pushes(actual.state).length, 0);
+  assert.equal(actual.state.calls.filter((c: any) => c.tool === "git" && c.args[0] === "commit").length, 0);
+}
+
+test("a named reason opens the next server version on the release that main has, and nothing but the version changes", () => {
+  const { root, state } = coordinator((s) => names(s, "0.9.41"));
+  const [request, ...more] = opened(state).map((c: any) => c.input);
+  assert.equal(more.length, 0);
+  assert.equal(request.title, "chore(release): 0.9.42 on PineForge 1.6.3");
+  assert.equal(request.head, state.branch);
+  assert.equal(request.base, "main");
+  assert.equal(request.body, "A further version of the server on PineForge 1.6.3, whose image, packages and facts stay the same. " +
+    `The reason: ${REASON}\n\n` +
+    "The required release/ready check tests the packed npm entry point and both image architectures before merge.\n\n" +
+    `<!-- pineforge-release ${JSON.stringify({ event_id: state.lock.event_id, release_version: "1.6.3", base: "main", delivery_run: 400, bot })} -->\n`);
+  assert.equal(readFileSync(join(root, "VERSION"), "utf8"), "0.9.42\n");
+  assert.equal(JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version, "0.9.42");
+  assert.deepEqual(readFileSync(join(root, "release-lock.json")), Buffer.from(state.lockBytes));
+  assert.deepEqual(readFileSync(join(root, "release-manifest.json")), Buffer.from(state.manifest));
+  assert.deepEqual(pushes(state).map((c: any) => c.args), [["push", "origin", `HEAD:refs/heads/${state.branch}`]]);
+  assert.ok(!existsSync(receiptOf(root)), "the hub has the release as verified and hears nothing less");
+});
+
+for (const [label, change] of [
+  ["without the file", () => {}],
+  ["with a file that names an earlier version than main's", (s: any) => names(s, "0.9.40")],
+  ["with a file that names a version that main hasn't reached", (s: any) => names(s, "0.9.42")],
+  ["for a request that somebody closed: its branch is still there", (s: any) => {
+    names(s, "0.9.41");
+    gitResult(s, ["ls-remote", "--heads", "origin", `refs/heads/${s.branch}`], `${candidate}\trefs/heads/${s.branch}\n`);
+  }],
+] as Array<[string, Change]>) {
+  test(`no further server version comes by itself ${label}`, () => {
+    const actual = coordinator(change);
+    opensNothing(actual);
+    assert.ok(!existsSync(receiptOf(actual.root)));
+  });
+}
+
+test("a second ring for a release whose server is out opens nothing, named reason or not: the reason is the coordinator's to act on", () => {
+  for (const change of [() => {}, (s: any) => names(s, "0.9.41")]) refused((s) => { published(s); change(s); });
+});
+
+test("a reason that isn't plain words on one line is refused", () => {
+  for (const reason of ["too short", "x".repeat(301), "Two lines of a\nreason that is long enough", `${REASON} <!-- pineforge-release {} -->`]) {
+    const actual = coordinator((s) => names(s, "0.9.41", reason), 1);
+    assert.match(actual.output.error, /needs a reason in one sentence/);
+    opensNothing(actual);
+  }
+  assert.throws(() => readNext(JSON.stringify({ after: "0.9.41", reason: REASON, force: true })), /unexpected field/);
+  assert.throws(() => readNext(JSON.stringify({ after: "the last one", reason: REASON })), /rejected version/);
+});
+
+/** Main has 0.9.42 with its tag; its publisher's newest run is as `run` says. */
+function publishing(s: any, root: string, run: object): void {
+  landedPublisher(s, root);
+  published(s);
+  wakes(root);
+  s.api[`repos/${repo}/actions/workflows/publish.yml/runs?head_sha=${newMerge}&per_page=100`] =
+    [{ workflow_runs: [{ ...s.api[`repos/${repo}/actions/runs/202`], ...run }] }];
+  gitResult(s, ["show", "v0.9.42:release-lock.json"], s.lockBytes);
+}
+const receiptState = (root: string) => JSON.parse(readFileSync(receiptOf(root), "utf8")).state;
+
+test("a named reason waits for the end of the publication that it follows", () => {
+  const actual = invoke("advance", (s, root) => {
+    publishing(s, root, { status: "in_progress", conclusion: null });
+    names(s, "0.9.42");
+  });
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  opensNothing(actual);
+  assert.equal(receiptState(actual.root), "deploying", "the hub hasn't got that version as verified and hears of it");
+});
+
+test("a named reason opens the next version behind a publication that failed, too", () => {
+  const actual = invoke("advance", (s, root) => {
+    publishing(s, root, {});
+    names(s, "0.9.42");
+    const branch = s.branch.replace("0.9.42", "0.9.43");
+    gitResult(s, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`]);
+    gitResult(s, ["checkout", "-b", branch, "origin/main"]);
+    gitResult(s, ["commit", "-m", "chore(release): 0.9.43 on PineForge 1.6.3"]);
+    gitResult(s, ["push", "origin", `HEAD:refs/heads/${branch}`]);
+  });
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  assert.deepEqual(opened(actual.state).map((c: any) => c.input.title), ["chore(release): 0.9.43 on PineForge 1.6.3"]);
+  assert.ok(!existsSync(receiptOf(actual.root)));
+});
+
+test("the open request of a named reason goes on to its checks, and the hub hears nothing of it before the end", () => {
+  const actual = invoke("advance", (s, root) => {
+    openRerelease(s, root);
+    published(s);
+    names(s, "0.9.41");
+  });
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  assert.ok(actual.state.calls.some((c: any) => c.args.at(-1) === `repos/${repo}/compare/main...${candidate}`));
+  opensNothing(actual);
+  assert.ok(!existsSync(receiptOf(actual.root)));
+});
+
+test("a further server version that has landed is tagged as every other, and the hub hears nothing of it before the end", () => {
+  const actual = invoke("advance", (s, root) => {
+    landedRelease(s, root);
+    published(s);
+    names(s, "0.9.41");
+  });
+  assert.equal(actual.result.status, 0, actual.output.error ?? actual.result.stderr);
+  assert.deepEqual(pushes(actual.state).map((c: any) => c.args), [["push", "origin", "refs/tags/v0.9.42"]]);
+  assert.ok(!existsSync(receiptOf(actual.root)));
+});
+
+test("the file on this tree, where there is one, is whole and follows no later version than this tree's", () => {
+  const at = new URL(`../${NEXT_FILE}`, import.meta.url);
+  if (!existsSync(at)) return;
+  const { after } = readNext(readFileSync(at, "utf8"));
+  const version = readFileSync(new URL("../VERSION", import.meta.url), "utf8").trim();
+  assert.ok(compareVersions(after, version) <= 0, `${after} is not out before ${version}`);
+});
 
 test("MCP-136: malformed publisher state cannot contaminate another invocation", () => {
   const malformed = refused((s) => {
