@@ -1352,7 +1352,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         ),
         ohlcv_csv: z.string().optional().describe(
           "Your bars as CSV text: header timestamp,open,high,low,close,volume (epoch ms), or " +
-          "TradingView's chart export time,open,high,low,close,Volume (epoch seconds or ISO 8601). " +
+          "TradingView's chart export time,open,high,low,close,Volume (epoch seconds, or ISO 8601 with its offset). " +
           "At most 67,108,864 characters; use ohlcv_csv_path for more."
         ),
         ohlcv_csv_path: z.string().optional().describe(

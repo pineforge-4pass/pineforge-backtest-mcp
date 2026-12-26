@@ -177,6 +177,8 @@ claude mcp add pineforge-backtest \
 
 **In PineForge 2.0.2 two kinds of `request.security()` calls give a wrong value, and no message comes.** One asks for a single function of your script and nothing else, and that function reads a variable which the script changes from bar to bar: write what the function calculates into the call itself. The other stands in one arm of an `if` or a `switch` and reads a variable which only another arm changes: write the call above the block and use its value in the arm. [The converter's public list](https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867) has a script for both, and the other kinds of requests that go wrong.
 
+**What is wrong in this server itself** stands in [its own list](https://github.com/pineforge-4pass/pineforge-backtest-mcp/issues/118), each point with the versions that have it and the way round it.
+
 ## `list_engine_params` — discover knobs
 
 Free, local, zero-I/O catalog of every key accepted by `backtest_pine` /
@@ -479,8 +481,14 @@ this for a stratified sample of 30.
 | `inputs`, `strategy_overrides`, `runtime` | optional, the same keys as `backtest_pine` |
 | `max_mismatches` | optional, default 10, at most 50 |
 | `syminfo` | what you state of the instrument (`qty_step`, `mintick`, ...), as in `backtest_pine`: beside what your XLSX report states, all that the run uses. The tool asks for the lot size and the price step where they are missing |
-| `ohlcv_csv` / `ohlcv_csv_path` | your bars, so any market works: `timestamp,open,high,low,close,volume` (epoch ms) or TradingView's chart export `time,open,high,low,close,Volume` (epoch seconds or ISO 8601); paths follow the [`backtest_pine` rules](#filesystem-scope) |
+| `ohlcv_csv` / `ohlcv_csv_path` | your bars, so any market works: `timestamp,open,high,low,close,volume` (epoch ms) or TradingView's chart export `time,open,high,low,close,Volume` (epoch seconds, or ISO 8601 with its offset; a time without one is refused); paths follow the [`backtest_pine` rules](#filesystem-scope) |
 | `magnifier_ohlcv_csv` / `magnifier_ohlcv_csv_path` | optional 1-minute bars for a declared bar magnifier, covering the first chart bar's open through the last chart bar's close; same formats, limits and path rules as `ohlcv_csv` / `ohlcv_csv_path` |
+
+**Coming from an earlier version.** Up to 0.9.53 a time without an offset in your price file (`2025-12-01T13:15:00`)
+was read by the clock of the computer that the server ran on. It is refused now, on a computer whose clock is UTC, too,
+even if such a file was graded "excellent" there: on another computer the same file got another grade, and nothing in
+it says which moment is meant. The refusal shows the time as it has to be written: with its offset (`+08:00`, or `Z`
+for UTC), or in seconds since 1970. TradingView's own chart export has always had one of the two.
 
 **Limits** (refused with a plain error above them):
 

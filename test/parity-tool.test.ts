@@ -115,6 +115,48 @@ test("bars: TradingView chart export is converted; other symbols without bars ar
   assert.match(String(both.structuredContent.message), /not both/);
 });
 
+test("bars: the computer's clock never decides which moment a time of the file means", async () => {
+  const chart = (...times: string[]) => ["time,open,high,low,close,Volume", ...times.map((t) => `${t},1,1,1,1,1`)].join("\n") + "\n";
+  const FIRST = "2025-12-01T00:00:00Z";
+  const why = (cell: string, clock: string, written: string) => `Bars row 3: the time "${cell}" has no offset, so the clock of this computer (${clock}) ` +
+    `would decide which moment is meant, and another computer would read another one. Write it with its offset: ${written}.`;
+  const utc = "2025-12-01T13:15:00Z (in seconds 1764594900) if it is UTC";
+  const taipei = "2025-12-01T13:15:00+08:00 (in seconds 1764566100) if it is the time of Asia/Taipei";
+  const newYork = "2025-12-01T13:15:00-05:00 (in seconds 1764612900) if it is the time of America/New_York";
+  const before = process.env.TZ;
+  try {
+    for (const [clock, minutes, written] of [["UTC", 0, `${utc}, ${taipei}`], ["Asia/Taipei", -480, `${taipei}, ${utc}`], ["America/New_York", 300, `${newYork}, ${utc}`]] as const) {
+      process.env.TZ = clock;
+      assert.equal(new Date(2025, 11, 1).getTimezoneOffset(), minutes, "this test runs under that clock");
+      const r = fakeRunner();
+      const refused = async (args: Partial<Parameters<typeof parityToolResult>[1]>) => {
+        const out = await parityToolResult(r, { ...base, ...args }, deps);
+        assert.deepEqual([out.isError, out.structuredContent.error], [true, "no_bars"], clock);
+        return String(out.structuredContent.message);
+      };
+      // A file in which only some rows have an offset says which row lacks one.
+      for (const cell of ["2025-12-01T13:15:00", "2025-12-01 13:15", "12/01/2025 13:15", "1 Dec 2025 13:15"]) {
+        assert.equal(await refused({ ohlcv_csv_path: await barsFile(chart(FIRST, cell)) }), why(cell, clock, written));
+      }
+      assert.match(await refused({ ohlcv_csv: chart(FIRST, "12/01/2025") }), /^Bars row 3: the time "12\/01\/2025" has no offset/);
+      assert.match(await refused({ ohlcv_csv: chart(FIRST), magnifier_ohlcv_csv: chart("2025-12-01T00:00:00") }), /^Bars row 2: the time "2025-12-01T00:00:00" has no offset/);
+      assert.equal(await refused({ ohlcv_csv: chart("1764594900000") }),
+        "Bars row 2: the column time holds seconds since 1970, and 1764594900000 is too large for that. If it is milliseconds, name the column timestamp.");
+      assert.equal(await refused({ ohlcv_csv: chart("20251201") }),
+        "Bars row 2: 20251201 looks like a day, but a number in the column time is seconds since 1970. Write 2025-12-01.");
+      assert.match(await refused({ ohlcv_csv: chart("yesterday") }), /^Bars row 2: the time can't be read\. Write it as year, month, day, time and offset/);
+      assert.equal(r.calls.length, 0, "nothing has run");
+      // What says its moment is the same moment under every clock; a day alone is that day in UTC, as before.
+      const said = ["1764594900", "2025-12-01T13:15:00Z", "2025-12-01T21:15:00+08:00", "2025-12-01 21:15+0800", "2025-12-01T08:15:00.000-05"];
+      const out = await parityToolResult(r, { ...base, ohlcv_csv: chart(...said, "2025-12-02") }, deps);
+      assert.equal(out.isError, false, out.content[0]!.text);
+      assert.deepEqual(r.bars[0]!.trim().split("\n").slice(1).map((row) => Number(row.split(",")[0])), [...said.map(() => 1764594900000), 1764633600000], clock);
+    }
+  } finally {
+    if (before === undefined) delete process.env.TZ; else process.env.TZ = before;
+  }
+});
+
 test("trades before the range start and oversized Binance ranges are refused before any run", async () => {
   const r = fakeRunner();
   const late = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", range_start: "2025-03-31T01:00:00Z" }, deps);
