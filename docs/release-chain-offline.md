@@ -1,16 +1,15 @@
 # Offline MCP release-chain adapter
 
-This implements Brief 6 of the 2026-10-16 release-chain design. Stable hub
-releases produce a protected update PR, run this consumer's CI and real stdio
-runtime suites, merge on current evidence, and publish through `publish.yml`.
+Stable hub releases produce a protected update PR, run this consumer's CI and
+real stdio runtime suites, merge on current evidence, and publish through `publish.yml`.
 Prereleases use npm `next` and fixed image/GitHub prerelease versions; they do
 not activate `latest` or enter the MCP Registry.
 
 ## Receiving a ready release
 
 The default-branch `pineforge-release.yml` accepts `repository_dispatch` with
-`event_type: pineforge-release` and the exact `pineforge/release-ready/v1` payload
-from section 3.2. `scripts/release-contract.mjs` rejects the legacy three-field
+`event_type: pineforge-release` and the exact `pineforge/release-ready/v1` payload.
+`scripts/release-contract.mjs` rejects the legacy three-field
 payload, extra/missing fields, contradictory types/versions, wrong source
 repositories, missing HPO after the cutoff, malformed hashes and circular
 manifest identities.
@@ -23,9 +22,9 @@ engine's, because a release may bring a new optimizer on an unchanged engine
 The receiver downloads `release-manifest.json` from the fixed hub repository's
 `v<release_version>` release, hashes its original bytes, and compares the
 manifest's `release_version`, `prerelease`, `hub_commit`, `versions`, `image` and
-`facts` with the dispatch. The design does not define a separate manifest
-schema; additional manifest evidence is allowed, and self-identity fields are
-forbidden. These artifact fields must retain the same names in the hub lane.
+`facts` with the dispatch. There is no separate manifest schema; additional
+manifest evidence is allowed, and self-identity fields are forbidden. These
+artifact fields must keep the same names in the hub.
 It then verifies hub/component source tags, original facts bytes and their
 measured release entry, codegen PyPI/npm package bytes, HPO wheel/sdist bytes
 when present, and OCI index/child/config identities and version/source labels.
@@ -284,7 +283,7 @@ waits for active runs, reports real failures, and requests the final receipt
 after success. It neither rewrites tags nor republishes a successful run. The
 15-minute cadence repairs a dropped tag run or reporting wakeup.
 
-## Supervisor configuration and lane dependencies
+## Configuration
 
 | Name / setting | Scope | Purpose |
 |---|---|---|
@@ -292,7 +291,7 @@ after success. It neither rewrites tags nor republishes a successful run. The
 | `PINEFORGE_APP_PRIVATE_KEY` | Existing repository/organization Actions secret | Mint separate target-only consumer and hub-only callback tokens. |
 | App permissions | This repository | Contents write, Pull requests write, Actions write for same-tag publisher/final-reporter dispatch (receiver requests Actions read only). No required-check/ruleset bypass. |
 | App callback permissions | Hub repository only | Separate `repositories: pineforge-release` token with Contents write, minted only after artifact upload. |
-| `RELEASE_RECEIPT_POLICY.offline` | Hub `release-automation` environment secret | Set the exact workflow, literal artifact name and complete job inventories from the current executor report. |
+| `RELEASE_RECEIPT_POLICY.offline` | Hub `release-automation` environment secret | Set the exact workflow, literal artifact name and complete job inventories. |
 | `RELEASE_CHAIN_OWNER` | **New repository/organization Actions variable** | GitHub user or team to mention for failure, recovery and success issues. |
 | `release/ready` | Main branch protection/ruleset | Required status from Test; require up-to-date branch and squash merging. Remove App bypass. Any retained required review must be satisfied before automation can merge. |
 | Actions, Issues, native arm64 runner | Repository settings | Enable workflows/Issues; permit artifact retention, scoped App PRs, package writes and `ubuntu-24.04-arm`. |
@@ -305,6 +304,4 @@ separately from the App credentials. Receivers/reporting workflows must land on
 default `main` before enabling `offline` in hub `RELEASE_READY_CONSUMERS` and
 configuring its receipt policy. The hub collects the literal artifact with
 Actions read and validates its full GitHub evidence; a callback alone is never
-completion. See [the current executor report](release-chain-offline-report.md)
-for the exact policy, sample receipt, callback and static checks. Live CI and
-the OIDC proof run after supervisor review/configuration; suites are CI-only.
+completion.

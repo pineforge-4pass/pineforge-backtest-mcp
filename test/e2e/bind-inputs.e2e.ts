@@ -45,7 +45,7 @@ const otherUid = Number(execFileSync("id", ["-u", otherUser], { encoding: "utf8"
 assert.ok(Number.isInteger(otherUid) && otherUid > 0);
 assert.notEqual(otherUid, host.uid);
 const save = (path: string, data: unknown) => writeFileSync(path, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-// The sealed kit verifies the installed tarballs. This revision is only a report label.
+// The setup verifies the installed tarballs. This revision is only a report label.
 save(join(evidence, "identity.json"), { server, host, otherUid, engineUid, image, imageId: imageId.Id,
   imageUser: imageId.Config.User, revision: required("PF_BIND_REVISION") });
 

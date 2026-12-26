@@ -1,9 +1,9 @@
-# Bind input regression: supervisor runbook
+# Bind input regression: how to run it
 
-Run on the approved AWS Spot proof box with a local Docker daemon, as the ordinary
-host UID that will run MCP. Use a traversable local temp root such as `/tmp`.
-The sealed kit provisions `pfobserver` with a fixed, different nonzero UID, no
-home, and a nologin shell. It authorizes `sudo -n -u pfobserver` for the observer's
+Run on a Linux machine with a local Docker daemon, as the ordinary host UID that
+will run MCP. Use a traversable local temp root such as `/tmp`.
+The setup creates `pfobserver` with a fixed, different nonzero UID, no
+home, and a nologin shell. It allows `sudo -n -u pfobserver` for the observer's
 read probe. The observer records the invocation with an absolute Python path and
 `-I`. Do not run the harness or MCP as root. Preload the pinned release image.
 The harness verifies the local digest and measures the image's default UID with
@@ -12,7 +12,7 @@ with the repository's test dependencies, and a shared host filesystem for the
 observer, the local daemon, and both accounts.
 
 Use **the same harness files** from the corrected checkout for all runs. The
-sealed kit ties each installed entrypoint to its exact source commit and built
+setup ties each installed entrypoint to its exact source commit and built
 tarball hash.
 Pass the absolute Node binary and installed JavaScript entrypoint as JSON argv.
 The stdio transport launches Node directly on `with-umask.mjs`, which applies the
@@ -47,7 +47,7 @@ path to a fresh fixture directory on the local filesystem. Provision all its
 ancestors as searchable by the MCP user and the fixture directory as `0755`
 owned by `pfobserver`; it becomes the server's cwd so path scoping stays on.
 Use ordinary files and no extended/default ACLs on the fixture or staging
-paths. The kit's provisioning step writes the three files below, assigns them
+paths. The setup writes the three files below, assigns them
 to `pfobserver` (whose nonzero UID differs from the MCP UID), then sets their
 exact modes. The harness and MCP run with ordinary user credentials and no
 capabilities; the harness verifies that it can actually read the bytes before
@@ -92,7 +92,7 @@ Unmet prerequisites are unrun coverage, not passes.
 
 Keep the TAP output and the matching evidence directory. `identity.json` records
 the supplied revision label and configured entrypoint, inspected image digest
-and ID, and observed UIDs. The revision label is reporting metadata; the kit
+and ID, and observed UIDs. The revision label is reporting metadata; the setup
 supplies the commit and tarball evidence. Each case records stdio results
 (`mcp*.json`), Docker CLI arguments, exit and stderr (`docker-*.json`), and
 original identities, hashes and modes and staging cleanup (`custody.json`).
@@ -184,14 +184,14 @@ SHA-256, computed on the host from the captured stdout bytes, that equals
 Any other exit, stdout or stderr is `invalid`, including a Docker or setup failure,
 `ENOENT`, an exit `0` that read no byte, and bytes that do not hash to the staged copy.
 
-**Kit prerequisite (the later R12 kit; neither this harness nor the observer does it).**
-Before any proof case runs on the authorized box, the kit runs `command -v cat` once in
+**Setup prerequisite (neither this harness nor the observer does it).**
+Before any proof case runs, the setup runs `command -v cat` once in
 the same pinned image as the same default user: the real Docker CLI, the same
 `PINEFORGE_IMAGE`, `--pull=never --network=none`, and no `--user`, privilege,
 capability or security option. `command -v` is a shell builtin, so this one preflight
 uses the image's `sh` as its entrypoint, with `command -v cat` as the `-c` script; the
-probe itself runs no shell. The kit records the real exit status and the path the shell
-printed. If the exit status is not `0`, the kit stops with that same exit status before
+probe itself runs no shell. The setup records the real exit status and the path the shell
+printed. If the exit status is not `0`, the setup stops with that same exit status before
 any case starts and never substitutes another reader or another failure. A missing
 record, or one with a nonzero exit or no printed path, refuses the proof even when cases
 ran. This runbook assumes no probe success or availability: the preflight passing does
@@ -255,7 +255,7 @@ case has none.
 - The expected bytes: the verifier's own SHA-256 and byte length of what `madeBars()` of
   `test/fixtures/made.ts` makes in the same checkout as the harness (the harness's `csv`).
   Never copy them from a receipt or a trace.
-- The kit's `command -v cat` record (see the kit prerequisite): the real exit `0` and
+- The setup's `command -v cat` record (see the setup prerequisite): the real exit `0` and
   the printed path, for the same pinned image and default user, recorded before any case
   ran.
 - The engine trace in the evidence pack: its SHA-256 from the pack listing, its argv (the
@@ -303,8 +303,8 @@ case has none.
   `probe.stdoutBytes` equal to the verifier's own fixture byte length, and
   `outcome.sha256` equal to `probe.stdoutSha256`, the verifier's own fixture hash and
   `source.sha256`. If attached stdout does not stream with `--log-driver=none`,
-  the missing or incomplete bytes fail the head probe and the kit; there is no fallback.
-- The kit's `command -v cat` record is missing, shows a nonzero exit or no printed path,
+  the missing or incomplete bytes fail the head probe and the setup; there is no fallback.
+- The setup's `command -v cat` record is missing, shows a nonzero exit or no printed path,
   is not for the same pinned image and default user, or any case ran without it.
 - Separation fails: the engine trace's `exit` and `stderr` are not the engine's own, or
   do not tie to the same call's real evidence. On original main the `private-feed`
