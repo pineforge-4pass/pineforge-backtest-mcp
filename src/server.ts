@@ -10,12 +10,13 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { mkdtemp, mkdir, writeFile, rm, stat, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, stat } from "node:fs/promises";
 import { lstatSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, isAbsolute, dirname, relative, sep, basename } from "node:path";
 import { VERSION } from "./version.js";
 import { copyBindInput, writeBindInput } from "./bind-input.js";
+import { firstLine } from "./csv-lines.js";
 import {
   DEFAULT_IMAGE,
   stringifyParams,
@@ -46,6 +47,7 @@ import {
 } from "./instrument.js";
 import { coverageIndex, coverageTopic, checkPineFeature } from "./coverage.js";
 import { parityToolResult, type ParityDeps, type ParityToolArgs } from "./parity-tool.js";
+import { isInFile, type LeftOut } from "./report-stream.js";
 import { toolMeta } from "./tool-meta.js";
 
 // ─── Config ───────────────────────────────────────────────────────────────
@@ -121,11 +123,15 @@ interface ReportLocation {
 }
 
 async function writeReportFile(value: unknown, explicitPath: string | undefined, kind: string): Promise<ReportLocation> {
+  const location = reportLocation(explicitPath, kind);
+  await mkdir(dirname(location.container_path), { recursive: true });
+  await writeFile(location.container_path, JSON.stringify(value, null, 2), "utf8");
+  return location;
+}
+
+function reportLocation(explicitPath: string | undefined, kind: string): ReportLocation {
   const name = explicitPath ?? `pineforge-${kind}-${Date.now()}.json`;
   const containerPath = resolveScopedPath(name, "report");
-  await mkdir(dirname(containerPath), { recursive: true });
-  await writeFile(containerPath, JSON.stringify(value, null, 2), "utf8");
-
   const rel = relative(process.cwd(), containerPath) || name;
   if (HOST_WORKDIR) {
     return {
@@ -156,6 +162,12 @@ function reportWarnings(value: unknown): string[] {
     .map((w) => w.slice(0, MAX_REPORT_WARNING_CHARS));
 }
 
+/** Says that the curve of a very long run is written nowhere (src/report-stream.ts), and how to get it. */
+function curveSentence({ count, bytes }: LeftOut): string {
+  return `The equity curve of ${count.toLocaleString("en-US")} points (${Math.round(bytes / 1e6)} MB) is left out; summary, metrics and trades are whole. ` +
+    "Name a file in report_path, and the run writes the curve into it with the rest of the report.";
+}
+
 async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<unknown> {
   const csvPath = await resolveCsvPath(args.ohlcv_csv_path);
   const image = args.image ?? DEFAULT_IMAGE;
@@ -167,9 +179,17 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     const syminfoPath = await writeSyminfo(runner, tmp, instrument);
     const cpp = await runner.transpile(args.source, args.image);
     const cppPath = await writeRunInput(runner, tmp, "strategy.cpp", cpp);
+    // `instrument` is what this server handed over and where it is from, the text the same in one line; the report beside
+    // them is the engine's own.
+    const facts = { instrument, instrument_text: describeInstrument(instrument) };
+    // The long lists of a very long run go straight into the report's file.
+    let place: ReportLocation | undefined;
+    try { place = reportLocation(args.report_path, "backtest"); } catch { /* writeReportFile refuses it where a file is needed */ }
+    const reportFile = place && { path: place.container_path, curve: args.report_path !== undefined, head: facts };
     const report = await runner.backtest({
       cppPath,
       csvPath: inputPath,
+      reportFile,
       image: args.image,
       inputs: args.inputs,
       overrides: args.overrides,
@@ -178,16 +198,16 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     });
     // The engine's own top-level `warnings` (a later release may have them) come after ours and never replace them.
     const { warnings: fromEngine, ...engineReport } = (isRecord(report) ? report : {}) as Record<string, unknown>;
+    const { trades_left_out: longTrades, equity_curve_left_out: longCurve } = engineReport as Record<string, LeftOut | undefined>;
+    const inFile = isInFile(engineReport, reportFile);
     const warnings = [
       ...new Set([
+        ...(longCurve && !reportFile?.curve ? [curveSentence(longCurve)] : []),
         ...resolution.warnings,
         ...(syminfoPath ? appliedWarnings(instrument, report) : [NOT_APPLIED_WARNING]),
         ...reportWarnings(fromEngine),
       ]),
     ];
-    // `instrument` is what this server handed over and where it is from, the text the same in one line; the report beside
-    // them is the engine's own.
-    const facts = { instrument, instrument_text: describeInstrument(instrument) };
     const full = {
       ...(warnings.length ? { warnings } : {}),
       ...facts,
@@ -197,26 +217,31 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
 
     // Offload oversized reports to a file so the inline result stays small.
     const text = JSON.stringify(full, null, 2);
-    if (text.length <= MAX_INLINE_BYTES) return full;
+    const fits = text.length <= MAX_INLINE_BYTES;
+    if (fits && !inFile) return full;
 
-    const loc = await writeReportFile(full, args.report_path, "backtest");
+    const loc = inFile ? place! : await writeReportFile(full, args.report_path, "backtest");
     const r = full as Record<string, unknown>;
     const trades = Array.isArray(r.trades) ? r.trades : undefined;
+    const longLists = [longTrades && "trades", longCurve && reportFile?.curve && "equity curve"].filter(Boolean).join(" and ");
     return {
-      ...(warnings.length ? { warnings } : {}),
-      ...facts,
-      summary: r.summary,
-      applied_inputs: r.applied_inputs,
-      applied_overrides: r.applied_overrides,
-      applied_runtime: r.applied_runtime,
-      elapsed_seconds: r.elapsed_seconds,
-      total_trades: trades ? trades.length : undefined,
+      ...(fits ? full : {
+        ...(warnings.length ? { warnings } : {}),
+        ...facts,
+        summary: r.summary,
+        applied_inputs: r.applied_inputs,
+        applied_overrides: r.applied_overrides,
+        applied_runtime: r.applied_runtime,
+        elapsed_seconds: r.elapsed_seconds,
+      }),
+      total_trades: trades ? trades.length : longTrades?.count,
       report_path: loc.user_path,
       report_path_in_container: loc.container_path,
       truncated: true,
       note:
-        `Full report (${text.length} bytes, including the trade list and equity curve) exceeded the inline ` +
-        `limit (${MAX_INLINE_BYTES} bytes); the summary above has the headline P&L metrics. ${loc.note}`,
+        (inFile ? `The ${longLists} of this long run went straight into the file, with the rest of the report`
+          : `Full report (${text.length} bytes, including the trade list${longCurve ? "" : " and equity curve"}) exceeded the inline limit (${MAX_INLINE_BYTES} bytes)`) +
+        `; the summary above has the headline P&L metrics. ${loc.note}`,
       _meta: r._meta,
     };
   } finally {
@@ -473,7 +498,7 @@ async function resolveCsvPath(p: string): Promise<string> {
 async function backtestCsvInput(runner: EngineRunner, origin: string, tmp: string): Promise<string> {
   const input = runner.mode === "docker" ? join(tmp, "ohlcv.csv") : origin;
   if (input !== origin) await copyBindInput(origin, input);
-  const head = (await readFile(input, "utf8")).slice(0, 200).split(/\r?\n/)[0] ?? "";
+  const head = await firstLine(input);
   const expected = ["timestamp", "open", "high", "low", "close", "volume"];
   const cols = head.toLowerCase().split(",").map((s) => s.trim());
   if (expected.some((c, i) => cols[i] !== c)) {
@@ -1198,7 +1223,9 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
           "inline. Large backtests (long trade lists + equity curves) are " +
           "offloaded to this file and the tool returns a compact summary + " +
           "report_path instead; read the file for the complete trades/equity. " +
-          "Defaults to pineforge-backtest-<timestamp>.json in the working dir."
+          "Defaults to pineforge-backtest-<timestamp>.json in the working dir. " +
+          "Name a file if you want the equity curve of a run over half a million bars or more: " +
+          "so long a curve is written into a file that you name, and nowhere else."
         ),
       },
     },

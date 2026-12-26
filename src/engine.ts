@@ -8,18 +8,21 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, readlink, realpath } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { copyFile, mkdtemp, mkdir, writeFile, rename, rm, readFile, readdir, readlink, realpath } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeBindInput } from "./bind-input.js";
 import { HUB_IMAGE } from "./release.generated.js";
+import { isInFile, readReport, type ReportFile } from "./report-stream.js";
 
 // ─── Config ───────────────────────────────────────────────────────────────
 
 export const DEFAULT_IMAGE = process.env.PINEFORGE_IMAGE ?? HUB_IMAGE;
 export const DOCKER_TIMEOUT_MS = Number(process.env.PINEFORGE_DOCKER_TIMEOUT_MS ?? 120_000);
+/** What a backtest gets beyond that for the size of its price file: a minute for each 60 MB, about a million bars. */
+const TIMED_BYTES_PER_MS = 1_000;
 // One parity check (transpile + compile + run + grade) inside the grading core.
 // The core's own deadline is PARITY_TIMEOUT_MS; the runner stops the driver only
 // PARITY_GRACE_MS later (SIGTERM, then SIGKILL after PARITY_KILL_GRACE_MS), so
@@ -225,6 +228,7 @@ export interface DockerBacktestArgs {
   overrides?: ParamMap | Record<string, string>;
   runtime?: RuntimeArgsLike;
   syminfoPath?: string;
+  reportFile?: ReportFile;
 }
 
 function sha256(bytes: Uint8Array): string {
@@ -295,26 +299,45 @@ export function dockerBacktestArgs(args: DockerBacktestArgs): string[] {
 /** One backtest in a container. */
 export async function dockerBacktest(args: DockerBacktestArgs): Promise<unknown> {
   const child = spawn("docker", dockerBacktestArgs(args), { stdio: ["ignore", "pipe", "pipe"] });
-  const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
-  if (code !== 0) {
-    throw new Error(
-      `docker exited ${code}${engineError(stdout)}\n` +
-      `stderr (last 2KB):\n${stderr.slice(-2048)}`
-    );
-  }
+  return collectReport(child, args, (code, stdout, stderr) =>
+    `docker exited ${code}${engineError(stdout)}\n` +
+    `stderr (last 2KB):\n${stderr.slice(-2048)}`);
+}
+
+/**
+ * The report of one backtest's process, read as it comes (src/report-stream.ts). Its file, if it needs one, gets its name when the
+ * run is through. A large price file gets more time than DOCKER_TIMEOUT_MS.
+ */
+async function collectReport(
+  child: ReturnType<typeof spawn>, { csvPath, reportFile }: Pick<BacktestCall, "csvPath" | "reportFile">,
+  failed: (code: number, stdout: string, stderr: string) => string,
+): Promise<unknown> {
+  const part = reportFile && { ...reportFile, path: `${reportFile.path}.${randomBytes(4).toString("hex")}.part` };
   try {
-    return JSON.parse(stdout);
-  } catch {
-    throw new Error(
-      `backtest produced non-JSON output (first 500B):\n${stdout.slice(0, 500)}`
-    );
+    const reading = readReport(child.stdout!, part);
+    reading.catch(() => child.kill("SIGKILL")); // nobody reads the rest
+    const timeoutMs = DOCKER_TIMEOUT_MS + Math.ceil(statSync(csvPath).size / TIMED_BYTES_PER_MS);
+    const [text, { stderr, code }] = await Promise.all([reading, collectChild(child, timeoutMs, false)]);
+    if (code !== 0) throw new Error(failed(code, text, stderr));
+    let report: Record<string, unknown>;
+    try {
+      report = JSON.parse(text);
+    } catch {
+      throw new Error(`backtest produced non-JSON output (first 500B):\n${text.slice(0, 500)}`);
+    }
+    if (part && isInFile(report, part)) await rename(part.path, reportFile!.path);
+    return report;
+  } catch (error) {
+    if (part) await rm(part.path, { force: true }).catch(() => undefined);
+    throw error;
   }
 }
 
-export function collectChild(child: ReturnType<typeof spawn>, timeoutMs: number): Promise<DockerResult> {
+/** With `withStdout` false somebody else reads the output. */
+export function collectChild(child: ReturnType<typeof spawn>, timeoutMs: number, withStdout = true): Promise<DockerResult> {
   return new Promise<DockerResult>((resolveP, rejectP) => {
     let stdout = "", stderr = "";
-    child.stdout?.on("data", (d) => { stdout += d.toString(); });
+    if (withStdout) child.stdout?.on("data", (d) => { stdout += d.toString(); });
     child.stderr?.on("data", (d) => { stderr += d.toString(); });
 
     const timer = setTimeout(() => {
@@ -344,6 +367,8 @@ export interface BacktestCall {
   // In Docker mode both paths are prepared in the request's private staging dir.
   cppPath: string;                 // pre-transpiled TU (grid reuses one)
   csvPath: string;                 // OHLCV csv
+  /** Where the long lists of a very long run go (src/report-stream.ts); without it their trades come back whole. */
+  reportFile?: ReportFile;
   image?: string;                  // per-call docker image override; ignored by LocalRunner
   inputs?: ParamMap;
   overrides?: ParamMap;
@@ -454,16 +479,21 @@ export class LocalRunner implements EngineRunner {
     return join(this.prefix, "bin", "entrypoint.sh");
   }
 
-  private async run(inDir: string, extraEnv: Record<string, string>): Promise<string> {
-    const child = spawn("bash", [this.entrypoint()], {
+  private start(inDir: string, extraEnv: Record<string, string>) {
+    return spawn("bash", [this.entrypoint()], {
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, PINEFORGE_PREFIX: this.prefix, PINEFORGE_IN_DIR: inDir, ...extraEnv },
     });
-    const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
-    if (code !== 0) {
-      const map: Record<number, string> = { 2: "missing input", 3: "compile failure", 4: "backtest failure", 5: "transpile failure" };
-      throw new Error(`engine ${map[code] ?? "error"} (exit ${code})${engineError(stdout)}\n${stderr.slice(-2048)}`);
-    }
+  }
+
+  private failure(code: number, stdout: string, stderr: string): string {
+    const map: Record<number, string> = { 2: "missing input", 3: "compile failure", 4: "backtest failure", 5: "transpile failure" };
+    return `engine ${map[code] ?? "error"} (exit ${code})${engineError(stdout)}\n${stderr.slice(-2048)}`;
+  }
+
+  private async run(inDir: string, extraEnv: Record<string, string>): Promise<string> {
+    const { stdout, stderr, code } = await collectChild(this.start(inDir, extraEnv), DOCKER_TIMEOUT_MS);
+    if (code !== 0) throw new Error(this.failure(code, stdout, stderr));
     return stdout;
   }
 
@@ -484,14 +514,11 @@ export class LocalRunner implements EngineRunner {
       const strategyPath = join(dir, "strategy.cpp");
       await writeFile(strategyPath, cpp, "utf8");
       const cppSha256 = strategyCppSha256(strategyPath);
-      const csv = await readFile(call.csvPath, "utf8");
-      await writeFile(join(dir, "ohlcv.csv"), csv, "utf8");
+      await copyFile(call.csvPath, join(dir, "ohlcv.csv"));
       const env = engineEnv(call);
       env.PINEFORGE_STRATEGY_CPP_SHA256 = cppSha256;
       if (call.syminfoPath) env.PINEFORGE_SYMINFO = call.syminfoPath;
-      const out = await this.run(dir, env);
-      try { return JSON.parse(out); }
-      catch { throw new Error(`backtest produced non-JSON output (first 500B):\n${out.slice(0, 500)}`); }
+      return await collectReport(this.start(dir, env), call, this.failure);
     } finally {
       rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }

@@ -7,7 +7,7 @@
   "suites": {
     "release-identity.e2e.ts": 1,
     "parity-stdio.e2e.ts": 1,
-    "syminfo-stdio.e2e.ts": 12,
+    "syminfo-stdio.e2e.ts": 13,
     "parity-negative.e2e.ts": 19
   }
 }

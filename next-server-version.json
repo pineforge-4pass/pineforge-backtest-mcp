@@ -1,4 +1,4 @@
 {
-  "after": "0.9.53",
-  "reason": "check_tradingview_parity refuses times without an offset in a price file (2025-12-01T13:15:00): until now the clock of the user's computer decided which moment was meant, so one file got different grades on different computers. The refusal shows the time as it has to be written."
+  "after": "0.9.54",
+  "reason": "Price files of a million and of ten million bars: they are read piece by piece, and the trades and the equity curve of a very long run go straight into the report's file. Until now the report of ten million bars ended the server."
 }

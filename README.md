@@ -365,6 +365,19 @@ in the server's working directory — and the tool returns a compact result inst
 }
 ```
 
+A price file of a million bars or of ten million goes in the same way, by its path: the
+server reads it piece by piece. Two lists of so long a run no longer pass through its memory:
+
+- the equity curve, from about half a million bars on, is written only into a file that you
+  name in `report_path`; without one, the result says that it is left out
+  (`equity_curve_left_out`, with the number of points);
+- the trades, from about a hundred thousand on, go straight into the report's file
+  (`trades_left_out`, with their number).
+
+Summary, metrics and what was applied are in the result as always. On a computer with 16
+processors, ten million one-minute bars (500 MB) took 26 seconds and 121 MB of the server's
+memory, a million took 8 seconds.
+
 In the Docker image, always pass an absolute `report_path` under `/work`: the file
 then lands in your mounted folder. Without it the report is written under `/app`,
 inside the container, and disappears with it. (`report_path` and the `note` text are
@@ -686,7 +699,7 @@ sandbox), so any path is accepted there — use absolute `/work/...` paths.
 |---|---|---|
 | `PINEFORGE_IMAGE`               | Immutable digest from the installed `release-lock.json` | npm/npx only: engine image (runtime + bundled codegen) used for transpile + backtest |
 | `PINEFORGE_ALLOW_ANYWHERE`      | `0` (`1` in the Docker image) | Allow OHLCV / output / report paths outside cwd |
-| `PINEFORGE_DOCKER_TIMEOUT_MS`   | `120000` | Hard kill for each engine run and for `docker pull` |
+| `PINEFORGE_DOCKER_TIMEOUT_MS`   | `120000` | Hard kill for each engine run and for `docker pull`; a backtest gets a minute more for every 60 MB of its price file |
 | `PINEFORGE_MAX_INLINE_BYTES`    | `200000` | Largest report returned inline; bigger ones are written to `report_path` |
 | `PINEFORGE_PARITY_TIMEOUT_MS`   | `600000` | Time limit of one `check_tradingview_parity` run (transpile, compile, backtest, grading) |
 | `PINEFORGE_BINANCE_TIMEOUT_MS`  | `20000` | Time limit of each request to Binance (klines page, exchangeInfo); a backtest with a `symbol` that cannot reach Binance still runs, on what you state, and says that nothing can be told |

@@ -4,12 +4,13 @@
  * API), run the grading core through the runner, and shape the answer.
  */
 
-import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import type { EngineRunner, ParamMap, RuntimeArgsLike } from "./engine.js";
 import { copyBindInput, writeBindInput } from "./bind-input.js";
+import { firstLine, rewrite } from "./csv-lines.js";
 import { HUB_ENGINE, HUB_IMAGE } from "./release.generated.js";
 import {
   NUMBER_KEYS,
@@ -137,26 +138,26 @@ function openTime(cell: string, row: number): number {
     : "the time can't be read. Write it as year, month, day, time and offset, such as 2025-12-01T13:15:00+08:00, or in seconds since 1970.");
 }
 
-/** Engine CSV text from TradingView's "Export chart data" CSV. */
-function fromTradingViewChart(text: string): string {
-  const lines = text.replace(/^﻿/, "").split(/\r?\n/).filter((l) => l.trim() !== "");
-  const head = (lines[0] ?? "").split(",").map((h) => h.trim().toLowerCase());
-  const col = (n: string) => head.indexOf(n);
-  const [it, io, ih, il, ic, iv] = [col("time"), col("open"), col("high"), col("low"), col("close"), col("volume")];
-  const out = [ENGINE_HEADER];
-  for (let i = 1; i < lines.length; i++) {
-    const f = lines[i]!.split(",");
-    const ms = openTime((f[it] ?? "").trim(), i + 1);
-    const nums = [io, ih, il, ic].map((j) => (f[j] ?? "").trim());
-    if (nums.some((v) => !/^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(v))) {
-      throw noBars(`Bars row ${i + 1} has a missing or non-numeric price.`);
-    }
-    const vol = iv >= 0 && /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test((f[iv] ?? "").trim()) ? f[iv]!.trim() : "0";
-    out.push([ms, ...nums, vol].join(","));
-  }
-  if (out.length < 2) throw noBars("The bars file has no rows.");
-  return out.join("\n") + "\n";
+/** Writes the engine's CSV from TradingView's "Export chart data" CSV, line by line. */
+async function convertChart(from: string, head: string, to: string): Promise<void> {
+  const names = head.replace("\uFEFF", "").split(",").map((h) => h.trim().toLowerCase());
+  const [it, io, ih, il, ic, iv] = ["time", "open", "high", "low", "close", "volume"].map((n) => names.indexOf(n)) as [number, number, number, number, number, number];
+  const cell = (cells: string[], at: number) => (cells[at] ?? "").trim();
+  let bars = 0;
+  await rewrite(from, to, (line, row) => {
+    if (row === 1) return ENGINE_HEADER;
+    if (line.trim() === "") return undefined;
+    const f = line.split(",");
+    const ms = openTime(cell(f, it), row);
+    const nums = [cell(f, io), cell(f, ih), cell(f, il), cell(f, ic)];
+    if (!nums.every((v) => NUMBER.test(v))) throw noBars(`Bars row ${row} has a missing or non-numeric price.`);
+    bars++;
+    return `${ms},${nums.join(",")},${NUMBER.test(cell(f, iv)) ? cell(f, iv) : "0"}`;
+  });
+  if (!bars) throw noBars("The bars file has no rows.");
 }
+
+const NUMBER = /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/;
 
 type BarsFormat = "engine" | "tradingview";
 
@@ -166,17 +167,6 @@ function barsFormat(firstLine: string): BarsFormat {
   if (["time", "open", "high", "low", "close"].every((c, i) => cols[i] === c)) return "tradingview";
   // The line itself is not echoed: the path may name any readable file.
   throw noBars("The bars file's first line is neither header.");
-}
-
-async function firstLine(path: string): Promise<string> {
-  const fh = await open(path, "r");
-  try {
-    const buf = Buffer.alloc(4096);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    return buf.subarray(0, bytesRead).toString("utf8").split(/\r?\n/)[0] ?? "";
-  } finally {
-    await fh.close();
-  }
 }
 
 interface Bars {
@@ -205,15 +195,21 @@ async function suppliedBars(
   if (csvText !== undefined && csvPath !== undefined) {
     throw new ParityInputError("bad_request", `Pass ${kind}_csv or ${kind}_csv_path, not both.`);
   }
+  const input = join(work, `${kind}-input.csv`);
+  /** The file that the grading core reads: the one at `from`, or a copy in the core's own form and without a byte-order mark. */
+  const forCore = async (from: string): Promise<{ path: string; converted: boolean }> => {
+    const head = await firstLine(from), path = join(work, `${kind}.csv`), converted = barsFormat(head) === "tradingview";
+    if (converted) await convertChart(from, head, path);
+    else if (head.startsWith("\uFEFF")) await rewrite(from, path, (line, row) => (row === 1 ? line.slice(1) : line));
+    else return { path: from, converted };
+    return { path, converted };
+  };
   if (csvText !== undefined) {
     if (csvText.length > MAX_INLINE_BARS_CHARS) {
       throw noBars(`${kind}_csv is larger than ${MAX_INLINE_BARS_CHARS} characters; pass ${kind}_csv_path instead.`);
     }
-    const text = csvText.replace(/^\uFEFF/, "");
-    const csv = barsFormat(text.split(/\r?\n/)[0] ?? "") === "engine" ? text : fromTradingViewChart(text);
-    const path = join(work, `${kind}.csv`);
-    await writeBars(path, csv, docker);
-    return { path, source: `the ${kind}_csv you passed` };
+    await writeBars(input, csvText, docker);
+    return { path: (await forCore(input)).path, source: `the ${kind}_csv you passed` };
   }
   if (csvPath !== undefined) {
     let abs: string;
@@ -227,20 +223,10 @@ async function suppliedBars(
     // Inspect and convert the same snapshot that supplies the run. A sidecar
     // describes the original format, so authenticate the snapshot before
     // normalization, using the origin only to locate and name the sidecar.
-    const input = docker ? join(work, `${kind}-input.csv`) : abs;
     // The new owner of the copy may lack owner-read on the inherited mode.
     if (docker) await copyBindInput(abs, input);
-    const head = await firstLine(input);
-    const path = join(work, `${kind}.csv`);
-    const identity = { origin: abs, ...(docker ? { snapshot: input } : {}) };
-    if (barsFormat(head) === "engine") {
-      if (!head.startsWith("\uFEFF")) return { path: input, source: `your file ${abs}`, ...identity };
-      // The grading core reads the header without a byte-order mark.
-      await writeBars(path, (await readFile(input, "utf8")).replace(/^\uFEFF/, ""), docker);
-      return { path, source: `your file ${abs}`, ...identity };
-    }
-    await writeBars(path, fromTradingViewChart(await readFile(input, "utf8")), docker);
-    return { path, source: `your file ${abs} (TradingView chart export, converted)`, ...identity };
+    const { path, converted } = await forCore(docker ? input : abs);
+    return { path, source: `your file ${abs}${converted ? " (TradingView chart export, converted)" : ""}`, origin: abs, ...(docker ? { snapshot: input } : {}) };
   }
   return undefined;
 }

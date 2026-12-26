@@ -10,6 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../src/server.js";
 import type { BacktestCall, EngineRunner } from "../src/engine.js";
 import { INSTRUMENT_SCHEMA, sidecarPath } from "../src/instrument.js";
+import type { LeftOut } from "../src/report-stream.js";
 
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(`./fixtures/binance/${name}`, import.meta.url), "utf8"));
 const SPOT_INFO = fixture("spot-exchangeinfo.json");
@@ -46,6 +47,7 @@ let bigReport = false;
 let engineRecords: "all" | "nothing" | "lot only" = "all"; // what the engine writes into applied_runtime.syminfo
 let tradeQuantities: Array<{ qty: number; open_at_end?: boolean }> | undefined; // the engine's trades, when a case sets them
 let engineOwnWarnings: unknown; // a top-level `warnings` in the engine's own report, when a case sets one
+let leftOut: Record<string, LeftOut> = {}; // what stands in a very long run's report in place of its lists (src/report-stream.ts)
 const realFetch = globalThis.fetch;
 const realNow = Date.now;
 let hits: string[] = [];
@@ -76,6 +78,7 @@ const runner = {
       elapsed_seconds: 0.1,
       summary: { total_trades: 1, net_pnl: 1 },
       trades: tradeQuantities ?? (bigReport ? Array.from({ length: 4000 }, (_, i) => ({ n: i, side: "long", entry_price: 1, exit_price: 2 })) : [{ n: 1 }]),
+      ...leftOut, ...(leftOut.trades_left_out ? { trades: undefined } : {}),
     };
   },
   engineInfo: async () => ({ mode: "local", baked_in: true, version: null }),
@@ -120,6 +123,7 @@ beforeEach(() => {
   engineRecords = "all";
   tradeQuantities = undefined;
   engineOwnWarnings = undefined;
+  leftOut = {};
   // exchangeInfo is cached for 5 minutes in process: step past it so each case starts cold
   shift += 6 * 60_000;
   Date.now = () => realNow() + shift;
@@ -529,6 +533,38 @@ test("exchangeInfo down: the CSV is still written, no instrument, a warning, and
   assert.match(r.data.warnings[0], /no instrument recorded next to the CSV \(Binance 451/);
   assert.equal(existsSync(out), true);
   assert.equal(existsSync(sidecarPath(out)), false, "a sidecar of the previous symbol must not describe the new CSV");
+});
+
+test("the lists of a very long run stand in its file; a curve that is written nowhere is said first, with the way to get it", async () => {
+  const curve = { count: 10_000_000, bytes: 612_000_000 }, trades = { count: 500_000, bytes: 170_000_000 };
+  const path = join(dir, "long.json");
+  const facts = (d: any) => ({ instrument: d.instrument, instrument_text: d.instrument_text });
+  const said = /^The equity curve of 10,000,000 points \(612 MB\) is left out; summary, metrics and trades are whole\. Name a file in report_path, /;
+
+  leftOut = { equity_curve_left_out: curve };
+  const plain = await backtest({ syminfo: WHOLE });
+  assert.equal(calls[0]!.reportFile!.curve, false);
+  assert.match(calls[0]!.reportFile!.path, /\/pineforge-backtest-\d+\.json$/);
+  assert.deepEqual(calls[0]!.reportFile!.head, facts(plain.data));
+  assert.match(plain.data.warnings[0], said);
+  assert.deepEqual([plain.data.equity_curve_left_out, plain.data.report_path], [curve, undefined]);
+
+  // The runner has written the file: everything that is short is in the answer, too, and nobody writes over the file.
+  const named = await backtest({ syminfo: WHOLE, report_path: path });
+  assert.deepEqual(calls[1]!.reportFile, { path, curve: true, head: facts(named.data) });
+  assert.equal(named.data.warnings, undefined);
+  assert.match(named.data.report_path, /long\.json$/);
+  assert.match(named.data.note, /^The equity curve of this long run went straight into the file, with the rest of the report; /);
+  assert.deepEqual([named.data.truncated, named.data.total_trades, named.data.engine], [true, 1, "pineforge"]);
+  leftOut = { equity_curve_left_out: curve, trades_left_out: trades };
+  const both = await backtest({ syminfo: WHOLE, report_path: path });
+  assert.match(both.data.note, /^The trades and equity curve of this long run /);
+  assert.equal(both.data.total_trades, 500_000);
+  const noName = await backtest({ syminfo: WHOLE });
+  assert.match(noName.data.warnings[0], said);
+  assert.match(noName.data.note, /^The trades of this long run /);
+  assert.match(noName.data.report_path, /pineforge-backtest-\d+\.json$/);
+  assert.equal(existsSync(path), false);
 });
 
 // ─── backtest_pine_grid ───────────────────────────────────────────────────
