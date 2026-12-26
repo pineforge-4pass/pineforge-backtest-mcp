@@ -165,9 +165,11 @@ claude mcp add pineforge-backtest \
 
 **The capability gap this closes.** A language model cannot accurately backtest a PineScript v6 strategy by reasoning about it. PineScript's series semantics, intrabar fill order, look-ahead rules, and `strategy.*` order/position logic do not reproduce from approximation, so a model that simulates a backtest in its head — or hand-rolls one in Python (backtrader/vectorbt) — will hallucinate trades and P&L and cannot guarantee TradingView parity. PineForge runs the actual deterministic C++ engine instead, graded trade-for-trade against TradingView's own trade lists.
 
-**Graded release 2.0.0 — dated measured scoreboard.** The 2026-12-25 registry baseline `pineforge-parity-baseline-20261225-release-tag-35a6e3c9` records **11,080 graded probes on 11 markets, all 11,080 excellent, and 0 recorded engine errors**, with 18 further probes excluded as TradingView-side anomalies. Its pair is engine `442bd7608f2921b8138213ea15e5c9d03843e359` / codegen `a58dc62326cd85cdced83403c2f937473701af70`; its snapshot SHA-256 is `35a6e3c9cefe812b5d609ac0900137786162b28d56e7b0c4c85207b5e834adb7`. The source is `releases["2.0.0"].scoreboard` in the release hub's [facts](https://github.com/pineforge-4pass/pineforge-release/blob/v2.0.0/facts/facts.json). These are recorded grading outcomes for that population and date, not a promise that every script succeeds.
+**What was measured.** We ran more than 1,000 strategies on 11 markets and compared them with TradingView 11,080 times: every trade is the same. One comparison is one strategy on one market and timeframe: the trades of TradingView's list against PineForge's, on the same bars. 18 more had been set aside before 2.0.0 and are not counted; run again, every trade of theirs is the same as well, for 7 of them with the lists that TradingView gave on 26 December 2026. This says what was measured, not what any other script will do.
 
-*Excellent* and the tiers below it are defined [further down](#check_tradingview_parity--grade-your-tradingview-results).
+Measured on 2026-12-25 on release 2.0.2, which this server carries: baseline `pineforge-parity-baseline-20261225-release-tag-5739034d`, engine `99e74e6d9817e548975174a387fae9cc9068efe8`, codegen `09e93490ff424fb059eeed53724720be3703d130`, snapshot SHA-256 `5739034d467640208291810376f10068a3f9f5acb13fb4849bbf82d934fae8f6`. They stand in the release hub's [facts](https://github.com/pineforge-4pass/pineforge-release/blob/main/facts/facts.json) under `releases["2.0.2"].scoreboard`.
+
+The tiers that `check_tradingview_parity` gives your own list stand [further down](#check_tradingview_parity--grade-your-tradingview-results). Its top tier, *excellent*, asks for a little less than the comparison above, where every single trade is the same.
 
 **A PineScript backtest is computed external data, not stable knowledge** — it depends on the user's strategy source and their OHLCV, and it must be reproducible. That is a tool call, not a recall task.
 
@@ -455,10 +457,10 @@ is not a native-engine parity proof.
 
 The harness CLI prints the engine failure code, but the parity tool does not yet return that code.
 
-**Checked against 312 strategies with TradingView's own trade lists**, on release 2.0.1
-(2026-12-25): called over stdio with only the inputs below, the tool returns the recorded
-tier, *excellent*, for all 283 of them that these inputs can express. Every release repeats
-this for a stratified sample of 30.
+**The tool itself is checked, too.** On release 2.0.1 (2026-12-25) we called it over stdio with
+only the inputs below, for the 283 strategies of our own set that these inputs can express:
+each time it returned the recorded tier, *excellent*. Every release repeats this for a
+stratified sample of 30.
 
 ```jsonc
 {
