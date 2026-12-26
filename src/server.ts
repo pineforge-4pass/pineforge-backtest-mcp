@@ -31,6 +31,7 @@ import {
   SyminfoArgSchema,
   appliedWarnings,
   describeInstrument,
+  factsOf,
   instrumentFromBinance,
   redactCredentials,
   removeSidecar,
@@ -682,7 +683,7 @@ async function fetchBinanceOhlcv(args: FetchOhlcvArgs): Promise<unknown> {
 }
 
 // The instrument of a fetched CSV, written next to it (<csv>.instrument.json) for
-// backtest_pine to find. A failure here never fails the fetch: the CSV is already
+// backtest_pine to tell of. A failure here never fails the fetch: the CSV is already
 // written, and a stale sidecar of an earlier file at this path is removed.
 async function recordInstrument(
   csvPath: string,
@@ -698,7 +699,10 @@ async function recordInstrument(
     instrument.source = { ...instrument.source!, fetched_at: new Date().toISOString() };
     return {
       instrument, path: await writeSidecar(csvPath, instrument, feed),
-      warnings: [`no lot size recorded for Binance ${market} ${name} (${NO_LOT_REASON}). ${LOT_HINT}`],
+      warnings: [
+        `Recorded from Binance's public list, for you to state; no run uses it by itself: \`"syminfo": ${JSON.stringify(factsOf(instrument))}\`. ` +
+        `The lot size isn't in it (${NO_LOT_REASON}). ${LOT_HINT}`,
+      ],
     };
   } catch (e) {
     await removeSidecar(csvPath).catch(() => undefined);
@@ -707,8 +711,8 @@ async function recordInstrument(
       instrument: unresolvedInstrument(why),
       path: null,
       warnings: [
-        `no instrument recorded next to the CSV (${why}): backtest_pine will not know its tick size and currencies; ` +
-        "pass `symbol` or `syminfo` to it",
+        `no instrument recorded next to the CSV (${why}): backtest_pine can't tell you its tick size and currencies; ` +
+        "state what you know of them as `syminfo`",
       ],
     };
   }
@@ -821,35 +825,32 @@ const ParamGridSchema = z.record(
 const MarketSchema = z.enum(["spot", "usdt_perp"]);
 const IntervalSchema = z.enum(BINANCE_INTERVALS);
 
-// Where the instrument's numbers come from, in the words the tool texts and the README share.
-const TICK_SOURCE =
-  "The tick size and currencies of a Binance symbol come from Binance's public exchangeInfo (or from the sidecar " +
-  "next to a CSV fetched by fetch_binance_ohlcv).";
-const LOT_AND_TICK_SOURCES = TICK_SOURCE +
-  " The lot size is yours to give, as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
+// Whose word an instrument is, in the words the tool texts and the README share.
+const TOLD_NOT_USED =
+  "What Binance's public exchangeInfo says of a Binance symbol (tick size, type, currencies, point value) is told in the " +
+  "result, as the `syminfo` to pass on; no run uses it before you state it.";
+const YOURS_TO_STATE = TOLD_NOT_USED +
+  " The lot size is not in that list: state it as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
   "`syminfo.mincontract`). Without one the result says so.";
 
 // The instrument of a backtest (shared by backtest_pine and backtest_pine_grid).
 const instrumentArgs = {
   symbol: z.string().min(2).max(40).optional().describe(
-    "Binance symbol the CSV holds, e.g. 'BTCUSDT'. " + LOT_AND_TICK_SOURCES + " Binance's own lot step is not " +
-    "taken for it: TradingView's is another one for most symbols. " +
+    "Binance symbol the CSV holds, e.g. 'BTCUSDT', if you want to be told what Binance's list has of it. " + YOURS_TO_STATE +
+    " Binance's own lot step is not told as one: TradingView's is another one for most symbols. " +
     "Without a lot size the engine cuts an order down to six significant digits, and trades can differ from " +
-    "TradingView's. A CSV written by " +
-    "fetch_binance_ohlcv needs no `symbol`: its tick size and currencies are recorded next to it " +
-    "(<csv>.instrument.json) and used. The run goes ahead without a lot grid " +
-    "and says so in `warnings` and `instrument`."
+    "TradingView's; the run goes ahead and says so in `warnings` and `instrument`. A CSV written by " +
+    "fetch_binance_ohlcv needs no `symbol`: the same is recorded next to it (<csv>.instrument.json) and told."
   ),
   market: MarketSchema.optional().describe(
     "'spot' (default; a warning says when it is assumed) or 'usdt_perp'; the Binance market `symbol` is looked " +
     "up in. A CSV fetched by fetch_binance_ohlcv for the same symbol keeps the market it was fetched for."
   ),
   syminfo: SyminfoArgSchema.optional().describe(
-    "The instrument's own values, for a CSV of any other instrument; they win over what `symbol` or the CSV's " +
-    "sidecar gives. Applied to the engine: qty_step (the lot grid) and mincontract, mintick, " +
+    "What you state of the instrument, and all that a run gets of it: qty_step (the lot grid) and mincontract, mintick, " +
     "pointvalue, type, currency, basecurrency. Without a qty_step (or mincontract) the lot grid stays off " +
-    "and the result carries a warning; without a mintick the engine's 0.01 applies, and the result says so when the " +
-    "file's prices move in another step. ticker, tickerid, " +
+    "and the result carries a warning; without a mintick the engine's 0.01 applies, and the result says so when " +
+    "Binance's list has a price step for it or the file's prices move in another step. ticker, tickerid, " +
     "timezone and session are not applied (engine defaults)."
   ),
 };
@@ -1154,10 +1155,10 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "(initial_capital, commission_value, default_qty_value, pyramiding, " +
         "slippage, default_qty_type, commission_type, process_orders_on_close). " +
         "Returns the parsed JSON report (summary, trades, applied_inputs, " +
-        "applied_overrides, applied_runtime, elapsed_seconds). The instrument matters: pass `symbol` " +
-        "(a Binance symbol) and `syminfo` (your own qty_step, mintick, ...); a CSV from fetch_binance_ohlcv " +
-        "carries its tick size and currencies. " + LOT_AND_TICK_SOURCES + " `syminfo` goes over all of it. " +
-        "The result's `instrument` shows what the engine was given and where it is from, `instrument_text` the same " +
+        "applied_overrides, applied_runtime, elapsed_seconds). The instrument matters: state it in `syminfo` " +
+        "(qty_step, mintick, ...); a run uses that and nothing else. For a `symbol` of Binance's or a CSV from " +
+        "fetch_binance_ohlcv the result gives you the line to pass on. " + YOURS_TO_STATE + " " +
+        "The result's `instrument` shows what the engine was given, `instrument_text` the same " +
         "in one line; the engine's own record of what it applied is applied_runtime.syminfo. When the lot grid is " +
         "unknown the result has a `warnings` entry. If the report is too large to " +
         "return inline it is written to report_path and a compact summary " +
@@ -1218,8 +1219,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "of {inputs, overrides, summary, elapsed_seconds} entries sorted by `sort_by` " +
         "descending, plus the top entry under `best`. Cap: max_combinations (default " +
         "64). Takes the same `symbol` / `market` / `syminfo` as backtest_pine and applies the instrument to " +
-        "every combination (the result's `instrument` shows it). " + LOT_AND_TICK_SOURCES + " `syminfo` goes over " +
-        "all of it. " + concurrencyHelp,
+        "every combination (the result's `instrument` shows it). " + YOURS_TO_STATE + " " + concurrencyHelp,
       inputSchema: {
         source: z.string().describe("PineScript v6 source."),
         ohlcv_csv_path: z.string().describe("Path to OHLCV CSV (same format as backtest_pine)."),
@@ -1300,8 +1300,9 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "gets a warning that fills inside bars may differ from TradingView's. Settings the XLSX Properties sheet states " +
         "are used; an explicit input that disagrees with one is an error. The run needs the symbol's lot size and " +
         "price step and uses only what you say: `syminfo` (qty_step, mintick, ...). " +
-        "An XLSX report states the price step itself. " + TICK_SOURCE + " Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which " +
-        "your list's sizes and your bars' prices move, as the `syminfo` to pass on if they are the symbol's. The result's " +
+        "An XLSX report states the price step itself. Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which " +
+        "your list's sizes and your bars' prices move, as the `syminfo` to pass on if they are the symbol's; for a BINANCE ticker what " +
+        "Binance's public exchangeInfo says of it (price step, type, currencies, point value) stands in the same line. The result's " +
         "`applied_instrument` shows what was applied. " + parityWhere,
       inputSchema: {
         pine: z.string().describe("The Pine v6 strategy source TradingView ran (at most 262,144 bytes of UTF-8)."),
@@ -1346,8 +1347,8 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
           "How many mismatching trades to list (default 10, at most 50); the counts are always complete."
         ),
         syminfo: SyminfoArgSchema.optional().describe(
-          "The instrument's own values (qty_step, mintick, pointvalue, ...), as in backtest_pine: they win over " +
-          "what the symbol gives, and are the whole instrument for a market other than Binance."
+          "What you state of the instrument (qty_step, mintick, pointvalue, ...), as in backtest_pine: beside what an XLSX " +
+          "report states, all that the run uses."
         ),
         ohlcv_csv: z.string().optional().describe(
           "Your bars as CSV text: header timestamp,open,high,low,close,volume (epoch ms), or " +
@@ -1382,9 +1383,9 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "in UNIX ms UTC). Supports `spot` and `usdt_perp` (USDT-margined " +
         "perpetual futures). Requests larger than 1000 bars are paginated " +
         "automatically. Also records the symbol's tick size and currencies, from Binance's public exchangeInfo, " +
-        "in <output_path>.instrument.json, which backtest_pine and " +
-        "backtest_pine_grid pick up; the result's `instrument` shows what was recorded. The lot size is not in it: " +
-        "give it as `syminfo.qty_step`. The output path must " +
+        "in <output_path>.instrument.json; the result's `warnings` give them as the `syminfo` to pass to backtest_pine and " +
+        "backtest_pine_grid, which use nothing that you don't state. The lot size is not in it: " +
+        "add it as `qty_step`. The output path must " +
         "live inside the MCP cwd unless PINEFORGE_ALLOW_ANYWHERE=1.",
       inputSchema: {
         symbol: z.string().min(2).describe("Binance symbol, e.g. 'BTCUSDT'. Use binance_symbols to validate."),

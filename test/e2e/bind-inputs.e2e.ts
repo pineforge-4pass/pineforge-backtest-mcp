@@ -62,10 +62,10 @@ const controlBytes = "public disposable access control\n";
 
 const csv = madeBars();
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
-const sourceOf = { kind: "tradingview", market: "spot", symbol: "BTCUSDT" };
 const step = 0.00002; // a made lot size
-const instrument = { schema: "pineforge-instrument/v1", resolved: true, qty_step: step, mincontract: step,
-  mintick: 0.01, pointvalue: 1, type: "crypto", currency: "USDT", basecurrency: "BTC", source: sourceOf };
+const syminfo = { qty_step: step, mincontract: step, mintick: 0.01, pointvalue: 1, type: "crypto", currency: "USDT", basecurrency: "BTC" };
+/** What stands in a sidecar beside the bars; the runs state it themselves. */
+const instrument = { schema: "pineforge-instrument/v1", resolved: true, ...syminfo, source: { kind: "tradingview", market: "spot", symbol: "BTCUSDT" } };
 
 function snapshot(path: string) {
   const s = lstatSync(path);
@@ -206,7 +206,7 @@ function assertBacktestBinds(c: Case, e: any, prefix: string, path: string, hasI
 
 function applied(report: any) {
   assert.equal(report.applied_runtime.syminfo.qty_step, step);
-  assert.deepEqual(report.instrument.source, { ...sourceOf, via: "sidecar" });
+  assert.deepEqual(report.instrument.source, { kind: "user" });
   assert.deepEqual(report.fingerprint.provenance.runtime.syminfo, report.applied_runtime.syminfo);
   assert.ok(report.trades.length > 0);
   assert.ok(report.trades.every((t: any) => t.qty >= step && Math.abs(t.qty / step - Math.round(t.qty / step)) < 1e-7));
@@ -231,7 +231,7 @@ for (const [label, mask, mode] of [
     const path = c.feed(mode, true);
     const client = await c.launch(mask, privacy ? { PF_BIND_CONTROL: c.controlPath! } : {});
     await use(c, client, async () => {
-      const result = await backtest(c, client, "mcp", path);
+      const result = await backtest(c, client, "mcp", path, { syminfo });
       const events = c.observe();
       const tr = events.find((e) => e.mounts["/in/strategy.pine"]);
       const run = events.find((e) => e.mounts["/in/strategy.cpp"]);
@@ -289,7 +289,7 @@ test("parallel grids have complete, distinct request inputs", async () => {
     const requests = await Promise.allSettled([19, 20].map(async (length) => ({
       length,
       call: await backtest(c, client, `mcp-${length}`, path,
-        { inputs: { "Fast Length": submitted(length) }, concurrency: 2, include_trades: true }, "backtest_pine_grid"),
+        { syminfo, inputs: { "Fast Length": submitted(length) }, concurrency: 2, include_trades: true }, "backtest_pine_grid"),
     })));
     for (const r of requests) {
       assert.equal(r.status, "fulfilled");
@@ -305,7 +305,7 @@ test("parallel grids have complete, distinct request inputs", async () => {
       assert.deepEqual([...returned].sort(), submitted(length).map(String).sort(),
         `request ${length}: rows are not its own two combinations`);
       assert.deepEqual([report.total_combinations, report.succeeded, report.failed], [2, 2, 0]);
-      assert.deepEqual(report.instrument.source, { ...sourceOf, via: "sidecar" });
+      assert.deepEqual(report.instrument.source, { kind: "user" });
       assert.ok(report.results.every((row: any) => row.ok && row.trades.length > 0 &&
         row.trades.every((t: any) => t.qty >= step && Math.abs(t.qty / step - Math.round(t.qty / step)) < 1e-7)));
     }
@@ -530,7 +530,7 @@ test("local stdio still runs a 0600 feed and both parity inputs under 077 with n
     save(join(c.traces, "engine-info.json"), info);
     assert.notEqual(info.isError, true);
     assert.equal(JSON.parse((info.content as Array<{ text: string }>)[0]!.text).mode, "local");
-    const result = await backtest(c, client, "mcp-backtest", path);
+    const result = await backtest(c, client, "mcp-backtest", path, { syminfo });
     assert.notEqual(result.raw.isError, true, result.text);
     assert.equal(result.report?._meta.image, "local");
     applied(result.report);

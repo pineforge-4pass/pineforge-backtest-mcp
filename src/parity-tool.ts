@@ -16,13 +16,15 @@ import {
   STRING_KEYS,
   describeInstrument,
   settleInstrument,
-  unresolvedInstrument,
+  toldText,
+  unstated,
   type Instrument,
   type InstrumentRequest,
   type Resolution,
   type UserSyminfo,
 } from "./instrument.js";
 import {
+  DEFAULT_PRICE_STEP,
   ParityInputError,
   declaresMagnifier,
   magnifiesChart,
@@ -58,7 +60,7 @@ export interface ParityToolArgs {
   ohlcv_csv_path?: string;
   magnifier_ohlcv_csv?: string;
   magnifier_ohlcv_csv_path?: string;
-  /** The instrument's own values (lot size, tick size, ...); they win over what the symbol resolves. */
+  /** What the user states of the instrument (lot size, tick size, ...): beside what an XLSX export states, all that the run gets. */
   syminfo?: UserSyminfo;
 }
 
@@ -69,8 +71,8 @@ export interface ParityDeps {
   fetchBinanceCsv(market: "spot" | "usdt_perp", symbol: string, interval: string,
     startMs: number, endMs: number, limit: number): Promise<{ csv: string; bars: number }>;
   /**
-   * The instrument of a Binance symbol, or (no symbol) of the sidecar next to the user's bars file
-   * (src/instrument.ts). Omitted: no instrument is passed to the grading core.
+   * The instrument that the user states, and what is told beside it: of a Binance symbol, or (no symbol) from the sidecar
+   * next to the user's bars file (src/instrument.ts). Omitted: no instrument is passed to the grading core.
    */
   resolveInstrument?(req: InstrumentRequest, csvPath: string | undefined, inputPath?: string): Promise<Resolution>;
 }
@@ -145,7 +147,7 @@ async function firstLine(path: string): Promise<string> {
 interface Bars {
   path: string;
   source: string;
-  /** The user's own bars file, if that is where they came from (its sidecar may name the instrument). */
+  /** The user's own bars file, if that is where they came from (its sidecar may tell of the instrument). */
   origin?: string;
   /** The exact caller bytes read by this request, before any format conversion. */
   snapshot?: string;
@@ -257,10 +259,9 @@ async function findBars(
 }
 
 /**
- * The instrument the grading core runs on: the Binance symbol the TradingView ticker names (spot, or `.P` USD-M),
- * resolved as backtest_pine does (Binance's tick size and currencies, the lot size only from the user); without a
- * ticker, the sidecar of the user's own bars file. The user's `syminfo`, and what their XLSX export states of the
- * symbol, go over each of them. Any other exchange has no source here: unresolved, unless `syminfo` gives the grid.
+ * The instrument the grading core runs on: what the user's `syminfo` and their XLSX export state of the symbol, and nothing
+ * else. What Binance's public list says of a BINANCE ticker, or without a ticker the sidecar of the user's own bars file, is
+ * told beside it, as in backtest_pine. Of any other exchange only the user's own prices tell something.
  */
 export async function parityInstrument(
   args: ParityToolArgs,
@@ -275,12 +276,7 @@ export async function parityInstrument(
     if (t.exchange === "BINANCE") {
       return deps.resolveInstrument({ symbol: t.symbol, market: t.perpetual ? "usdt_perp" : "spot", ...asked }, undefined);
     }
-    return settleInstrument({
-      base: unresolvedInstrument(`no instrument source for ${t.exchange ?? "a ticker without an exchange"}`),
-      user: args.syminfo,
-      label: t.ticker,
-      pricesPath: bars.path,
-    });
+    return settleInstrument({ user: args.syminfo, label: t.ticker, pricesPath: bars.path });
   }
   return deps.resolveInstrument(asked, bars.origin, bars.snapshot);
 }
@@ -295,11 +291,10 @@ export function coreInstrument(i: Instrument): Record<string, unknown> {
   for (const k of [...NUMBER_KEYS, ...STRING_KEYS]) if (i[k] !== undefined) out[k] = i[k];
   const s = i.source;
   if (s) {
-    const where = s.kind === "user" && s.base ? s.base : s;
     out.source = {
       kind: s.kind,
-      ...(where.market ? { venue: where.market === "usdt_perp" ? "binance_usdt_perp" : "binance_spot" } : {}),
-      ...(where.symbol ? { symbol: where.symbol } : {}),
+      ...(s.market ? { venue: s.market === "usdt_perp" ? "binance_usdt_perp" : "binance_spot" } : {}),
+      ...(s.symbol ? { symbol: s.symbol } : {}),
       ...(s.dropped?.length ? { dropped: s.dropped.slice(0, 16) } : {}),
     };
   }
@@ -389,8 +384,21 @@ export async function checkParity(
     const instrument = await parityInstrument({ ...args, syminfo: s.syminfo }, s.symbol, bars, deps);
     if (instrument) {
       const seen = { qty_step: lotOfList(exp.csv), mintick: instrument.fileStep };
-      const question = factsQuestion(instrument.instrument, seen, args.syminfo);
-      if (question) throw new ParityInputError("facts_needed", question.message, { syminfo: question.syminfo });
+      // What is told of the symbol and stated by nobody goes into the same line, so that one word of the user's is enough:
+      // its price step too, which then goes before the step that the bars show. The lot size is the one of the user's list.
+      const told = unstated(instrument.told, s.syminfo);
+      const { qty_step: _lot, mincontract: _least, ...listed } = told?.facts ?? {};
+      const line = { ...listed, ...args.syminfo };
+      const question = factsQuestion({ mintick: listed.mintick, ...instrument.instrument }, seen, line);
+      if (question) {
+        throw new ParityInputError("facts_needed", question.message + (told ? ` ${toldText(told)}.` : ""), { syminfo: question.syminfo });
+      }
+      if (told && listed.mintick !== undefined && listed.mintick !== DEFAULT_PRICE_STEP) {
+        throw new ParityInputError("facts_needed", "This check needs the symbol's price step and uses only what you say. " +
+          `${toldText(told)}. If that is what the symbol's chart on TradingView has, call again with the same arguments and ` +
+          `\`"syminfo": ${JSON.stringify(line)}\`; if not, with the right price step: a script on that chart reads it as ` +
+          "`syminfo.mintick`. Nothing has run.", { syminfo: line });
+      }
     }
     if (chart && mayMagnify && declaresMagnifier(args.pine)) magnifier = await fetchMinutes(chart);
     const request: Record<string, unknown> = {
