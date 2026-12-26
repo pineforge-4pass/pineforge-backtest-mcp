@@ -96,8 +96,45 @@ function noBars(why: string): ParityInputError {
     "no_bars",
     `${why} Pass your own bars: ohlcv_csv (CSV text) or ohlcv_csv_path, with the header ` +
       `${ENGINE_HEADER} (timestamp in epoch ms) or TradingView's chart export time,open,high,low,close,Volume ` +
-      "(time in epoch seconds or ISO 8601).",
+      "(time in epoch seconds, or ISO 8601 with its offset).",
   );
+}
+
+/** A day alone, or a day and a time with their offset: 2025-12-01, 2025-12-01T13:15:00+08:00, 2025-12-01 05:15Z. */
+const MOMENT = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:(Z)|([+-]\d{2})(?::?(\d{2}))?))?$/i;
+
+/** Why a time without an offset is refused: whose clock would read it, and the same time written out for that clock and for another one. */
+function withoutOffset(cell: string, readHere: number): string {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const here = -new Date(readHere).getTimezoneOffset(); // minutes ahead of UTC
+  const wall = readHere + here * 60_000; // the time as it stands in the file, taken as UTC
+  const pad = (n: number) => String(Math.trunc(Math.abs(n))).padStart(2, "0");
+  const written = (ahead: number, whose: string) =>
+    `${new Date(wall).toISOString().slice(0, 19)}${ahead === 0 ? "Z" : `${ahead < 0 ? "-" : "+"}${pad(ahead / 60)}:${pad(ahead % 60)}`} ` +
+    `(in seconds ${wall / 1000 - ahead * 60}) if it is ${whose === "UTC" ? "UTC" : `the time of ${whose}`}`;
+  return `the time "${cell.slice(0, 40)}" has no offset, so the clock of this computer (${zone}) would decide which moment is meant, and another ` +
+    `computer would read another one. Write it with its offset: ${written(here, zone)}, ${here === 0 ? written(480, "Asia/Taipei") : written(0, "UTC")}.`;
+}
+
+/**
+ * The open time of a bar in epoch ms, from a cell of a chart export's `time`: seconds since 1970, or a day and a time with their
+ * offset. A day alone is that day in UTC. Everything else would be read by the clock of this computer, so it is refused.
+ */
+function openTime(cell: string, row: number): number {
+  const refuse = (why: string) => new ParityInputError("no_bars", `Bars row ${row}: ${why}`);
+  if (/^(19|20)\d{6}$/.test(cell)) {
+    throw refuse(`${cell} looks like a day, but a number in the column time is seconds since 1970. Write ${cell.replace(/^(....)(..)(..)$/, "$1-$2-$3")}.`);
+  }
+  if (/^\d+(\.\d+)?$/.test(cell)) {
+    if (Number(cell) < 1e11) return Math.round(Number(cell) * 1000);
+    throw refuse(`the column time holds seconds since 1970, and ${cell} is too large for that. If it is milliseconds, name the column timestamp.`);
+  }
+  const [, day, time, utc, hours, minutes = "00"] = MOMENT.exec(cell) ?? [];
+  const ms = Date.parse(time ? `${day}T${time}${utc ? "Z" : `${hours}:${minutes}`}` : day ?? "");
+  if (Number.isFinite(ms)) return ms;
+  const readHere = Date.parse(cell);
+  throw refuse(Number.isFinite(readHere) ? withoutOffset(cell, readHere)
+    : "the time can't be read. Write it as year, month, day, time and offset, such as 2025-12-01T13:15:00+08:00, or in seconds since 1970.");
 }
 
 /** Engine CSV text from TradingView's "Export chart data" CSV. */
@@ -109,9 +146,7 @@ function fromTradingViewChart(text: string): string {
   const out = [ENGINE_HEADER];
   for (let i = 1; i < lines.length; i++) {
     const f = lines[i]!.split(",");
-    const t = (f[it] ?? "").trim();
-    const ms = /^\d+(\.\d+)?$/.test(t) ? Math.round(Number(t) * 1000) : Date.parse(t);
-    if (!Number.isFinite(ms)) throw noBars(`Bars row ${i + 1}: the time is neither epoch seconds nor ISO 8601.`);
+    const ms = openTime((f[it] ?? "").trim(), i + 1);
     const nums = [io, ih, il, ic].map((j) => (f[j] ?? "").trim());
     if (nums.some((v) => !/^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(v))) {
       throw noBars(`Bars row ${i + 1} has a missing or non-numeric price.`);

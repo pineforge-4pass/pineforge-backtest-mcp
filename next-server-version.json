@@ -1,4 +1,4 @@
 {
-  "after": "0.9.52",
-  "reason": "A run no longer takes the price step, type, currencies and point value of a Binance symbol by itself: the result gives them as the `syminfo` to pass on, and a run uses only what is stated there."
+  "after": "0.9.53",
+  "reason": "check_tradingview_parity refuses times without an offset in a price file (2025-12-01T13:15:00): until now the clock of the user's computer decided which moment was meant, so one file got different grades on different computers. The refusal shows the time as it has to be written."
 }
