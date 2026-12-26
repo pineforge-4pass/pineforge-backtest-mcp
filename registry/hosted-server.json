@@ -1,0 +1,14 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.pineforge-4pass/pineforge",
+  "title": "PineForge, hosted: Pine Script v6 backtests",
+  "description": "Backtest Pine Script v6 on your own price file and check the trades against a TradingView export.",
+  "version": "1.0.0",
+  "websiteUrl": "https://mcp.pineforge.dev/",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.pineforge.dev/mcp"
+    }
+  ]
+}

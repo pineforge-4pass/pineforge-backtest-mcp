@@ -1,0 +1,34 @@
+name: Registry entry of the hosted server
+
+# Started by hand: enters registry/hosted-server.json into the official MCP Registry, or finds it there already.
+# A release never does it, for that server has no package. The login is this repository's own.
+on:
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: registry-hosted
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install mcp-publisher
+        run: |
+          curl -fL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar xz mcp-publisher
+      - name: Validate, login (GitHub OIDC), publish, read back
+        run: |
+          ./mcp-publisher validate registry/hosted-server.json
+          ./mcp-publisher login github-oidc
+          node scripts/registry-hosted.mjs
