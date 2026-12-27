@@ -10,12 +10,15 @@ import { readFileSync } from "node:fs";
 export const TOOL = "check_tradingview_parity";
 const CALL_TIMEOUT_MS = Number(process.env.PF_E2E_CALL_TIMEOUT_MS ?? 1_200_000);
 
+/** The server under test asks nobody for symbols or prices unless whoever starts it names an address: the stand-in's (binance-stub.ts), or a mirror's. */
+const NOBODY = { PINEFORGE_BINANCE_SPOT_URL: "http://127.0.0.1:9", PINEFORGE_BINANCE_FAPI_URL: "http://127.0.0.1:9" };
+
 export async function connect(opts: { env?: Record<string, string>; cwd?: string; argv?: string[] } = {}): Promise<Client> {
   const argv = opts.argv ?? (JSON.parse(process.env.PF_E2E_SERVER ?? '["node","dist/index.js"]') as string[]);
   const transport = new StdioClientTransport({
     command: argv[0]!,
     args: argv.slice(1),
-    env: { ...(process.env as Record<string, string>), ...(opts.env ?? {}) },
+    env: { ...NOBODY, ...(process.env as Record<string, string>), ...(opts.env ?? {}) },
     cwd: opts.cwd,
     stderr: "inherit",
   });

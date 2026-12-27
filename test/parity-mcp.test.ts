@@ -8,8 +8,8 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createServer } from "../src/server.js";
 import type { EngineRunner, ParityCall } from "../src/engine.js";
+import { binanceStub, type BinanceStub } from "./e2e/binance-stub.js";
 import { reportXlsx, SAMPLE_PROPERTIES, zip } from "./fixtures/parity/xlsx.js";
 
 const CSV = readFileSync(new URL("./fixtures/parity/tv_trades.csv", import.meta.url), "utf8");
@@ -33,6 +33,7 @@ const runner = {
 } as unknown as EngineRunner;
 
 let client: Client;
+let binance: BinanceStub; // stands in for Binance, in whose list the server looks a symbol up
 let outside: string;   // a folder outside cwd
 let inside: string;    // a folder inside cwd
 const syminfo = { qty_step: 1, mintick: 1 };
@@ -52,6 +53,10 @@ before(async () => {
   symlinkSync(join(outside, "new.csv"), join(inside, "dangle.csv"));
   symlinkSync(join(outside, "missing-dir"), join(inside, "dangle-dir"));
   writeFileSync(join(inside, "bars.csv"), BARS);
+  // The server reads the two addresses when it is loaded.
+  binance = await binanceStub(BARS);
+  Object.assign(process.env, binance.env);
+  const { createServer } = await import("../src/server.js");
   const [a, b] = InMemoryTransport.createLinkedPair();
   await createServer(runner, { imageTools: false }).connect(b);
   client = new Client({ name: "parity-mcp-test", version: "0.0.0" });
@@ -60,6 +65,7 @@ before(async () => {
 
 after(async () => {
   await client?.close();
+  await binance?.close();
   rmSync(inside, { recursive: true, force: true });
   rmSync(outside, { recursive: true, force: true });
 });
@@ -151,6 +157,8 @@ test("XLSX Properties range in a DST fold: entry inside it is not 'before the ra
   assert.equal(req.range_end_ms, 1761439500000);
   const same = await parity({ pine: PINE, tradingview_trades: xlsx, chart_timezone: "Europe/Berlin", range_start: "2025-10-26T00:15:00Z", syminfo, ohlcv_csv_path: join(inside, "bars.csv") });
   assert.equal(same.isError, false, same.text);
+  assert.deepEqual(binance.hits, ["/fapi/v1/exchangeInfo"], "the symbol that the export names is looked up in the list of its market, which is then kept");
+  assert.match(r.text, /Binance's public list \(usdt_perp ETHUSDT\)/, "and the answer tells what stands there");
 });
 
 test("dangling symlinks are refused for reads and writes (check_tradingview_parity, fetch_binance_ohlcv)", async () => {

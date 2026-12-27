@@ -24,7 +24,7 @@
     "predev": "npm run sync-version",
     "dev": "tsx src/index.ts",
     "prepublishOnly": "npm run build",
-    "test": "node --import tsx --test 'test/**/*.test.ts'",
+    "test": "node --import tsx --import ./test/wall.mjs --test 'test/**/*.test.ts'",
     "test:e2e:parity": "node --import tsx --test test/e2e/parity-stdio.e2e.ts",
     "test:e2e:syminfo": "node --import tsx --test test/e2e/syminfo-stdio.e2e.ts",
     "test:e2e:parity-negative": "node --import tsx --test test/e2e/parity-negative.e2e.ts"
