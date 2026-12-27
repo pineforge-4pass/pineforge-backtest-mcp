@@ -1,17 +1,20 @@
-/** Real-engine magnifier regressions over MCP stdio; Binance is not mocked. */
+/** Real-engine magnifier regressions over MCP stdio; Binance is a stand-in (binance-stub.ts). */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { binanceStub } from "./binance-stub.js";
 import { callParity, connect } from "./client.js";
 
 const start = Date.UTC(2026, 8, 1);
 const header = "timestamp,open,high,low,close,volume\n";
-const chart = header + Array.from({ length: 3 }, (_, i) =>
+const chartFrom = (start: number) => header + Array.from({ length: 3 }, (_, i) =>
   `${start + i * 900_000},100,${i === 2 ? 120 : 101},99,100,15\n`).join("");
-const fineRows = Array.from({ length: 45 }, (_, i) =>
+const fineFrom = (start: number) => Array.from({ length: 45 }, (_, i) =>
   `${start + i * 60_000},100,${i === 36 ? 120 : 101},99,100,1\n`);
+const chart = chartFrom(start);
+const fineRows = fineFrom(start);
 const pine = `//@version=6
 strategy("tail", use_bar_magnifier=((true)), initial_capital=10000, default_qty_type=strategy.fixed, default_qty_value=1)
 if bar_index == 0
@@ -66,7 +69,8 @@ test("the magnifier reads the final chart bar's tail; user feeds and missing-fee
 });
 
 test("a script that declares the magnifier has its chart and 1-minute bars fetched from Binance, however it declares it", async () => {
-  // Half an hour keeps the live fetch small. The made trades don't lie on that market's prices: no tier is judged here.
+  const day = Date.UTC(2025, 2, 31);
+  const binance = await binanceStub({ "15m": chartFrom(day), "1m": header + fineFrom(day).join("") });
   const request = { ...args, ohlcv_csv: undefined, symbol: "BINANCE:ETHUSDT.P", range_start: "2025-03-31T00:00:00Z", range_end: "2025-03-31T00:30:00Z",
     tradingview_trades: args.tradingview_trades.replaceAll("2026-09-01", "2025-03-31") };
   const variants: Array<[string, string]> = [
@@ -77,7 +81,7 @@ test("a script that declares the magnifier has its chart and 1-minute bars fetch
     ["a constant that is true", pine.replace("strategy(", "fine = true\nstrategy(").replace("((true))", "fine")],
   ];
   assert.ok(variants[2]![1].includes('fine = true\nstrategy("tail", use_bar_magnifier=fine,'));
-  const client = await connect();
+  const client = await connect({ env: binance.env });
   try {
     const tiers: unknown[] = [];
     for (const [label, pine] of variants) {
@@ -88,11 +92,12 @@ test("a script that declares the magnifier has its chart and 1-minute bars fetch
       assert.match(String(out.data?.magnifier_bars_source), /Binance.*1m/, label);
       assert.doesNotMatch(out.formatted, /ran without one/);
       tiers.push([out.data?.tier, out.data?.matched]);
-      console.log(`LIVE (${label}): tier ${out.data?.tier}, matched ${out.data?.matched}; ` +
+      console.log(`FETCHED (${label}): tier ${out.data?.tier}, matched ${out.data?.matched}; ` +
         `${out.data?.bars_source}; magnifier ${out.data?.magnifier_bars_source}; ${harnessLog(out.data)}`);
     }
-    assert.deepEqual(tiers, [tiers[0], tiers[0], tiers[0]]);
+    assert.deepEqual(tiers, [["excellent", 1], ["excellent", 1], ["excellent", 1]]);
   } finally {
     await client.close();
+    await binance.close();
   }
 });

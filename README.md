@@ -718,6 +718,9 @@ npm run build     # tsc; also writes the gitignored src/version.ts
 npm test
 ```
 
+The tests ask nobody outside your computer: a connection that leaves it is refused, and its test file
+ends red (`test/wall.mjs`).
+
 To build the image, use the committed image digest and version together:
 
 ```bash
