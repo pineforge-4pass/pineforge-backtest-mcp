@@ -31,6 +31,7 @@ import {
   type BinanceSymbolInfo,
   type Instrument,
 } from "../src/instrument.js";
+import { NOBODY_SAID as NO_HOURS_WARNING } from "./hours-words.js";
 
 const fixture = (name: string): BinanceSymbolInfo[] =>
   JSON.parse(readFileSync(new URL(`./fixtures/binance/${name}`, import.meta.url), "utf8")).symbols;
@@ -44,6 +45,8 @@ const NO_LOT_WARNING = (label: string) =>
   `instrument grid unavailable for ${label} (${NO_LOT}): order quantity is not floored to a lot size but cut down to six significant digits, ` +
   "so trades can differ from TradingView's. Pass the lot size as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
   "`syminfo.mincontract`).";
+/** A coin's market never closes, so nothing is said of its hours. */
+const COIN = { type: "crypto" };
 
 /** A Binance symbol with a lot size, as the sidecar of an earlier version has it: TradingView's, or Binance's step. */
 function recorded(info: BinanceSymbolInfo, market: "spot" | "usdt_perp", lot: number, kind: "tradingview" | "exchange" = "tradingview"): Instrument {
@@ -139,10 +142,10 @@ test("a name that is not printable ASCII or too long is dropped, not applied", (
 // ─── the user's values ────────────────────────────────────────────────────
 
 test("syminfo argument: strict, positive, in range", () => {
-  const ok = SyminfoArgSchema.safeParse({ qty_step: 0.001, mintick: 0.5, type: "crypto", currency: "USDT", basecurrency: "BTC" });
+  const ok = SyminfoArgSchema.safeParse({ qty_step: 0.001, mintick: 0.5, type: "crypto", currency: "USDT", basecurrency: "BTC", timezone: "UTC", session: "24x7" });
   assert.equal(ok.success, true);
   for (const bad of [{ qty_step: 0 }, { qty_step: -1 }, { mintick: 1e13 }, { pointvalue: 1e-13 }, { type: "cré" },
-    { currency: "a".repeat(65) }, { timezone: "UTC" }, { session: "24x7" }, { qty_step: "0.01" },
+    { currency: "a".repeat(65) }, { time_zone: "UTC" }, { session: "0".repeat(1025) }, { qty_step: "0.01" },
     { ticker: "BTCUSDT" }, { tickerid: "BINANCE:BTCUSDT" }]) {
     assert.equal(SyminfoArgSchema.safeParse(bad).success, false, JSON.stringify(bad));
   }
@@ -176,7 +179,7 @@ test("a stated value that can't be used is dropped and named, never replaced", a
   const got = statedInstrument({ qty_step: 0, mintick: 0.5, currency: "\u00e9" });
   assert.deepEqual([got.resolved, got.qty_step, got.currency, got.mintick], [false, undefined, undefined, 0.5]);
   assert.deepEqual(got.source, { kind: "user", dropped: ["qty_step", "mincontract", "currency"] });
-  const { warnings } = await settleInstrument({ user: { qty_step: 0, mintick: 0.5 }, label: "L" });
+  const { warnings } = await settleInstrument({ user: { qty_step: 0, mintick: 0.5, ...COIN }, label: "L" });
   assert.equal(warnings.length, 2);
   assert.equal(warnings[0], NO_LOT_WARNING("L"));
   assert.match(warnings[1]!, /^instrument values dropped .*: qty_step, mincontract; the engine's default applies to them$/);
@@ -448,22 +451,22 @@ test("where no tick size is known, the step of the file's prices is told as the 
   const fine = csv(["1000,0.12345,0.1236,0.1229,0.1235,7", "2000,0.1235,0.12395,0.1234,0.12385,9"]);
   const got = await resolveInstrument({}, fine, neverLookup);
   assert.deepEqual([got.instrument.mintick, got.fileStep], [undefined, 0.00005]);
-  assert.equal(got.warnings.length, 2, "one for the lot size, one for the tick size");
+  assert.deepEqual([got.warnings.length, got.warnings[2]], [3, NO_HOURS_WARNING], "one for the lot size, one for the tick size, one for the hours");
   assert.equal(got.warnings[1], "the instrument has no mintick, so the engine's default tick of 0.01 applies and rounds every fill to it " +
     "(a price below 0.01 fills at 0): pass `syminfo.mintick`. The prices in the file are multiples of 0.00005; if that is the symbol's price step: " +
     "`\"syminfo\": {\"mintick\":0.00005}`");
   // passed on, it is the user's
-  const passed = await resolveInstrument({ syminfo: { qty_step: 1, mintick: 0.00005 } }, fine, neverLookup);
+  const passed = await resolveInstrument({ syminfo: { qty_step: 1, mintick: 0.00005, ...COIN } }, fine, neverLookup);
   assert.deepEqual([passed.instrument.mintick, passed.fileStep, passed.warnings], [0.00005, undefined, []]);
 });
 
 test("a file whose prices move in 0.01 needs no word on the tick size: it is the engine's own", async () => {
-  const got = await resolveInstrument({ syminfo: { qty_step: 1 } }, csv(), neverLookup);
+  const got = await resolveInstrument({ syminfo: { qty_step: 1, ...COIN } }, csv(), neverLookup);
   assert.deepEqual([got.instrument.mintick, got.fileStep, got.warnings], [undefined, 0.01, []]);
 });
 
 test("a file whose prices show no step still has the warning, and `pricesPath` is the file that is read", async () => {
-  const got = await resolveInstrument({ syminfo: { qty_step: 1 } }, csv(["1000,1e-5,2e-5,1e-5,1e-5,1"]), neverLookup);
+  const got = await resolveInstrument({ syminfo: { qty_step: 1, ...COIN } }, csv(["1000,1e-5,2e-5,1e-5,1e-5,1"]), neverLookup);
   assert.equal(got.fileStep, undefined);
   assert.deepEqual(got.warnings, ["the instrument has no mintick, so the engine's default tick of 0.01 applies and rounds every fill to it " +
     "(a price below 0.01 fills at 0): pass `syminfo.mintick`"]);
@@ -504,7 +507,7 @@ test("a market that is given, either one, is not warned about; neither is a symi
   for (const market of ["spot", "usdt_perp"] as const) {
     assert.equal(await assumed({ symbol: "BTCUSDT", market, syminfo: { qty_step: 0.001 } }, csv(), lookupIn(market === "spot" ? SPOT : FAPI)), false, market);
   }
-  assert.deepEqual((await resolveInstrument({ syminfo: { qty_step: 0.5, mintick: 0.5 } }, csv(), neverLookup)).warnings, []);
+  assert.deepEqual((await resolveInstrument({ syminfo: { qty_step: 0.5, mintick: 0.5, ...COIN } }, csv(), neverLookup)).warnings, []);
   const path = csv();
   await writeSidecar(path, recorded(spot("ETHUSDT"), "spot", 0.0003), FEED);
   assert.equal(await assumed({}, path, neverLookup), false);
@@ -557,8 +560,8 @@ test("a user lot size silences the warning about the lot size; a user tick does 
 });
 
 test("syminfo alone never looks anything up", async () => {
-  const got = await resolveInstrument({ syminfo: { qty_step: 0.5, mintick: 0.5 } }, csv(), neverLookup);
-  assert.deepEqual(got, { instrument: { schema: INSTRUMENT_SCHEMA, resolved: true, qty_step: 0.5, mincontract: 0.5, mintick: 0.5, source: { kind: "user" } }, warnings: [] });
+  const got = await resolveInstrument({ syminfo: { qty_step: 0.5, mintick: 0.5, ...COIN } }, csv(), neverLookup);
+  assert.deepEqual(got, { instrument: { schema: INSTRUMENT_SCHEMA, resolved: true, qty_step: 0.5, mincontract: 0.5, mintick: 0.5, ...COIN, source: { kind: "user" } }, warnings: [] });
 });
 
 test("the sidecar next to the CSV is told, not used, with the lot size that an earlier version wrote there", async () => {
@@ -597,10 +600,10 @@ test("a sidecar without a lot size, or with the usual one of an earlier version 
 test("neither symbol nor sidecar nor syminfo: unresolved, warned, says what to pass; without a CSV path the label is the instrument", async () => {
   const got = await resolveInstrument({}, csv(), neverLookup);
   assert.deepEqual(got.instrument, { schema: INSTRUMENT_SCHEMA, resolved: false, reason: NO_LOT });
-  assert.equal(got.warnings.length, 1);
+  assert.equal(got.warnings.length, 2);
   assert.match(got.warnings[0]!, /^instrument grid unavailable for bars-\d+\.csv \(TradingView's lot size for this symbol was not given\): order quantity is not floored/);
   assert.match(got.warnings[0]!, /Pass the lot size as `syminfo\.qty_step` .*`syminfo\.mincontract`\)\.$/);
-  assert.deepEqual((await resolveInstrument({}, undefined, neverLookup)).warnings, [NO_LOT_WARNING("the instrument")]);
+  assert.deepEqual((await resolveInstrument({}, undefined, neverLookup)).warnings, [NO_LOT_WARNING("the instrument"), NO_HOURS_WARNING]);
 });
 
 test("a stale sidecar is not told, and the result says why", async () => {
@@ -611,6 +614,7 @@ test("a stale sidecar is not told, and the result says why", async () => {
   assert.deepEqual(got.warnings, [
     NO_LOT_WARNING(basename(path)),
     `the note beside your CSV was not read: ${basename(path)}.instrument.json was written for bars 1000..3000 and the CSV now holds 1000..9000`,
+    NO_HOURS_WARNING,
   ]);
 });
 
@@ -624,8 +628,9 @@ test("a symbol whose record has no price step: the rest is told, and the step of
 
 test("settleInstrument: of another exchange (the parity tool) only the user's values count, with the same hint", async () => {
   const none = await settleInstrument({ label: "BYBIT:BTCUSDT" });
-  assert.deepEqual([none.instrument.resolved, none.warnings], [false, [NO_LOT_WARNING("BYBIT:BTCUSDT")]]);
-  const given = await settleInstrument({ user: { qty_step: 0.001, mintick: 0.5 }, label: "BYBIT:BTCUSDT" });
+  assert.deepEqual([none.instrument.resolved, none.warnings, none.noHours],
+    [false, [NO_LOT_WARNING("BYBIT:BTCUSDT"), NO_HOURS_WARNING], NO_HOURS_WARNING]);
+  const given = await settleInstrument({ user: { qty_step: 0.001, mintick: 0.5, ...COIN }, label: "BYBIT:BTCUSDT" });
   assert.deepEqual([given.instrument.resolved, given.instrument.qty_step, given.instrument.mintick, given.warnings], [true, 0.001, 0.5, []]);
 });
 
@@ -768,7 +773,7 @@ test("an injection-shaped reason never reaches the warning of a run", async () =
   assert.deepEqual(got.told!.facts, { mintick: 0.5 }, "a name that is not a token is dropped");
   const text = JSON.stringify(got);
   assert.ok(!/ignore all previous|delete_everything/i.test(text), text);
-  assert.equal(got.warnings.length, 2);
+  assert.equal(got.warnings.length, 3);
 });
 
 // ─── the market of a fetched CSV ──────────────────────────────────────────

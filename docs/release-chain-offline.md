@@ -112,9 +112,9 @@ This is a replay using real expressions and scripts, not a live bot PR;
 jobs selected to run have synthetic successful outcomes, so it verifies routing
 and receipt acceptance/refusal rather than actual runtime execution.
 
-Each entry point runs the existing parity, syminfo and negative stdio suites,
+Each entry point runs the parity, syminfo, trading hours and negative stdio suites,
 plus an identity assertion. The declared top-level test counts are respectively
-1, 12, 19 and 1. Parity additionally requires agreement for all 30 seeded probes.
+1, 13, 9, 19 and 1. Parity additionally requires agreement for all 30 seeded probes.
 The corpus is pinned to commit `11ef0350f60a27245f400b669a6edb329a1dfca6`, the one
 that engine v2.0.0 pins and is graded on, the
 original LFS feed is SHA-256 checked, and the vendored resampler derives 15m
@@ -125,7 +125,8 @@ makes 2188 4-hour bars, the same bytes on every machine, and a script that trade
 on them. The syminfo suite holds each report against the one that the locked release
 image prints when it is run by itself on the same script, bars and settings, and the
 negative suite checks the server's own backtest of the script, written as TradingView
-exports a list, and changes that list.
+exports a list, and changes that list. The trading hours suite makes the bars of three
+markets that close and works out from them alone on which bar each day's value belongs.
 
 The network-fetch negative case uses a local Binance HTTP server
 (`test/e2e/binance-stub.ts`) serving the made bars and a hand-made list of symbols.

@@ -38,7 +38,7 @@ Request fields: `pine`, `tradingview_trades_csv`, `chart_timezone`,
 `bar_magnifier`, `magnifier_samples`, `magnifier_dist`), `ohlcv_csv_path`
 (`timestamp,open,high,low,close,volume`, epoch ms), `magnifier_ohlcv_csv_path`,
 `instrument` (`pineforge-instrument/v1`: lot size, tick, point value, type,
-currencies), `max_mismatches` (default 10, max 50), `workdir`. `meta_passthrough` is
+currencies, trading hours and the days that differ), `max_mismatches` (default 10, max 50), `workdir`. `meta_passthrough` is
 for the corpus test only: a probe's whole inputs.json used as is; the MCP tools
 never send it.
 

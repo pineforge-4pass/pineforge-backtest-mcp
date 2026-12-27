@@ -87,7 +87,8 @@ def main() -> int:
                       ("number out of range", {**inst, "mintick": 1e13}), ("zero number", {**inst, "pointvalue": 0}),
                       ("bool as number", {**inst, "qty_step": True}),
                       ("long string", {**inst, "basecurrency": "X" * 65}), ("non-ASCII string", {**inst, "currency": "USD\u20ae"}),
-                      ("unknown key", {**inst, "session": "24x7"}),
+                      ("unknown key", {**inst, "trading_hours": "24x7"}),
+                      ("long hours", {**inst, "session": "0" * 1025}), ("days not in a list", {**inst, "session_holidays": 20251127}),
                       ("ticker is not carried", {**inst, "ticker": "ETHUSDT"}),
                       ("tickerid is not carried", {**inst, "tickerid": "BINANCE:ETHUSDT.P"}),
                       ("unknown source key", {**inst, "source": {**inst["source"], "url": "x"}}),
@@ -97,6 +98,11 @@ def main() -> int:
     check("instrument -> runtime_overrides", meta.get("runtime_overrides") == {
         "qty_step": 0.0003, "mintick": 0.01, "pointvalue": 1, "type": "crypto", "currency": "USDT",
         "basecurrency": "ETH", "syminfo_metadata": {"mincontract": 0.0003}}, json.dumps(meta.get("runtime_overrides")))
+    hours = {"timezone": "America/New_York", "session": "0930-1600", "session_holidays": [20251127],
+             "session_corrections": [[20251128, "0930-1300"]]}
+    meta = pf.build_meta({**base, "instrument": {**inst, **hours}}, "UTC")
+    check("trading hours and days as they were given", {k: meta["runtime_overrides"].get(k) for k in hours} == hours,
+          json.dumps(meta.get("runtime_overrides")))
     meta = pf.build_meta({**base, "instrument": {"schema": "pineforge-instrument/v1", "resolved": False,
                                                  "reason": "no lot size", "mintick": 0.01}}, "UTC")
     check("unresolved instrument: only its valid fields", meta.get("runtime_overrides") == {"mintick": 0.01},
@@ -134,10 +140,10 @@ def main() -> int:
         except pf.UserError as e:
             check(f"grader offsets match zoneinfo for {name}", False, e.message)
     try:
-        pf.check_grader_zone("Japan", ZoneInfo("Asia/Tokyo"), span)
-        check("a name the grader falls back on is caught", False, "accepted")
+        pf.check_grader_zone("Asia/Taipei", ZoneInfo("Asia/Tokyo"), span)
+        check("a grader that reads a name as another zone is caught", False, "accepted")
     except pf.UserError as e:
-        check("a name the grader falls back on is caught", e.kind == "bad_timezone", e.kind)
+        check("a grader that reads a name as another zone is caught", e.kind == "bad_timezone", e.kind)
 
     # every numeric column the grader reads must be finite (no NaN reaches the JSON)
     for col, value in (("Net PnL USDT", "NaN"), ("Position size (qty)", "inf"), ("Net PnL USDT", "-Infinity")):

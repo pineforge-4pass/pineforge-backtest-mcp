@@ -10,12 +10,16 @@ import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import type { EngineRunner, ParamMap, RuntimeArgsLike } from "./engine.js";
 import { copyBindInput, writeBindInput } from "./bind-input.js";
-import { firstLine, rewrite } from "./csv-lines.js";
+import { cellsOf, firstLine, rewrite } from "./csv-lines.js";
+import { engineNotes } from "./engine-notes.js";
+import { PriceFileError, placeOf, rowOf, timesOf, type MarketClock, type PriceTimes } from "./price-file.js";
 import { HUB_ENGINE, HUB_IMAGE } from "./release.generated.js";
 import {
+  HOURS_KEYS,
   NUMBER_KEYS,
   STRING_KEYS,
   describeInstrument,
+  marketClock,
   settleInstrument,
   toldText,
   unstated,
@@ -96,77 +100,37 @@ function noBars(why: string): ParityInputError {
   return new ParityInputError(
     "no_bars",
     `${why} Pass your own bars: ohlcv_csv (CSV text) or ohlcv_csv_path, with the header ` +
-      `${ENGINE_HEADER} (timestamp in epoch ms) or TradingView's chart export time,open,high,low,close,Volume ` +
-      "(time in epoch seconds, or ISO 8601 with its offset).",
+      `${ENGINE_HEADER} (timestamp in epoch ms) or TradingView's chart export time,open,high,low,close,Volume.`,
   );
 }
 
-/** A day alone, or a day and a time with their offset: 2025-12-01, 2025-12-01T13:15:00+08:00, 2025-12-01 05:15Z. */
-const MOMENT = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:(Z)|([+-]\d{2})(?::?(\d{2}))?))?$/i;
-
-/** Why a time without an offset is refused: whose clock would read it, and the same time written out for that clock and for another one. */
-function withoutOffset(cell: string, readHere: number): string {
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const here = -new Date(readHere).getTimezoneOffset(); // minutes ahead of UTC
-  const wall = readHere + here * 60_000; // the time as it stands in the file, taken as UTC
-  const pad = (n: number) => String(Math.trunc(Math.abs(n))).padStart(2, "0");
-  const written = (ahead: number, whose: string) =>
-    `${new Date(wall).toISOString().slice(0, 19)}${ahead === 0 ? "Z" : `${ahead < 0 ? "-" : "+"}${pad(ahead / 60)}:${pad(ahead % 60)}`} ` +
-    `(in seconds ${wall / 1000 - ahead * 60}) if it is ${whose === "UTC" ? "UTC" : `the time of ${whose}`}`;
-  return `the time "${cell.slice(0, 40)}" has no offset, so the clock of this computer (${zone}) would decide which moment is meant, and another ` +
-    `computer would read another one. Write it with its offset: ${written(here, zone)}, ${here === 0 ? written(480, "Asia/Taipei") : written(0, "UTC")}.`;
-}
-
 /**
- * The open time of a bar in epoch ms, from a cell of a chart export's `time`: seconds since 1970, or a day and a time with their
- * offset. A day alone is that day in UTC. Everything else would be read by the clock of this computer, so it is refused.
+ * Writes the grading core's CSV from a file in another form, line by line: TradingView's "Export chart data" with its column `time`, or the
+ * core's own names in other capitals, in quotation marks or without a volume.
  */
-function openTime(cell: string, row: number): number {
-  const refuse = (why: string) => new ParityInputError("no_bars", `Bars row ${row}: ${why}`);
-  if (/^(19|20)\d{6}$/.test(cell)) {
-    throw refuse(`${cell} looks like a day, but a number in the column time is seconds since 1970. Write ${cell.replace(/^(....)(..)(..)$/, "$1-$2-$3")}.`);
-  }
-  if (/^\d+(\.\d+)?$/.test(cell)) {
-    if (Number(cell) < 1e11) return Math.round(Number(cell) * 1000);
-    throw refuse(`the column time holds seconds since 1970, and ${cell} is too large for that. If it is milliseconds, name the column timestamp.`);
-  }
-  const [, day, time, utc, hours, minutes = "00"] = MOMENT.exec(cell) ?? [];
-  const ms = Date.parse(time ? `${day}T${time}${utc ? "Z" : `${hours}:${minutes}`}` : day ?? "");
-  if (Number.isFinite(ms)) return ms;
-  const readHere = Date.parse(cell);
-  throw refuse(Number.isFinite(readHere) ? withoutOffset(cell, readHere)
-    : "the time can't be read. Write it as year, month, day, time and offset, such as 2025-12-01T13:15:00+08:00, or in seconds since 1970.");
-}
-
-/** Writes the engine's CSV from TradingView's "Export chart data" CSV, line by line. */
-async function convertChart(from: string, head: string, to: string): Promise<void> {
-  const names = head.replace("\uFEFF", "").split(",").map((h) => h.trim().toLowerCase());
-  const [it, io, ih, il, ic, iv] = ["time", "open", "high", "low", "close", "volume"].map((n) => names.indexOf(n)) as [number, number, number, number, number, number];
-  const cell = (cells: string[], at: number) => (cells[at] ?? "").trim();
+async function convertBars(from: string, head: string, to: string, times: Pick<PriceTimes, "place" | "read">): Promise<void> {
+  const prices = ["open", "high", "low", "close"].map((name) => placeOf(head, name)), volume = placeOf(head, "volume");
+  const names = cellsOf(head).length;
   let bars = 0;
   await rewrite(from, to, (line, row) => {
     if (row === 1) return ENGINE_HEADER;
     if (line.trim() === "") return undefined;
-    const f = line.split(",");
-    const ms = openTime(cell(f, it), row);
-    const nums = [cell(f, io), cell(f, ih), cell(f, il), cell(f, ic)];
+    const cells = rowOf(line, names, row), cell = (at: number) => (cells[at] ?? "").trim();
+    const ms = times.read(cell(times.place), row), nums = prices.map(cell), size = cell(volume);
     if (!nums.every((v) => NUMBER.test(v))) throw noBars(`Bars row ${row} has a missing or non-numeric price.`);
+    if (size !== "" && !NUMBER.test(size) && !/^nan$/i.test(size)) throw noBars(`Bars row ${row} has a volume that is no number.`);
     bars++;
-    return `${ms},${nums.join(",")},${NUMBER.test(cell(f, iv)) ? cell(f, iv) : "0"}`;
+    return `${ms},${nums.join(",")},${NUMBER.test(size) ? size : ""}`; // an empty one is na
   });
   if (!bars) throw noBars("The bars file has no rows.");
 }
 
 const NUMBER = /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/;
 
-type BarsFormat = "engine" | "tradingview";
-
-function barsFormat(firstLine: string): BarsFormat {
-  const cols = firstLine.replace(/^﻿/, "").toLowerCase().split(",").map((s) => s.trim());
-  if (ENGINE_HEADER.split(",").every((c, i) => cols[i] === c)) return "engine";
-  if (["time", "open", "high", "low", "close"].every((c, i) => cols[i] === c)) return "tradingview";
-  // The line itself is not echoed: the path may name any readable file.
-  throw noBars("The bars file's first line is neither header.");
+/** A cell of the core's own column `timestamp`, in a file whose first line isn't the core's. */
+function milliseconds(cell: string, row: number): number {
+  if (/^\d{1,15}$/.test(cell)) return Number(cell);
+  throw new PriceFileError(`"${cell.slice(0, 40)}" in the column timestamp is no whole number of milliseconds since 1970.`, row);
 }
 
 interface Bars {
@@ -176,6 +140,8 @@ interface Bars {
   origin?: string;
   /** The exact caller bytes read by this request, before any format conversion. */
   snapshot?: string;
+  /** How the times of the file were read, where it doesn't say their moment itself. */
+  said?: string;
   /** Present only for fetched chart bars inside the harness's run bounds. */
   fetched?: { bars: number; firstOpenMs: number; lastOpenMs: number };
 }
@@ -191,25 +157,40 @@ async function suppliedBars(
   work: string,
   docker: boolean,
   deps: ParityDeps,
+  clock: MarketClock,
 ): Promise<Bars | undefined> {
   if (csvText !== undefined && csvPath !== undefined) {
     throw new ParityInputError("bad_request", `Pass ${kind}_csv or ${kind}_csv_path, not both.`);
   }
   const input = join(work, `${kind}-input.csv`);
   /** The file that the grading core reads: the one at `from`, or a copy in the core's own form and without a byte-order mark. */
-  const forCore = async (from: string): Promise<{ path: string; converted: boolean }> => {
-    const head = await firstLine(from), path = join(work, `${kind}.csv`), converted = barsFormat(head) === "tradingview";
-    if (converted) await convertChart(from, head, path);
-    else if (head.startsWith("\uFEFF")) await rewrite(from, path, (line, row) => (row === 1 ? line.slice(1) : line));
-    else return { path: from, converted };
-    return { path, converted };
+  const forCore = async (from: string): Promise<{ path: string; converted?: string; said?: string }> => {
+    const head = await firstLine(from), path = join(work, `${kind}.csv`), names = head.replace(/^\uFEFF/, "").split(",").map((name) => name.trim());
+    if (ENGINE_HEADER.split(",").every((name) => names.includes(name))) {
+      if (!head.startsWith("\uFEFF")) return { path: from };
+      await rewrite(from, path, (line, row) => (row === 1 ? line.slice(1) : line));
+      return { path };
+    }
+    const stamps = placeOf(head, "timestamp");
+    // The first line itself is not echoed: the path may name any readable file.
+    if (["open", "high", "low", "close"].some((name) => placeOf(head, name) < 0) || (stamps < 0 && placeOf(head, "time") < 0)) {
+      throw noBars("The bars file's first line is neither header.");
+    }
+    try {
+      const times = stamps < 0 ? (await timesOf(from, clock))! : { place: stamps, read: milliseconds };
+      await convertBars(from, head, path, times);
+      return { path, converted: stamps < 0 ? "TradingView chart export, converted" : "converted", ...("said" in times ? { said: times.said } : {}) };
+    } catch (error) {
+      throw error instanceof PriceFileError ? new ParityInputError("no_bars", `Bars row ${error.row}: ${error.why}`) : error;
+    }
   };
   if (csvText !== undefined) {
     if (csvText.length > MAX_INLINE_BARS_CHARS) {
       throw noBars(`${kind}_csv is larger than ${MAX_INLINE_BARS_CHARS} characters; pass ${kind}_csv_path instead.`);
     }
     await writeBars(input, csvText, docker);
-    return { path: (await forCore(input)).path, source: `the ${kind}_csv you passed` };
+    const { path, said } = await forCore(input);
+    return { path, source: `the ${kind}_csv you passed`, said };
   }
   if (csvPath !== undefined) {
     let abs: string;
@@ -225,8 +206,8 @@ async function suppliedBars(
     // normalization, using the origin only to locate and name the sidecar.
     // The new owner of the copy may lack owner-read on the inherited mode.
     if (docker) await copyBindInput(abs, input);
-    const { path, converted } = await forCore(docker ? input : abs);
-    return { path, source: `your file ${abs}${converted ? " (TradingView chart export, converted)" : ""}`, origin: abs, ...(docker ? { snapshot: input } : {}) };
+    const { path, converted, said } = await forCore(docker ? input : abs);
+    return { path, source: `your file ${abs}${converted ? ` (${converted})` : ""}`, origin: abs, said, ...(docker ? { snapshot: input } : {}) };
   }
   return undefined;
 }
@@ -240,8 +221,9 @@ async function findBars(
   work: string,
   docker: boolean,
   deps: ParityDeps,
+  clock: MarketClock,
 ): Promise<Bars> {
-  const supplied = await suppliedBars(args.ohlcv_csv, args.ohlcv_csv_path, "ohlcv", work, docker, deps);
+  const supplied = await suppliedBars(args.ohlcv_csv, args.ohlcv_csv_path, "ohlcv", work, docker, deps, clock);
   if (supplied) return supplied;
   if (!symbol) throw noBars("No bars and no symbol.");
   const t = parseTicker(symbol);
@@ -309,7 +291,7 @@ export async function parityInstrument(
 export function coreInstrument(i: Instrument): Record<string, unknown> {
   const out: Record<string, unknown> = { schema: i.schema, resolved: i.resolved };
   if (!i.resolved) out.reason = (i.reason ?? "unknown").slice(0, 64) || "unknown";
-  for (const k of [...NUMBER_KEYS, ...STRING_KEYS]) if (i[k] !== undefined) out[k] = i[k];
+  for (const k of [...NUMBER_KEYS, ...STRING_KEYS, ...HOURS_KEYS]) if (i[k] !== undefined) out[k] = i[k];
   const s = i.source;
   if (s) {
     out.source = {
@@ -356,7 +338,7 @@ export async function checkParity(
       chart_timezone: args.chart_timezone,
       strategy_overrides: args.strategy_overrides,
       runtime: args.runtime as Record<string, Scalar> | undefined,
-      syminfo: args.syminfo as Record<string, Scalar> | undefined,
+      syminfo: args.syminfo as Record<string, unknown> | undefined as Record<string, Scalar> | undefined, // the lists of days go through as they are
     },
     exp.settings,
     { symbolRequired: !barsGiven },
@@ -371,11 +353,12 @@ export async function checkParity(
   }
   const endMs = s.rangeEndMs ?? span.lastRowMs;
   const docker = runner.mode === "docker";
+  const clock = marketClock(s.syminfo as UserSyminfo, s.symbol !== null && parseTicker(s.symbol).exchange === "BINANCE");
   const work = await mkdtemp(join(tmpdir(), "pineforge-pt-"));
   try {
     let magnifier = await suppliedBars(args.magnifier_ohlcv_csv, args.magnifier_ohlcv_csv_path,
-      "magnifier_ohlcv", work, docker, deps);
-    const bars = await findBars(args, s.symbol, s.timeframe, s.rangeStartMs, endMs, work, docker, deps);
+      "magnifier_ohlcv", work, docker, deps, clock);
+    const bars = await findBars(args, s.symbol, s.timeframe, s.rangeStartMs, endMs, work, docker, deps, clock);
     // runtime.bar_magnifier false (passed, or from the XLSX Properties) turns the magnifier off:
     // the harness then runs without it, so no 1-minute feed is fetched or budgeted.
     // Only chart timeframes the harness magnifies (coarser than 1 minute, at most 1 day) need the feed.
@@ -412,7 +395,9 @@ export async function checkParity(
       const line = { ...listed, ...args.syminfo };
       const question = factsQuestion({ mintick: listed.mintick, ...instrument.instrument }, seen, line);
       if (question) {
-        throw new ParityInputError("facts_needed", question.message + (told ? ` ${toldText(told)}.` : ""), { syminfo: question.syminfo });
+        // Nobody knows the market's hours but the user, so they are asked for in the same breath and stand in no line to pass on.
+        throw new ParityInputError("facts_needed", [question.message, ...(told ? [`${toldText(told)}.`] : []), instrument.noHours ?? ""].join(" ").trim(),
+          { syminfo: question.syminfo });
       }
       if (told && listed.mintick !== undefined && listed.mintick !== DEFAULT_PRICE_STEP) {
         throw new ParityInputError("facts_needed", "This check needs the symbol's price step and uses only what you say. " +
@@ -456,6 +441,10 @@ export async function checkParity(
     } else if (exp.warnings.length) {
       response.warnings = exp.warnings;
     }
+    const { engine_warnings: noted } = response;
+    delete response.engine_warnings;
+    const engine = [...new Set([bars.said, magnifier?.said].filter((said) => said !== undefined)), ...engineNotes(noted)];
+    if (engine.length) response.warnings = [...engine, ...(Array.isArray(response.warnings) ? response.warnings : [])];
     if (instrument?.warnings.length) {
       response.warnings = [...instrument.warnings, ...(Array.isArray(response.warnings) ? response.warnings : [])];
     }
