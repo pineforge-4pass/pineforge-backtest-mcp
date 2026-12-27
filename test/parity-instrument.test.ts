@@ -23,6 +23,7 @@ import {
   type Instrument,
 } from "../src/instrument.js";
 import { reportXlsx, SAMPLE_PROPERTIES } from "./fixtures/parity/xlsx.js";
+import { NOBODY_SAID as NO_HOURS_WARNING } from "./hours-words.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
@@ -35,7 +36,7 @@ const NO_LOT = "TradingView's lot size for this symbol was not given";
 const gridWarning = (label: string, why: string) =>
   `instrument grid unavailable for ${label} (${why}): order quantity is not floored ` +
   `to a lot size but cut down to six significant digits, so trades can differ from TradingView's. ${LOT_HINT}`;
-const NO_SIZES_WARNING = "The trade list has no size column ('Size (qty)'); sizes are not compared.";
+const NO_SIZES_WARNING ="The trade list has no size column ('Size (qty)'); sizes are not compared.";
 /** Prices that move in 0.01, which is also what the engine takes by itself. */
 const BARS = "timestamp,open,high,low,close,volume\n1743379200000,100.01,102.5,99.98,102.03,1\n";
 /** Prices that move in 0.0005. */
@@ -150,10 +151,9 @@ test("another exchange: lot size and price step are both asked for, each with th
   assert.deepEqual(second.structuredContent.syminfo, { qty_step: 1, type: "crypto", mintick: 0.0005 });
   assert.match(second.structuredContent.message as string, /^This check needs the symbol's price step and uses only what you say\. The prices of your bars are multiples of 0\.0005\./);
   // the user's word is what runs, also where it is another step than the one seen
-  const out = await parityToolResult(runner, { ...base, symbol: "BYBIT:XYZUSDT", ohlcv_csv_path: barsFile(FINE), syminfo: { qty_step: 0.01, mintick: 0.0001, pointvalue: 1 } }, depsWith());
-  assert.deepEqual(sent(), {
-    schema: INSTRUMENT_SCHEMA, resolved: true, qty_step: 0.01, mincontract: 0.01, mintick: 0.0001, pointvalue: 1, source: { kind: "user" },
-  });
+  const own = { qty_step: 0.01, mintick: 0.0001, pointvalue: 1, type: "crypto" };
+  const out = await parityToolResult(runner, { ...base, symbol: "BYBIT:XYZUSDT", ohlcv_csv_path: barsFile(FINE), syminfo: own }, depsWith());
+  assert.deepEqual(sent(), { schema: INSTRUMENT_SCHEMA, resolved: true, ...own, mincontract: 0.01, source: { kind: "user" } });
   assert.deepEqual(out.structuredContent.warnings, []);
   assert.match(out.content[0]!.text, /\nInstrument: lot size 0\.01 \(your syminfo\), price step 0\.0001 \(your syminfo\), point value 1\.\n/);
 });
@@ -163,7 +163,7 @@ test("a price step of 0.01 is what the engine takes by itself, so it alone is no
   const out = await parityToolResult(runner, { ...base, symbol: "NASDAQ:XYZ", ohlcv_csv_path: barsFile(), syminfo: { qty_step: 0.001 } }, depsWith());
   assert.equal(out.isError, false, out.content[0]!.text);
   assert.deepEqual([sent().qty_step, sent().mintick], [0.001, undefined]);
-  assert.deepEqual(out.structuredContent.warnings, []);
+  assert.deepEqual(out.structuredContent.warnings, [NO_HOURS_WARNING]);
   assert.match(out.content[0]!.text, /price step 0\.01 \(the engine's default\)/);
   // with the lot size missing too, the one question names both
   const both = await parityToolResult(runner, { ...base, symbol: "NASDAQ:XYZ", ohlcv_csv_path: barsFile() }, depsWith());
@@ -187,7 +187,7 @@ test("a list without sizes shows no lot size: the run goes ahead, the core is to
   // nothing known of the market and nothing to see but the price step
   const other = await parityToolResult(runner, { ...bare, symbol: "BYBIT:BTCUSDT", ohlcv_csv_path: barsFile() }, depsWith());
   assert.deepEqual(sent(), { schema: INSTRUMENT_SCHEMA, resolved: false, reason: NO_LOT });
-  assert.deepEqual(other.structuredContent.warnings, [gridWarning("BYBIT:BTCUSDT", NO_LOT), NO_SIZES_WARNING]);
+  assert.deepEqual(other.structuredContent.warnings, [gridWarning("BYBIT:BTCUSDT", NO_LOT), NO_HOURS_WARNING, NO_SIZES_WARNING]);
   // the caller's own lot size is all it takes
   const given = await parityToolResult(runner, { ...bare, symbol: "BINANCE:BTCUSDT", ohlcv_csv_path: barsFile(), syminfo: { ...LOT, ...listed(0.01) } }, depsWith());
   assert.deepEqual(given.structuredContent.warnings, [NO_SIZES_WARNING]);
@@ -240,7 +240,7 @@ test("the ticker names the market, so the parity tool never has the backtest's `
   }
   // with bars of the user's own and no ticker the instrument is the bars' sidecar or `syminfo`: no market is assumed either
   const own = await parityToolResult(runner, { ...base, ohlcv_csv: BARS, syminfo: { ...LOT, mintick: 0.1 } }, depsWith());
-  assert.deepEqual(own.structuredContent.warnings, []);
+  assert.deepEqual(own.structuredContent.warnings, [NO_HOURS_WARNING]);
 });
 
 test("Binance unreachable: the price step of the bars is asked for, and the user's word goes without it", async () => {

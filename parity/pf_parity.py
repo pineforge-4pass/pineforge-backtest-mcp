@@ -66,7 +66,10 @@ RUNTIME_KEYS = {"input_tf", "script_tf", "bar_magnifier", "magnifier_samples", "
 # the engine library has every setter the harness applies it with.
 INSTRUMENT_SCHEMA = "pineforge-instrument/v1"
 INSTRUMENT_NUMBERS = ("qty_step", "mincontract", "mintick", "pointvalue")
-INSTRUMENT_STRINGS = ("type", "currency", "basecurrency", "reason")
+INSTRUMENT_HOURS = ("session", "regular_hours")
+INSTRUMENT_STRINGS = ("type", "currency", "basecurrency", "reason", "timezone", "session_kind", *INSTRUMENT_HOURS)
+# Days off and days with other hours, in the engine's own form: the harness reads them as the release image does.
+INSTRUMENT_DAYS = ("session_holidays", "session_corrections")
 INSTRUMENT_SOURCE_STRINGS = ("kind", "venue", "symbol", "manifest_version", "syminfo_schema")
 MAGNIFIER_DISTS = {"uniform", "cosine", "triangle", "endpoints", "front_loaded", "back_loaded"}
 TIMEFRAME = re.compile(r"^(?:[1-9][0-9]{0,4}|[1-9][0-9]{0,3}[SDWM]|[SDWM])$")
@@ -128,9 +131,9 @@ def _fmt_ms(ms: int | None, tz=timezone.utc) -> str | None:
 def resolve_timezone(name) -> tuple[str, object]:
     """The zone the grader is handed for `name`, and zoneinfo's own reading.
 
-    The grader understands utc / utc_plus_8 / asia_taipei and names holding a
-    "/"; anything else silently becomes Asia/Taipei, so other spellings are
-    mapped here or refused."""
+    Every release's grader understands UTC and names holding a "/". Some read
+    anything else as Asia/Taipei without a word, so other spellings are mapped
+    here or refused."""
     from zoneinfo import ZoneInfo
     if not isinstance(name, str) or not name.strip():
         raise UserError("bad_timezone", "chart_timezone is required: the IANA name of the "
@@ -141,7 +144,7 @@ def resolve_timezone(name) -> tuple[str, object]:
     except Exception:
         raise UserError("bad_timezone", f"'{name}' is not an IANA timezone name "
                         "(for example UTC, Asia/Taipei, America/New_York).")
-    if name.lower() in vc.TV_TZ_BY_NAME or "/" in name:
+    if name.lower() == "utc" or "/" in name:
         return name, zone
     probe = datetime(2024, 1, 1, tzinfo=timezone.utc)
     if all(zone.utcoffset(probe + timedelta(days=d)) == timedelta(0) for d in (0, 91, 182, 273)):
@@ -251,12 +254,18 @@ def read_bars(path, start_ms: int | None, end_ms: int | None) -> dict:
         ti = header.index("timestamp")
         first = second = last = None
         count = 0
-        for line in f:
+        for number, line in enumerate(f, 2):
             if not line.strip():
                 continue
+            cells = next(csv.reader([line])) if '"' in line else line.split(",")
+            if len(cells) != len(header):  # no cell is sure to stand under its own name
+                why = ("There is a comma too many, as in 1,234.50, or a column has no name." if len(cells) > len(header)
+                       else "The file ends in the middle of a row, or a comma is missing.")
+                raise UserError("no_bars", f"Bars row {number}: it has {len(cells)} cells, and the first line names "
+                                f"{len(header)} columns. {why}")
             try:
-                ts = int(line.split(",")[ti])
-            except (ValueError, IndexError):
+                ts = int(cells[ti])
+            except ValueError:
                 raise UserError("no_bars", f"OHLCV timestamp '{line.strip()[:40]}' is not epoch ms.")
             if (start_ms is not None and ts < start_ms) or (end_ms is not None and ts > end_ms):
                 continue
@@ -272,10 +281,10 @@ def read_bars(path, start_ms: int | None, end_ms: int | None) -> dict:
             "interval_ms": (second - first) if second is not None else None}
 
 
-def _instrument_string(value, field: str, allow_empty: bool = False) -> None:
-    if (not isinstance(value, str) or len(value) > 64 or (not value and not allow_empty)
+def _instrument_string(value, field: str, allow_empty: bool = False, limit: int = 64) -> None:
+    if (not isinstance(value, str) or len(value) > limit or (not value and not allow_empty)
             or any(not 0x20 <= ord(c) <= 0x7E for c in value)):
-        raise UserError("bad_request", f"instrument.{field} must be 1-64 printable ASCII characters.")
+        raise UserError("bad_request", f"instrument.{field} must be 1-{limit} printable ASCII characters.")
 
 
 def check_instrument(spec) -> dict | None:
@@ -293,7 +302,10 @@ def check_instrument(spec) -> dict | None:
                     or not 1e-12 <= value <= 1e12):
                 raise UserError("bad_request", f"instrument.{key} must be a finite number within 1e-12..1e12.")
         elif key in INSTRUMENT_STRINGS:
-            _instrument_string(value, key)
+            _instrument_string(value, key, limit=1024 if key in INSTRUMENT_HOURS else 64)  # hours may name each weekday's own
+        elif key in INSTRUMENT_DAYS:
+            if not isinstance(value, list):
+                raise UserError("bad_request", f"instrument.{key} must be a list of days.")
         elif key == "source":
             if not isinstance(value, dict):
                 raise UserError("bad_request", "instrument.source must be an object.")
@@ -315,15 +327,22 @@ def check_instrument(spec) -> dict | None:
 
 
 def instrument_overrides(spec: dict | None) -> dict:
-    """runtime_overrides entries for the instrument's grid, tick, point value, type and
-    currencies (no ticker / tickerid: the engine keeps its own defaults for them)."""
+    """runtime_overrides entries for the instrument's grid, tick, point value, type, currencies and
+    trading hours (no ticker / tickerid: the engine keeps its own defaults for them)."""
     if not spec:
         return {}
-    ro = {k: spec[k] for k in ("qty_step", "mintick", "pointvalue", "type", "currency", "basecurrency")
-          if k in spec}
+    ro = {k: spec[k] for k in ("qty_step", "mintick", "pointvalue", "type", "currency", "basecurrency",
+                               "timezone", "session_kind", *INSTRUMENT_HOURS, *INSTRUMENT_DAYS) if k in spec}
     if "mincontract" in spec:
         ro["syminfo_metadata"] = {"mincontract": spec["mincontract"]}
     return ro
+
+
+def harness_env(meta: dict) -> dict:
+    """Where the harness finds the release image's run_json.py, with which it reads the lists of days. A run
+    without such a list needs nothing of it."""
+    named = meta.get("runtime_overrides") or {}
+    return {"PINEFORGE_PARITY_HARNESS_DIR": str(PREFIX / "bin")} if any(key in named for key in INSTRUMENT_DAYS) else {}
 
 
 def build_meta(req: dict, grader_tz: str) -> dict:
@@ -816,6 +835,16 @@ def versions() -> dict:
             "codegen": codegen, "grader": GRADER_SOURCE, "grader_sha256": GRADER_SHA256}
 
 
+def engine_warnings(run_log: str) -> list:
+    """What the engine noted of the run, as in a report's diagnostics.warnings: the harness prints it on one line."""
+    lines = [ln for ln in run_log.splitlines() if ln.startswith("diagnostics.warnings: ")]
+    try:
+        notes = json.loads(lines[-1].partition(": ")[2]) if lines else []
+    except ValueError:  # cut by the cap on the harness's print
+        return []
+    return notes if isinstance(notes, list) else []
+
+
 def early_start_warnings(window_log: list[str]) -> list[str]:
     """The harness's word that its run traded before TradingView's did, as a warning on the range start."""
     return [f"PineForge's{line.removeprefix('emit-window: the').split(';')[0]}: TradingView's backtest probably began "
@@ -913,6 +942,7 @@ def grade(req: dict) -> dict:
             raise UserError("compile", "The generated C++ did not compile: " + last_lines(out, 8))
         if magnifier is not None:
             env["PINEFORGE_RUN_MAGNIFIER_FEED"] = str(Path(magnifier).resolve())
+        env.update(harness_env(meta))
         code, run_log = run_capped([sys.executable, str(VENDOR / "run_strategy.py"), str(jail),
                                     "--so-name", "strategy.so", "--ohlcv", meta["ohlcv_csv"]],
                                    timeout_s=deadline - time.monotonic(), cwd=jail, env=env)
@@ -971,6 +1001,7 @@ def grade(req: dict) -> dict:
             },
             "versions": versions(),
             "applied_instrument": check_instrument(req.get("instrument")) if passthrough is None else None,
+            "engine_warnings": engine_warnings(run_log),
             "warnings": warnings,
         }
     finally:

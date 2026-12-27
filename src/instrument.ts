@@ -1,5 +1,5 @@
 /**
- * The instrument a backtest runs on: lot size, tick size, point value, type and currencies.
+ * The instrument a backtest runs on: lot size, tick size, point value, type, currencies and trading hours.
  *
  * The engine knows nothing of the instrument unless it is told: with no lot size
  * (`qty_step`) it cuts an order down to six significant digits, and trades can differ
@@ -15,6 +15,8 @@
  *
  * Every number is finite and within 1e-12..1e12 and every string is at most 64
  * printable ASCII characters, or it is dropped (and named in `source.dropped`).
+ * The trading hours and the days that differ go to the engine as they were stated, and it says where
+ * it can't read them. This server reads them only for a price file that holds days without a time (src/price-file.ts).
  * A run is never refused for want of an instrument: it goes ahead, and the result says so
  * in `instrument` and in a warning.
  */
@@ -23,9 +25,10 @@ import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { open, rm, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
-import { createInterface } from "node:readline";
 import { z } from "zod";
+import { cellsOf, linesOf } from "./csv-lines.js";
 import { DEFAULT_PRICE_STEP, priceStep } from "./parity/index.js";
+import { placeOf, type MarketClock } from "./price-file.js";
 
 export type BinanceMarket = "spot" | "usdt_perp";
 
@@ -38,6 +41,8 @@ const SIDECAR_MAX_BYTES = 64 * 1024;
 
 export const NUMBER_KEYS = ["qty_step", "mincontract", "mintick", "pointvalue"] as const;
 export const STRING_KEYS = ["type", "currency", "basecurrency"] as const;
+/** The market's trading hours and the days that differ, by the engine's own names and in its forms. */
+export const HOURS_KEYS = ["timezone", "session", "session_kind", "regular_hours", "session_holidays", "session_corrections"] as const;
 
 /**
  * Whose word an instrument is: the user's (that of every run), Binance's public list (what fetch_binance_ohlcv records), or
@@ -68,6 +73,15 @@ export interface Instrument {
   type?: string;
   currency?: string;
   basecurrency?: string;
+  timezone?: string;
+  session?: string;
+  /** `extended`: the bars and the `session` have early and late trade, and `regular_hours` are the hours without it. */
+  session_kind?: "regular" | "extended";
+  regular_hours?: string;
+  /** Days off, as 20251127. */
+  session_holidays?: number[];
+  /** Days with other hours, as [20251128, "0930-1300"]. */
+  session_corrections?: Array<Array<number | string>>;
   source?: InstrumentSource;
 }
 
@@ -113,6 +127,14 @@ export function redactCredentials(text: string): string {
 
 const stepNumber = z.number().min(NUMBER_MIN).max(NUMBER_MAX);
 const shortText = z.string().min(1).max(STRING_MAX).regex(/^[\x20-\x7e]+$/, "printable ASCII only");
+/** A market with a night of its own and hours for each weekday needs more than a short text. */
+const HOURS_MAX = 1024;
+const DAYS_MAX = 10_000;
+const hoursText = z.string().min(1).max(HOURS_MAX).regex(/^[\x20-\x7e]+$/, "printable ASCII only");
+const date = z.number().int().min(10000101).max(99991231);
+// A tuple would say it better, but its form in JSON Schema (a list in the place of `items`) makes some assistants refuse every tool of the server.
+const dateWithHours = z.array(z.union([date, z.string().min(1).max(HOURS_MAX)])).length(2)
+  .refine(([day, hours]) => typeof day === "number" && typeof hours === "string", 'each entry is a date and its hours: [20251128, "0930-1300"]');
 
 export const SyminfoArgSchema = z.object({
   qty_step: stepNumber.describe(
@@ -128,9 +150,29 @@ export const SyminfoArgSchema = z.object({
   type: shortText.describe("syminfo.type, e.g. 'crypto', 'forex', 'stock'.").optional(),
   currency: shortText.describe("syminfo.currency, e.g. 'USDT'.").optional(),
   basecurrency: shortText.describe("syminfo.basecurrency, e.g. 'BTC'.").optional(),
+  timezone: shortText.describe("The exchange's time zone (syminfo.timezone), e.g. 'America/New_York'. Engine default UTC.").optional(),
+  session: hoursText.describe(
+    "The market's trading hours in that time zone, e.g. '0930-1600' (Monday to Friday), '1700-1600:1234567' (with its days, 1 is Sunday) " +
+    "or '24x7'. Engine default 24x7."
+  ).optional(),
+  session_kind: z.enum(["regular", "extended"]).describe(
+    "'extended' where the price file has early and late trade; `session` then gives the hours that its bars cover, e.g. '0400-2000'. Engine default regular."
+  ).optional(),
+  regular_hours: hoursText.describe("With session_kind 'extended': the hours without the early and the late trade, e.g. '0930-1600'.").optional(),
+  session_holidays: z.array(date).max(DAYS_MAX).describe(
+    "Days off, e.g. [20251127, 20251225]. Give both lists of days for the whole run, or neither: without them a day of a share ends with its last bar."
+  ).optional(),
+  session_corrections: z.array(dateWithHours).max(DAYS_MAX).describe(
+    "Days with other hours, each a date and its hours, e.g. [[20251128, \"0930-1300\"]]."
+  ).optional(),
 }).strict();
 
 export type UserSyminfo = z.infer<typeof SyminfoArgSchema>;
+
+/** The market's clock, by which the times of a price file count that don't say their moment themselves. `coin`: something other than its `syminfo` says that it is one. */
+export function marketClock(user: UserSyminfo | undefined, coin: boolean): MarketClock {
+  return { ...user, coin: coin || user?.type === "crypto" || user?.session === "24x7" };
+}
 
 // ─── Building the instrument ──────────────────────────────────────────────
 
@@ -144,7 +186,7 @@ export function unresolvedInstrument(reason: string, source?: InstrumentSource):
  * when nothing is known: the run is then the image's own.
  */
 export function syminfoFile(i: Instrument): string | undefined {
-  const known = [...NUMBER_KEYS, ...STRING_KEYS].filter((k) => i[k] !== undefined).map((k) => [k, i[k]] as const);
+  const known = [...NUMBER_KEYS, ...STRING_KEYS, ...HOURS_KEYS].filter((k) => i[k] !== undefined).map((k) => [k, i[k]] as const);
   return known.length ? JSON.stringify(Object.fromEntries(known)) + "\n" : undefined;
 }
 
@@ -213,6 +255,7 @@ export function statedInstrument(user: UserSyminfo = {}, named?: NamedSymbol): I
     if (mine === undefined) dropped.push(k);
     else o[k] = mine;
   }
+  for (const k of HOURS_KEYS) if (fields[k] !== undefined) o[k] = fields[k];
   out.resolved = out.qty_step !== undefined;
   if (!out.resolved) out.reason = NO_LOT_REASON;
   if (named || givenSyminfo(user)) out.source = { kind: "user", ...named, ...(dropped.length ? { dropped } : {}) };
@@ -231,7 +274,20 @@ export function describeInstrument(i: Instrument, exported = false): string {
     : `no lot size (${i.reason ?? "unknown"}), so order quantity is not floored to one but cut down to six significant digits; `;
   const step = i.mintick === undefined ? `${DEFAULT_PRICE_STEP} (the engine's default)`
     : `${i.mintick} (${exported ? "from your export's Properties" : "your syminfo"})`;
-  return `${what}${lot}price step ${step}, point value ${i.pointvalue ?? 1}.`;
+  return `${[`${what}${lot}price step ${step}`, `point value ${i.pointvalue ?? 1}`, ...describeHours(i)].join(", ")}.`;
+}
+
+/** "trading hours 0930-1600 in America/New_York (your syminfo)", "2 days off", ...; nothing where nobody states any. */
+function describeHours(i: Instrument): string[] {
+  const whose = (v: unknown) => (v === undefined ? "the engine's default" : "your syminfo");
+  const [hours, zone] = [whose(i.session), whose(i.timezone)];
+  const days = (list: unknown[] | undefined, what: string) => (list?.length ? [`${list.length} day${list.length > 1 ? "s" : ""} ${what}`] : []);
+  return [
+    ...(i.session === undefined && i.timezone === undefined ? []
+      : [`trading hours ${i.session ?? "24x7"}${hours === zone ? "" : ` (${hours})`} in ${i.timezone ?? "UTC"} (${zone})`]),
+    ...(i.regular_hours === undefined ? [] : [`regular hours ${i.regular_hours}`]),
+    ...days(i.session_holidays, "off"), ...days(i.session_corrections, "of other hours"),
+  ];
 }
 
 // ─── What is told and not used ────────────────────────────────────────────
@@ -243,7 +299,10 @@ export interface Told {
   facts: UserSyminfo;
 }
 
-const FACT_WORDS: Record<keyof UserSyminfo, string> = {
+/** What can be told of a symbol. Nobody tells a market's hours. */
+type ToldKey = (typeof NUMBER_KEYS | typeof STRING_KEYS)[number];
+
+const FACT_WORDS: Record<ToldKey, string> = {
   qty_step: "lot size", mincontract: "mincontract", mintick: "price step", pointvalue: "point value",
   type: "type", currency: "currency", basecurrency: "base currency",
 };
@@ -265,7 +324,7 @@ export function unstated(told: Told | undefined, user: UserSyminfo = {}): Told |
 
 /** "Binance's public list (spot BTCUSDT) has price step 0.01, type crypto, ...", without the full stop. */
 export function toldText({ from, facts }: Told): string {
-  return `${from} has ${Object.entries(facts).map(([k, v]) => `${FACT_WORDS[k as keyof UserSyminfo]} ${v}`).join(", ")}`;
+  return `${from} has ${Object.entries(facts).map(([k, v]) => `${FACT_WORDS[k as ToldKey]} ${v}`).join(", ")}`;
 }
 
 /** A result's sentence on what is told and not stated, with the line that states it; undefined where nothing is left. */
@@ -292,6 +351,31 @@ export function unresolvedWarning(label: string, reason: string): string {
   );
 }
 
+/** What names a market's trading hours, with a US share as the example. */
+const US_SHARE = { type: "stock", timezone: "America/New_York", session: "0930-1600" } as const;
+
+/**
+ * The sentence on a market whose trading hours nobody has named: what the engine takes instead, and what follows. Its first words are
+ * the engine image's own. Undefined where nothing is missing, and for a market that never closes, which is what the engine takes by
+ * itself (`coin`: something other than the user says that it is a coin). The type belongs to the hours: only where the market isn't a
+ * coin's is a day that ends early over with its last bar.
+ */
+export function hoursWarning(i: Instrument, coin = false): string | undefined {
+  if (i.type === "crypto" || (coin && i.type === undefined) || i.session === "24x7") return undefined;
+  const missing = (["type", "timezone", "session"] as const).filter((k) => i[k] === undefined);
+  if (missing.length === 0) return undefined;
+  const [otherZone, clock] = i.timezone === undefined ? [" or another time zone", ", and `hour` or `dayofweek` is UTC's"] : ["", ""];
+  const wrong = `its days, weeks and months are cut in the wrong place${clock}`;
+  const [what, whose, them] = i.type === undefined ? ["market of this file", "yours", "it"] : ["trading hours of this market", "it", "them"];
+  const said = i.session === undefined
+    ? `Nobody named the ${what}, so it counts as one that trades round the clock, in ${i.timezone ?? "UTC"}. If ${whose} has trading hours${otherZone}, ${wrong}. Name ${them}`
+    : i.timezone === undefined
+      ? `Nobody named the time zone of this market, so its hours ${i.session} count in UTC. If they are another zone's, ${wrong}. Name it`
+      : "Nobody named the type of this market, so it counts as a coin's. If it isn't one, a day that ends early gives its values a bar late. Name it";
+  return `${said} in \`syminfo\`, for a US share \`${missing.map((k) => `"${k}": "${US_SHARE[k]}"`).join(", ")}\`` +
+    `${i.type === undefined ? '; for a coin `"type": "crypto"` is enough' : ""}.`;
+}
+
 /** Trade quantities that are not multiples of the lot step (tolerance: 1e-6 of one step, or float rounding of the quantity). */
 function lotMismatches(report: unknown, step: number): { bad: number; total: number; onlyRangeEnd: boolean } | undefined {
   const trades = (report as { trades?: unknown } | null)?.trades;
@@ -308,8 +392,10 @@ function lotMismatches(report: unknown, step: number): { bad: number; total: num
   return { bad: bad.length, total, onlyRangeEnd: bad.length === 1 && bad[0] === true };
 }
 
-/** What the engine writes down of the instrument in applied_runtime.syminfo; it keeps no record of the tick and the point value. */
-const RECORDED_KEYS = ["qty_step", "mincontract", ...STRING_KEYS] as const;
+/** What the engine writes down of the instrument in applied_runtime.syminfo; it keeps no record of the tick, the point value, the time zone and `session`. */
+const RECORDED_KEYS = ["qty_step", "mincontract", ...STRING_KEYS, "session_kind", "regular_hours"] as const;
+/** Lists: an empty one sets nothing and leaves no record. */
+const RECORDED_DAYS = ["session_holidays", "session_corrections"] as const;
 
 /**
  * The engine's own record of what it applied against what it was handed, and whether its trades bear the lot
@@ -320,7 +406,10 @@ const RECORDED_KEYS = ["qty_step", "mincontract", ...STRING_KEYS] as const;
 export function appliedWarnings(asked: Instrument, report: unknown, quantities = true): string[] {
   const record = (report as { applied_runtime?: { syminfo?: unknown } } | null)?.applied_runtime?.syminfo;
   const applied = (typeof record === "object" && record !== null ? record : {}) as Record<string, unknown>;
-  const missing = RECORDED_KEYS.filter((k) => asked[k] !== undefined && applied[k] !== asked[k]);
+  const missing: string[] = [
+    ...RECORDED_KEYS.filter((k) => asked[k] !== undefined && applied[k] !== asked[k]),
+    ...RECORDED_DAYS.filter((k) => asked[k]?.length && JSON.stringify(applied[k]) !== JSON.stringify(asked[k])),
+  ];
   if (missing.length > 0) {
     return [
       `the engine's report does not show ${missing.join(", ")} of the instrument as applied (applied_runtime.syminfo): ` +
@@ -531,6 +620,8 @@ export interface Resolution {
   warnings: string[];
   /** What is known besides, for the user to state. */
   told?: Told;
+  /** The one of the `warnings` that is about the market's hours. */
+  noHours?: string;
   /** The step in which the file's prices move; measured only where no tick size is stated. */
   fileStep?: number;
 }
@@ -543,7 +634,8 @@ export function givenSyminfo(syminfo: UserSyminfo | undefined): UserSyminfo | un
 /**
  * The instrument that the user states, and the warnings the result carries. `notes` go in as they are. What is `told` and
  * not stated is named with the line that states it; where no tick size is known from anywhere, the step in which the prices
- * of `pricesPath` move is told in the same way. None of it is applied.
+ * of `pricesPath` move is told in the same way. None of it is applied. A symbol of Binance's is a coin, also where its list
+ * can't be read.
  */
 export async function settleInstrument(input: {
   user?: UserSyminfo;
@@ -577,14 +669,26 @@ export async function settleInstrument(input: {
         `\`"syminfo": ${JSON.stringify({ ...user, mintick: fileStep })}\``),
     );
   }
-  return { instrument, warnings, ...(input.told ? { told: input.told } : {}), ...(fileStep === undefined ? {} : { fileStep }) };
+  const noHours = hoursWarning(instrument, input.named !== undefined || input.told?.facts.type === "crypto");
+  if (noHours !== undefined) warnings.push(noHours);
+  return {
+    instrument, warnings,
+    ...(input.told ? { told: input.told } : {}), ...(noHours === undefined ? {} : { noHours }), ...(fileStep === undefined ? {} : { fileStep }),
+  };
 }
 
 /** The step in which the opens, highs, lows and closes of a CSV move (src/parity/price-step.ts). */
 async function csvPriceStep(csvPath: string): Promise<number | undefined> {
   const step = priceStep();
-  for await (const line of createInterface({ input: createReadStream(csvPath), crlfDelay: Infinity })) {
-    if (/^\d/.test(line)) for (const price of line.split(",", 5).slice(1)) step.add(price.trim());
+  let places: number[] | undefined;
+  for await (const lines of linesOf(csvPath)) for (const line of lines) {
+    if (places === undefined) {
+      places = ["open", "high", "low", "close"].map((name) => placeOf(line, name)).filter((at) => at >= 0);
+      if (places.length === 0) return undefined;
+      continue;
+    }
+    const cells = cellsOf(line);
+    for (const at of places) if (cells[at] !== undefined) step.add(cells[at].trim());
   }
   return step.value();
 }

@@ -29,6 +29,7 @@ import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:
 import { join, resolve } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { BARS, FIRST_MS, LAST_MS, MADE_PINE, madeBars } from "../fixtures/made.js";
+import { NOBODY_SAID } from "../hours-words.js";
 import { binanceStub, type BinanceStub } from "./binance-stub.js";
 import { connect, pathMapper } from "./client.js";
 
@@ -151,7 +152,7 @@ test("no instrument given: the run is the image's own, without a lot size, and t
   assert.deepEqual(r.instrument, { schema: "pineforge-instrument/v1", resolved: false, reason: NO_LOT });
   assert.equal("syminfo" in r.applied_runtime, false, JSON.stringify(r.applied_runtime));
   assert.equal("syminfo" in r.fingerprint.provenance.runtime, false);
-  assert.deepEqual(r.warnings, [gridWarning("made-4h.csv", NO_LOT), NOT_APPLIED]);
+  assert.deepEqual(r.warnings, [gridWarning("made-4h.csv", NO_LOT), NOBODY_SAID, NOT_APPLIED]);
 });
 
 test("syminfo given: every order is floored to the lot size, and the result shows what was handed over and what was applied", async () => {
@@ -289,8 +290,8 @@ test("a report too large to return inline still carries the instrument and the w
     assert.equal(r.truncated, true);
     assert.equal(r.instrument.resolved, false);
     assert.equal("syminfo" in r.applied_runtime, false);
-    assert.equal(r.warnings.length, 2);
-    assert.match(r.warnings[1], /^no instrument was applied/);
+    assert.equal(r.warnings.length, 3);
+    assert.match(r.warnings[2], /^no instrument was applied/);
     assert.equal(r.total_trades, GRIDDED.trades.length, "the same crossings trade with or without a lot size");
   } finally {
     await small.close();

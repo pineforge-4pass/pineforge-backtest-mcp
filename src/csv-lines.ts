@@ -18,6 +18,12 @@ export async function firstLine(path: string): Promise<string> {
   }
 }
 
+/** The cells of a line, a quoted one without its quotation marks. */
+export function cellsOf(line: string): string[] {
+  if (!line.includes('"')) return line.split(",");
+  return [...`,${line}`.matchAll(/,("(?:[^"]|"")*"(?=,|$)|[^,]*)/g)].map(([, cell]) => cell!.replace(/^"([^]*)"$/, "$1").replaceAll('""', '"'));
+}
+
 /** The lines of a file, a megabyte's worth at a time. */
 export async function* linesOf(path: string): AsyncGenerator<string[]> {
   let rest = "";

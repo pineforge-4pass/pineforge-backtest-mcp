@@ -15,6 +15,10 @@ const TOLD =
 const LOT =
   "The lot size is not in that list: state it as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
   "`syminfo.mincontract`). Without one the result says so.";
+const HOURS =
+  "For a share, a future or a currency pair state its trading hours as well: `type`, `timezone` and `session`, for a US share " +
+  "`\"type\": \"stock\", \"timezone\": \"America/New_York\", \"session\": \"0930-1600\"`. Without them the market counts as one that trades round the clock, " +
+  "in UTC: its days, weeks and months are cut in the wrong place, `hour` and `dayofweek` are UTC's, and the result says so.";
 const ASKS =
   "Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which your list's sizes and " +
   "your bars' prices move, as the `syminfo` to pass on if they are the symbol's.";
@@ -44,6 +48,17 @@ test("backtest_pine, backtest_pine_grid and check_tradingview_parity say that a 
   assert.match(check, /for a BINANCE ticker what Binance's public exchangeInfo says of it \(price step, type, currencies, point value\) stands in the same line\./);
 });
 
+test("the three tools that run a script ask for a market's trading hours and say what the engine takes without them", async () => {
+  const list = await tools();
+  for (const name of ["backtest_pine", "backtest_pine_grid", "check_tradingview_parity"]) {
+    const tool = list.find((t) => t.name === name)!, { syminfo } = (tool.inputSchema as any).properties;
+    assert.ok(tool.description!.includes(HOURS), `${name}: ${tool.description}`);
+    assert.match(syminfo.description, /timezone/, name);
+    assert.doesNotMatch(syminfo.description, /timezone and session are not applied/, name);
+    for (const field of ["timezone", "session", "session_holidays", "session_corrections"]) assert.ok(syminfo.properties[field].description, `${name} ${field}`);
+  }
+});
+
 test("the symbol, market and syminfo arguments say the same, and why Binance's own lot step is not told as one", async () => {
   for (const name of ["backtest_pine", "backtest_pine_grid"]) {
     const props = ((await tools()).find((t) => t.name === name)!.inputSchema as any).properties;
@@ -63,6 +78,6 @@ test("fetch_binance_ohlcv says what it records, that no run uses it by itself, a
 
 test("the README says the same sentences", () => {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8").replace(/\s+/g, " ");
-  for (const sentence of [TOLD, LOT, ASKS]) assert.ok(readme.includes(sentence), `the README does not carry: ${sentence}`);
+  for (const sentence of [TOLD, LOT, HOURS, ASKS]) assert.ok(readme.includes(sentence), `the README does not carry: ${sentence}`);
   assert.doesNotMatch(readme, /tv-grid|PINEFORGE_TV_GRID|not_on_tv|measured table|read off your trade list/);
 });

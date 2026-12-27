@@ -11,6 +11,7 @@ import { createServer } from "../src/server.js";
 import type { BacktestCall, EngineRunner } from "../src/engine.js";
 import { INSTRUMENT_SCHEMA, sidecarPath } from "../src/instrument.js";
 import type { LeftOut } from "../src/report-stream.js";
+import { NOBODY_SAID } from "./hours-words.js";
 
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(`./fixtures/binance/${name}`, import.meta.url), "utf8"));
 const SPOT_INFO = fixture("spot-exchangeinfo.json");
@@ -155,19 +156,19 @@ test("backtest_pine and backtest_pine_grid take symbol, market and a strict symi
     const props = (tools.find((t) => t.name === name)!.inputSchema as any).properties;
     assert.deepEqual(props.market.enum, ["spot", "usdt_perp"], name);
     assert.equal(props.symbol.type, "string", name);
-    assert.deepEqual(Object.keys(props.syminfo.properties).sort(),
-      ["basecurrency", "currency", "mincontract", "mintick", "pointvalue", "qty_step", "type"], name);
+    assert.deepEqual(Object.keys(props.syminfo.properties).sort(), ["basecurrency", "currency", "mincontract", "mintick", "pointvalue", "qty_step",
+      "regular_hours", "session", "session_corrections", "session_holidays", "session_kind", "timezone", "type"], name);
     assert.equal(props.syminfo.additionalProperties, false, name);
     assert.match(props.symbol.description, /exchangeInfo .* is told in the result, .* no run uses it before you state it\..*state it as `syminfo\.qty_step`/);
     assert.match(props.syminfo.description, /^What you state of the instrument, and all that a run gets of it/);
-    assert.match(props.syminfo.description, /ticker, tickerid, timezone and session are not applied/);
+    assert.match(props.syminfo.description, /ticker and tickerid are not applied/);
   }
   const fetchTool = tools.find((t) => t.name === "fetch_binance_ohlcv")!;
   assert.match(fetchTool.description!, /\.instrument\.json/);
 });
 
 test("bad syminfo values are refused with the reason, not silently dropped", async () => {
-  for (const syminfo of [{ qty_step: -1 }, { qty_step: 0 }, { mintick: 1e13 }, { type: "cré" }, { timezone: "UTC" },
+  for (const syminfo of [{ qty_step: -1 }, { qty_step: 0 }, { mintick: 1e13 }, { type: "cré" }, { timezone: "" },
     { ticker: "BTCUSDT" }, { tickerid: "BINANCE:BTCUSDT" }]) {
     const r = await backtest({ syminfo });
     assert.equal(r.isError, true, JSON.stringify(syminfo));
@@ -284,7 +285,7 @@ test("every request to Binance has a timeout, so a stalled mirror cannot stall a
 });
 
 test("syminfo alone: the user's values, no Binance call, resolved", async () => {
-  const r = await backtest({ syminfo: { qty_step: 0.001, mintick: 0.5, pointvalue: 50, type: "futures" } });
+  const r = await backtest({ syminfo: { qty_step: 0.001, mintick: 0.5, pointvalue: 50, type: "futures", timezone: "America/Chicago", session: "1700-1600" } });
   assert.equal(r.isError, false, r.text);
   assert.deepEqual(hits, []);
   const inst = r.data.instrument;
@@ -310,9 +311,10 @@ test("nothing given and no sidecar: nothing is passed to the runner (the run is 
   assert.equal(calls[0]!.syminfoPath, undefined, "an instrument with nothing to apply is not passed on");
   assert.equal("syminfo" in r.data.applied_runtime, false);
   assert.deepEqual(r.data.instrument, { schema: INSTRUMENT_SCHEMA, resolved: false, reason: NO_LOT });
-  assert.equal(r.data.warnings.length, 2);
+  assert.equal(r.data.warnings.length, 3);
   assert.match(r.data.warnings[0], /^instrument grid unavailable for bars-\d+\.csv \(TradingView's lot size for this symbol was not given\): order quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from TradingView's/);
-  assert.equal(r.data.warnings[1], NOT_APPLIED);
+  assert.equal(r.data.warnings[1], NOBODY_SAID);
+  assert.equal(r.data.warnings[2], NOT_APPLIED);
   assert.equal(Object.keys(r.data)[0], "warnings");
   assert.deepEqual(hits, []);
 });
@@ -356,8 +358,9 @@ test("a report too large to return inline still states the instrument and the wa
   const none = await backtest({ report_path: join(dir, "big-report-none.json") });
   assert.equal(none.data.truncated, true);
   assert.equal(none.data.instrument.resolved, false);
-  assert.equal(none.data.warnings.length, 2, "the unresolved warning and the plain statement that nothing was applied");
-  assert.match(none.data.warnings[1], /^no instrument was applied/);
+  assert.equal(none.data.warnings.length, 3, "the unresolved warning, the market's hours and the plain statement that nothing was applied");
+  assert.equal(none.data.warnings[1], NOBODY_SAID);
+  assert.match(none.data.warnings[2], /^no instrument was applied/);
 });
 
 test("an engine image that does not report or apply the instrument is named in the result", async () => {
@@ -380,8 +383,9 @@ test("a tick and a point value alone: the engine keeps no record of them, and th
   const r = await backtest({ syminfo: { mintick: 0.5, pointvalue: 2 } });
   assert.deepEqual(handed, [{ mintick: 0.5, pointvalue: 2 }]);
   assert.equal("syminfo" in r.data.applied_runtime, false);
-  assert.equal(r.data.warnings.length, 1);
+  assert.equal(r.data.warnings.length, 2);
   assert.match(r.data.warnings[0], /^instrument grid unavailable/);
+  assert.equal(r.data.warnings[1], NOBODY_SAID);
 });
 
 const FLOORED = [0.08166, 0.08032, 0.5, 0.00002].map((qty) => ({ qty }));
@@ -590,6 +594,7 @@ test("backtest_pine_grid warns when the grid is unknown", async () => {
   assert.equal(r.isError, false, r.text);
   assert.equal(r.data.instrument.resolved, false);
   assert.equal(calls[0]!.syminfoPath, undefined);
-  assert.equal(r.data.warnings.length, 2);
-  assert.match(r.data.warnings[1], /^no instrument was applied/);
+  assert.equal(r.data.warnings.length, 3);
+  assert.equal(r.data.warnings[1], NOBODY_SAID);
+  assert.match(r.data.warnings[2], /^no instrument was applied/);
 });

@@ -256,14 +256,45 @@ the engine accepts before composing a `backtest_pine` request.
 unset → defaults from `strategy.pine`, with `input_tf` auto-detected from the
 gap between the first two CSV rows.
 
+### The price file
+
+`ohlcv_csv_path` names a CSV file whose first line names the columns, in any order. Two forms are read:
+
+- `timestamp,open,high,low,close,volume`, with the open time of each bar in UNIX milliseconds;
+- `time,open,high,low,close,Volume`, as TradingView writes it when you export a chart's data.
+
+Other columns do no harm, and the volume may be missing. The oldest bar comes first. The column `time` can hold:
+
+| `time` | how it is read |
+|---|---|
+| `1764599400`, `1764599400000` | seconds or milliseconds since 1970 |
+| `2025-12-01T09:30:00-05:00`, `2025-12-01 14:30Z` | a date and time with its offset |
+| `2025-12-01 09:30`, `12/01/2025 09:30` | a date and time by the market's own clock: state its `timezone` in [`syminfo`](#trading-hours). A coin's is UTC |
+| `2025-12-01`, `20251201` | a trading day, from the market's opening: state its `timezone` and `session`. A market with a night (`1700-1600`) opens on the evening before. A coin's day begins at midnight UTC |
+
+The result's `warnings` say how a time without an offset and a day alone were read. Where the file doesn't show which
+moment is meant, it is refused: a time without an offset while no market is named, or `01/12/2025` in a file in which no
+other date shows whether the day or the month comes first. An hour that the clocks show twice in autumn is taken in the
+order of the rows. In a market with a night, Sundays in a file of days show how the days were made: beside Fridays they
+were cut at midnight, and each counts from midnight UTC; without Fridays each stands for the trading day behind its date.
+Everything else goes to the engine as it comes, and the engine says what is wrong with a file that it can't read.
+
+**Coming from an earlier version.** Up to 0.9.55 `backtest_pine` and `backtest_pine_grid` read the first form alone, and
+a sweep on a file that the engine can't read came back as a list of failed combinations. Now it ends with the engine's
+answer. `check_tradingview_parity` refused milliseconds in `time` and times without an offset, and took every day for one
+that begins at midnight UTC and a missing volume for 0 (it is `na` now). It read two kinds of row that it refuses now: one
+whose volume is a word, and one with more or fewer cells than the first line names, for a comma within a number
+(`1,541,000`) moves every cell behind it.
+
 ### The instrument
 
 The engine runs a strategy on the instrument's lot size (`qty_step`) and tick size
 (`mintick`). Without a lot size it cuts an order down to six significant digits, and trades
 can differ from TradingView's. So `backtest_pine` (and `backtest_pine_grid`, and
 `check_tradingview_parity`) hands the engine the instrument: `qty_step` and `mincontract`
-(the lot size), `mintick`, `pointvalue`, `type`, `currency`, `basecurrency`. `ticker`,
-`tickerid`, timezone and session are not applied (the engine keeps its defaults).
+(the lot size), `mintick`, `pointvalue`, `type`, `currency`, `basecurrency`, and the market's
+[trading hours](#trading-hours). `ticker` and `tickerid` are not applied (the engine keeps its
+defaults).
 
 **A run uses what you state, and nothing else.** You state it as `syminfo`: `qty_step` (or `mincontract`; each
 defaults to the other) and, since the engine's default tick is 0.01, `mintick`; the rest where your script reads it.
@@ -313,8 +344,9 @@ The instrument reaches the engine as one file, which the release image reads its
 
 **What the engine reports, and what its trades show.** The report beside `instrument` is the engine's own,
 unchanged. In `applied_runtime.syminfo`, and so in `fingerprint.provenance.runtime`, the engine records the lot
-size, the type and the currencies it applied: runs on different ones never share a fingerprint. It keeps no
-record there of the tick size and the point value, which it applies too. When a recorded value is missing or
+size, the type, the currencies and the lists of days that it applied: runs on different ones never share a
+fingerprint. What you don't find there, such as the tick size, was applied all the same, and two runs that differ
+in that alone have the same fingerprint. When a recorded value is missing or
 another one, the result says `the engine's report does not show ... of the instrument as applied`: the image
 is too old to take it (with `PINEFORGE_IMAGE` or `image` you can name any). When trade quantities are not
 multiples of the recorded lot size it says `the engine reported the lot size applied, but N of M trade
@@ -330,6 +362,33 @@ place. To read it, add this script to the symbol's chart on TradingView:
 indicator("Lot size", precision = 8)
 plot(syminfo.mincontract)
 ```
+
+#### Trading hours
+
+For a share, a future or a currency pair state its trading hours as well: `type`, `timezone` and `session`, for a
+US share `"type": "stock", "timezone": "America/New_York", "session": "0930-1600"`. Without them the market counts as
+one that trades round the clock, in UTC: its days, weeks and months are cut in the wrong place, `hour` and `dayofweek`
+are UTC's, and the result says so. The close of a US share's day, for example, would reach a script with the first bar of
+the next trading day in place of the day's own last bar.
+
+| `syminfo` | what it is |
+|---|---|
+| `type` | the kind of market, as `syminfo.type` has it: `stock`, `fund`, `futures`, `forex`, `cfd`, `index`, `crypto`, ... It belongs to the hours: a share's day ends with its last bar, also when it ends early, and a coin's doesn't |
+| `timezone` | the exchange's time zone (`syminfo.timezone`), such as `America/New_York` |
+| `session` | the hours in that zone: `0930-1600` (Monday to Friday), `1700-1600` (the day begins on the evening before), `1700-1600:1234567` (with its days, 1 is Sunday) or `24x7` |
+| `session_kind`, `regular_hours` | for a file with early and late trade: `extended`, and the hours without it, `0930-1600`; `session` is then what the bars cover, `0400-2000` |
+| `session_holidays` | days off, such as `[20251127, 20251225]` in New York; a list for your market is on its exchange's page |
+| `session_corrections` | days with other hours, such as `[[20251128, "0930-1300"], [20251224, "0930-1300"]]` in New York |
+
+Give both lists for the whole run, or neither: without them the run can't tell a day off from a hole in your file, and a
+day, a week or a month beside it can come late; with only some of the days named it can't tell which of the others were
+off. The engine reads all of it as you wrote it. Where it can't read the hours, the time zone or a day, or where your bars
+don't fit them, it says so: in the error, or in the result's `warnings` as `The engine's note ...`.
+
+**Coming from an earlier version.** Up to 0.9.55 no tool took a market's hours: every market was open around the clock in
+UTC. Once you name them, a script that reads days, weeks or months of such a market can give other trades.
+
+#### The answer
 
 Returns the standalone `pineforge-release` image's report JSON (`engine`, `input`,
 `summary`, `trades`, `metrics`, `equity_curve`, `fingerprint`, `applied_inputs`,
@@ -495,15 +554,15 @@ stratified sample of 30.
 | `chart_timezone` | IANA name of the timezone the trade times are printed in (`UTC+8` style offsets are accepted); required unless the export states it; TradingView's "Exchange" setting is not guessed |
 | `inputs`, `strategy_overrides`, `runtime` | optional, the same keys as `backtest_pine` |
 | `max_mismatches` | optional, default 10, at most 50 |
-| `syminfo` | what you state of the instrument (`qty_step`, `mintick`, ...), as in `backtest_pine`: beside what your XLSX report states, all that the run uses. The tool asks for the lot size and the price step where they are missing |
-| `ohlcv_csv` / `ohlcv_csv_path` | your bars, so any market works: `timestamp,open,high,low,close,volume` (epoch ms) or TradingView's chart export `time,open,high,low,close,Volume` (epoch seconds, or ISO 8601 with its offset; a time without one is refused); paths follow the [`backtest_pine` rules](#filesystem-scope) |
+| `syminfo` | what you state of the instrument (`qty_step`, `mintick`, ..., and the [trading hours](#trading-hours) of a market that closes), as in `backtest_pine`: beside what your XLSX report states, all that the run uses. The tool asks for the lot size and the price step where they are missing |
+| `ohlcv_csv` / `ohlcv_csv_path` | your bars, so any market works: `timestamp,open,high,low,close,volume` (epoch ms) or TradingView's chart export `time,open,high,low,close,Volume`, with its times as in [the price file](#the-price-file); paths follow the [`backtest_pine` rules](#filesystem-scope) |
 | `magnifier_ohlcv_csv` / `magnifier_ohlcv_csv_path` | optional 1-minute bars for a declared bar magnifier, covering the first chart bar's open through the last chart bar's close; same formats, limits and path rules as `ohlcv_csv` / `ohlcv_csv_path` |
 
 **Coming from an earlier version.** Up to 0.9.53 a time without an offset in your price file (`2025-12-01T13:15:00`)
-was read by the clock of the computer that the server ran on. It is refused now, on a computer whose clock is UTC, too,
-even if such a file was graded "excellent" there: on another computer the same file got another grade, and nothing in
-it says which moment is meant. The refusal shows the time as it has to be written: with its offset (`+08:00`, or `Z`
-for UTC), or in seconds since 1970. TradingView's own chart export has always had one of the two.
+was read by the clock of the computer that the server ran on, so on another computer the same file got another grade.
+Now it counts by the `timezone` that you state in `syminfo`, a coin's by UTC. Where you state none it is refused, on a
+computer whose clock is UTC, too, and the refusal shows the time as it has to be written: with its offset (`+08:00`, or
+`Z` for UTC). TradingView's own chart export has always had one, or seconds since 1970.
 
 **Limits** (refused with a plain error above them):
 

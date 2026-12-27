@@ -224,6 +224,7 @@ export interface DockerBacktestArgs {
   image: string;
   cppPath: string;
   csvPath: string;
+  csvName?: string;
   inputs?: ParamMap | Record<string, string>;
   overrides?: ParamMap | Record<string, string>;
   runtime?: RuntimeArgsLike;
@@ -241,17 +242,22 @@ function strategyCppSha256(cppPath: string): string {
 
 /**
  * What the engine says of a run it stopped or refused: one JSON line on stdout, {"engine":"pineforge","error":…,"code":…}.
- * Empty when there is none; a compile or transpile failure speaks on stderr.
+ * `said` is empty when there is none; a compile or transpile failure speaks on stderr.
  */
-function engineError(stdout: string): string {
+function engineError(stdout: string): { said: string; code?: string } {
   for (const line of stdout.split("\n").reverse()) {
     if (!line.startsWith("{")) continue;
     try {
-      const said = JSON.parse(line);
-      if (said.engine === "pineforge" && typeof said.error === "string") return `: ${said.error}${said.code ? ` (${said.code})` : ""}`;
+      const { engine, error, code } = JSON.parse(line);
+      if (engine === "pineforge" && typeof error === "string") return { said: `: ${error}${code ? ` (${code})` : ""}`, code };
     } catch { /* not a line of the engine's */ }
   }
-  return "";
+  return { said: "" };
+}
+
+/** A backtest that ended without a report. `code` is the engine's own word for the reason, where it gave one. */
+export class BacktestFailed extends Error {
+  constructor(message: string, readonly code?: string) { super(message); }
 }
 
 /** The `docker run` arguments of one backtest. */
@@ -299,17 +305,18 @@ export function dockerBacktestArgs(args: DockerBacktestArgs): string[] {
 /** One backtest in a container. */
 export async function dockerBacktest(args: DockerBacktestArgs): Promise<unknown> {
   const child = spawn("docker", dockerBacktestArgs(args), { stdio: ["ignore", "pipe", "pipe"] });
-  return collectReport(child, args, (code, stdout, stderr) =>
-    `docker exited ${code}${engineError(stdout)}\n` +
+  return collectReport(child, args, "/in/ohlcv.csv", (code, stdout, stderr) =>
+    `docker exited ${code}${engineError(stdout).said}\n` +
     `stderr (last 2KB):\n${stderr.slice(-2048)}`);
 }
 
 /**
  * The report of one backtest's process, read as it comes (src/report-stream.ts). Its file, if it needs one, gets its name when the
- * run is through. A large price file gets more time than DOCKER_TIMEOUT_MS.
+ * run is through. A large price file gets more time than DOCKER_TIMEOUT_MS. `place` is where the engine found the price file; what it
+ * says of the file names it so, and the user knows it by another name.
  */
 async function collectReport(
-  child: ReturnType<typeof spawn>, { csvPath, reportFile }: Pick<BacktestCall, "csvPath" | "reportFile">,
+  child: ReturnType<typeof spawn>, { csvPath, csvName, reportFile }: Pick<BacktestCall, "csvPath" | "csvName" | "reportFile">, place: string,
   failed: (code: number, stdout: string, stderr: string) => string,
 ): Promise<unknown> {
   const part = reportFile && { ...reportFile, path: `${reportFile.path}.${randomBytes(4).toString("hex")}.part` };
@@ -318,7 +325,7 @@ async function collectReport(
     reading.catch(() => child.kill("SIGKILL")); // nobody reads the rest
     const timeoutMs = DOCKER_TIMEOUT_MS + Math.ceil(statSync(csvPath).size / TIMED_BYTES_PER_MS);
     const [text, { stderr, code }] = await Promise.all([reading, collectChild(child, timeoutMs, false)]);
-    if (code !== 0) throw new Error(failed(code, text, stderr));
+    if (code !== 0) throw new BacktestFailed(failed(code, text, stderr).replaceAll(place, () => csvName ?? csvPath), engineError(text).code);
     let report: Record<string, unknown>;
     try {
       report = JSON.parse(text);
@@ -367,6 +374,8 @@ export interface BacktestCall {
   // In Docker mode both paths are prepared in the request's private staging dir.
   cppPath: string;                 // pre-transpiled TU (grid reuses one)
   csvPath: string;                 // OHLCV csv
+  /** What the user calls the price file (default: csvPath). What the engine says of the file names it so. */
+  csvName?: string;
   /** Where the long lists of a very long run go (src/report-stream.ts); without it their trades come back whole. */
   reportFile?: ReportFile;
   image?: string;                  // per-call docker image override; ignored by LocalRunner
@@ -488,7 +497,7 @@ export class LocalRunner implements EngineRunner {
 
   private failure(code: number, stdout: string, stderr: string): string {
     const map: Record<number, string> = { 2: "missing input", 3: "compile failure", 4: "backtest failure", 5: "transpile failure" };
-    return `engine ${map[code] ?? "error"} (exit ${code})${engineError(stdout)}\n${stderr.slice(-2048)}`;
+    return `engine ${map[code] ?? "error"} (exit ${code})${engineError(stdout).said}\n${stderr.slice(-2048)}`;
   }
 
   private async run(inDir: string, extraEnv: Record<string, string>): Promise<string> {
@@ -514,11 +523,12 @@ export class LocalRunner implements EngineRunner {
       const strategyPath = join(dir, "strategy.cpp");
       await writeFile(strategyPath, cpp, "utf8");
       const cppSha256 = strategyCppSha256(strategyPath);
-      await copyFile(call.csvPath, join(dir, "ohlcv.csv"));
+      const prices = join(dir, "ohlcv.csv");
+      await copyFile(call.csvPath, prices);
       const env = engineEnv(call);
       env.PINEFORGE_STRATEGY_CPP_SHA256 = cppSha256;
       if (call.syminfoPath) env.PINEFORGE_SYMINFO = call.syminfoPath;
-      return await collectReport(this.start(dir, env), call, this.failure);
+      return await collectReport(this.start(dir, env), call, prices, this.failure);
     } finally {
       rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }

@@ -16,8 +16,8 @@ import { tmpdir } from "node:os";
 import { join, resolve, isAbsolute, dirname, relative, sep, basename } from "node:path";
 import { VERSION } from "./version.js";
 import { copyBindInput, writeBindInput } from "./bind-input.js";
-import { firstLine } from "./csv-lines.js";
 import {
+  BacktestFailed,
   DEFAULT_IMAGE,
   stringifyParams,
   type EngineRunner,
@@ -34,6 +34,7 @@ import {
   describeInstrument,
   factsOf,
   instrumentFromBinance,
+  marketClock,
   redactCredentials,
   removeSidecar,
   resolveInstrument,
@@ -46,7 +47,9 @@ import {
   type UserSyminfo,
 } from "./instrument.js";
 import { coverageIndex, coverageTopic, checkPineFeature } from "./coverage.js";
+import { engineNotes } from "./engine-notes.js";
 import { parityToolResult, type ParityDeps, type ParityToolArgs } from "./parity-tool.js";
+import { PriceFileError, timesOf, writeWithMoments, type MarketClock } from "./price-file.js";
 import { isInFile, type LeftOut } from "./report-stream.js";
 import { toolMeta } from "./tool-meta.js";
 
@@ -162,6 +165,10 @@ function reportWarnings(value: unknown): string[] {
     .map((w) => w.slice(0, MAX_REPORT_WARNING_CHARS));
 }
 
+/** What the engine notes of the run whose report this is, as sentences (src/engine-notes.ts). */
+const notesOf = (report: unknown): string[] =>
+  engineNotes(isRecord(report) && isRecord(report.diagnostics) ? report.diagnostics.warnings : undefined);
+
 /** Says that the curve of a very long run is written nowhere (src/report-stream.ts), and how to get it. */
 function curveSentence({ count, bytes }: LeftOut): string {
   return `The equity curve of ${count.toLocaleString("en-US")} points (${Math.round(bytes / 1e6)} MB) is left out; summary, metrics and trades are whole. ` +
@@ -173,8 +180,8 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
   const image = args.image ?? DEFAULT_IMAGE;
   const tmp = await mkdtemp(join(tmpdir(), "pineforge-bt-"));
   try {
-    const inputPath = await backtestCsvInput(runner, csvPath, tmp);
-    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, inputPath);
+    const prices = await backtestCsvInput(runner, csvPath, tmp, marketClock(args.syminfo, args.symbol !== undefined));
+    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, prices.snapshot);
     const instrument = resolution.instrument;
     const syminfoPath = await writeSyminfo(runner, tmp, instrument);
     const cpp = await runner.transpile(args.source, args.image);
@@ -188,7 +195,8 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     const reportFile = place && { path: place.container_path, curve: args.report_path !== undefined, head: facts };
     const report = await runner.backtest({
       cppPath,
-      csvPath: inputPath,
+      csvPath: prices.path,
+      csvName: csvPath,
       reportFile,
       image: args.image,
       inputs: args.inputs,
@@ -204,7 +212,9 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
       ...new Set([
         ...(longCurve && !reportFile?.curve ? [curveSentence(longCurve)] : []),
         ...resolution.warnings,
+        ...prices.said,
         ...(syminfoPath ? appliedWarnings(instrument, report) : [NOT_APPLIED_WARNING]),
+        ...notesOf(report),
         ...reportWarnings(fromEngine),
       ]),
     ];
@@ -276,12 +286,13 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
   const tmp = await mkdtemp(join(tmpdir(), "pineforge-grid-"));
   try {
     // Finish both inputs before any worker starts. Workers only read this request's copies.
-    const inputPath = await backtestCsvInput(runner, csvPath, tmp);
-    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, inputPath);
+    const prices = await backtestCsvInput(runner, csvPath, tmp, marketClock(args.syminfo, args.symbol !== undefined));
+    const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, prices.snapshot);
     const instrument = resolution.instrument;
     const facts = { instrument, instrument_text: describeInstrument(instrument) };
     const syminfoPath = await writeSyminfo(runner, tmp, instrument);
     const engineWarnings = new Set<string>(syminfoPath ? [] : [NOT_APPLIED_WARNING]);
+    const notes = new Set<string>(); // the engine's own, each once however many combinations it holds for
     let checkedQuantities = false; // one report is enough to see whether the engine floors to the lot size
     const cpp = await runner.transpile(args.source, args.image);
     const cppPath = await writeRunInput(runner, tmp, "strategy.cpp", cpp);
@@ -303,7 +314,7 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
       async (combo) => {
         try {
           const report = await runner.backtest({
-            cppPath, csvPath: inputPath,
+            cppPath, csvPath: prices.path, csvName: csvPath,
             image: args.image,
             inputs: combo.inputs, overrides: combo.overrides,
             runtime: args.runtime,
@@ -314,6 +325,7 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
             for (const w of appliedWarnings(instrument, report, !checkedQuantities)) engineWarnings.add(w);
             checkedQuantities = true;
           }
+          for (const note of notesOf(report)) if (notes.size < MAX_REPORT_WARNINGS) notes.add(note);
           return {
             ok: true,
             inputs: combo.inputs,
@@ -325,6 +337,8 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
             ...(includeTrades ? { trades: report.trades } : {}),
           };
         } catch (e) {
+          // No other combination can read the price file either.
+          if (e instanceof BacktestFailed && e.code?.startsWith("chart_bars_")) throw e;
           return {
             ok: false,
             inputs: combo.inputs,
@@ -337,7 +351,7 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
 
     const succeeded = rows.filter(r => r.ok);
     const failed = rows.filter(r => !r.ok);
-    const warnings = [...resolution.warnings, ...engineWarnings];
+    const warnings = [...resolution.warnings, ...prices.said, ...engineWarnings, ...notes];
 
     const sortValue = (r: Row): number => {
       if (!r.ok || !r.summary) return -Infinity;
@@ -426,6 +440,7 @@ function buildCombinations(
   return out;
 }
 
+/** The results in the items' order. After a failure no other item is begun, and those under way end before it is thrown. */
 async function pMap<T, R>(items: T[], n: number, fn: (t: T, i: number) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length);
   let next = 0;
@@ -433,10 +448,17 @@ async function pMap<T, R>(items: T[], n: number, fn: (t: T, i: number) => Promis
     while (true) {
       const i = next++;
       if (i >= items.length) return;
-      results[i] = await fn(items[i] as T, i);
+      try {
+        results[i] = await fn(items[i] as T, i);
+      } catch (error) {
+        next = items.length;
+        throw error;
+      }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(n, items.length) }, worker));
+  const failed = workers.find((w) => w.status === "rejected");
+  if (failed) throw failed.reason;
   return results;
 }
 
@@ -495,17 +517,22 @@ async function resolveCsvPath(p: string): Promise<string> {
   return abs;
 }
 
-async function backtestCsvInput(runner: EngineRunner, origin: string, tmp: string): Promise<string> {
-  const input = runner.mode === "docker" ? join(tmp, "ohlcv.csv") : origin;
-  if (input !== origin) await copyBindInput(origin, input);
-  const head = await firstLine(input);
-  const expected = ["timestamp", "open", "high", "low", "close", "volume"];
-  const cols = head.toLowerCase().split(",").map((s) => s.trim());
-  if (expected.some((c, i) => cols[i] !== c)) {
-    // The file's own first line is not echoed: the path may name any readable file.
-    throw new Error(`OHLCV header mismatch: the first line of ${origin} is not ${expected.join(",")}.`);
+/**
+ * The price file for the engine, `path`: as it came, for the engine reads it and says what is wrong with it, or with its times read
+ * (src/price-file.ts) and `said` how. `snapshot` is the file as it came; in a container that is a copy, never the user's own path.
+ */
+async function backtestCsvInput(runner: EngineRunner, origin: string, tmp: string, market: MarketClock): Promise<{ snapshot: string; path: string; said: string[] }> {
+  const snapshot = runner.mode === "local" ? origin : join(tmp, "ohlcv.csv");
+  if (snapshot !== origin) await copyBindInput(origin, snapshot);
+  try {
+    const times = await timesOf(snapshot, market);
+    if (!times || times.asItCame) return { snapshot, path: snapshot, said: [] };
+    const path = join(tmp, "ohlcv-read.csv");
+    await writeWithMoments(snapshot, path, times);
+    return { snapshot, path, said: times.said === undefined ? [] : [times.said] };
+  } catch (error) {
+    throw error instanceof PriceFileError ? new Error(`${origin}, ${error.message}`) : error;
   }
-  return input;
 }
 
 async function writeRunInput(runner: EngineRunner, tmp: string, name: string, text: string): Promise<string> {
@@ -857,6 +884,10 @@ const TOLD_NOT_USED =
 const YOURS_TO_STATE = TOLD_NOT_USED +
   " The lot size is not in that list: state it as `syminfo.qty_step` (a script on the symbol's chart on TradingView reads it as " +
   "`syminfo.mincontract`). Without one the result says so.";
+const HOURS_TO_STATE =
+  "For a share, a future or a currency pair state its trading hours as well: `type`, `timezone` and `session`, for a US share " +
+  "`\"type\": \"stock\", \"timezone\": \"America/New_York\", \"session\": \"0930-1600\"`. Without them the market counts as one that trades round the clock, " +
+  "in UTC: its days, weeks and months are cut in the wrong place, `hour` and `dayofweek` are UTC's, and the result says so.";
 
 // The instrument of a backtest (shared by backtest_pine and backtest_pine_grid).
 const instrumentArgs = {
@@ -873,10 +904,11 @@ const instrumentArgs = {
   ),
   syminfo: SyminfoArgSchema.optional().describe(
     "What you state of the instrument, and all that a run gets of it: qty_step (the lot grid) and mincontract, mintick, " +
-    "pointvalue, type, currency, basecurrency. Without a qty_step (or mincontract) the lot grid stays off " +
+    "pointvalue, type, currency, basecurrency, and the market's trading hours: timezone and session, with session_kind and regular_hours " +
+    "for early and late trade, session_holidays and session_corrections for the days that differ. Without a qty_step (or mincontract) the lot grid stays off " +
     "and the result carries a warning; without a mintick the engine's 0.01 applies, and the result says so when " +
-    "Binance's list has a price step for it or the file's prices move in another step. ticker, tickerid, " +
-    "timezone and session are not applied (engine defaults)."
+    "Binance's list has a price step for it or the file's prices move in another step; without the hours of a market that closes " +
+    "the result says what the engine takes instead. ticker and tickerid are not applied (engine defaults)."
   ),
 };
 
@@ -1182,7 +1214,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "Returns the parsed JSON report (summary, trades, applied_inputs, " +
         "applied_overrides, applied_runtime, elapsed_seconds). The instrument matters: state it in `syminfo` " +
         "(qty_step, mintick, ...); a run uses that and nothing else. For a `symbol` of Binance's or a CSV from " +
-        "fetch_binance_ohlcv the result gives you the line to pass on. " + YOURS_TO_STATE + " " +
+        "fetch_binance_ohlcv the result gives you the line to pass on. " + YOURS_TO_STATE + " " + HOURS_TO_STATE + " " +
         "The result's `instrument` shows what the engine was given, `instrument_text` the same " +
         "in one line; the engine's own record of what it applied is applied_runtime.syminfo. When the lot grid is " +
         "unknown the result has a `warnings` entry. If the report is too large to " +
@@ -1191,8 +1223,10 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
       inputSchema: {
         source: z.string().describe("PineScript v6 source."),
         ohlcv_csv_path: z.string().describe(
-          "Absolute or cwd-relative path to OHLCV CSV with header " +
-          "'timestamp,open,high,low,close,volume' (timestamp = UNIX ms UTC)."
+          "Absolute or cwd-relative path to your price file, a CSV whose first line names the columns: timestamp,open,high,low,close,volume " +
+          "(timestamp = UNIX ms UTC) or, as TradingView exports a chart, time,open,high,low,close,Volume. `time` holds UNIX seconds or milliseconds, or a date and " +
+          "time with its offset. One without an offset counts by `syminfo.timezone`, and a day alone from the opening that `syminfo.session` names; the result says so. " +
+          "Of a file that it can't read the engine says what is wrong."
         ),
         image: z.string().optional().describe(
           `Docker image override. Defaults to ${DEFAULT_IMAGE}.`
@@ -1246,10 +1280,10 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "of {inputs, overrides, summary, elapsed_seconds} entries sorted by `sort_by` " +
         "descending, plus the top entry under `best`. Cap: max_combinations (default " +
         "64). Takes the same `symbol` / `market` / `syminfo` as backtest_pine and applies the instrument to " +
-        "every combination (the result's `instrument` shows it). " + YOURS_TO_STATE + " " + concurrencyHelp,
+        "every combination (the result's `instrument` shows it). " + YOURS_TO_STATE + " " + HOURS_TO_STATE + " " + concurrencyHelp,
       inputSchema: {
         source: z.string().describe("PineScript v6 source."),
-        ohlcv_csv_path: z.string().describe("Path to OHLCV CSV (same format as backtest_pine)."),
+        ohlcv_csv_path: z.string().describe("Path to your price file (the same forms as in backtest_pine)."),
         image: z.string().optional().describe(`Docker image override. Defaults to ${DEFAULT_IMAGE}.`),
         ...instrumentArgs,
         inputs: ParamGridSchema.optional().describe(
@@ -1329,8 +1363,8 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "price step and uses only what you say: `syminfo` (qty_step, mintick, ...). " +
         "An XLSX report states the price step itself. Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which " +
         "your list's sizes and your bars' prices move, as the `syminfo` to pass on if they are the symbol's; for a BINANCE ticker what " +
-        "Binance's public exchangeInfo says of it (price step, type, currencies, point value) stands in the same line. The result's " +
-        "`applied_instrument` shows what was applied. " + parityWhere,
+        "Binance's public exchangeInfo says of it (price step, type, currencies, point value) stands in the same line. " + HOURS_TO_STATE +
+        " The result's `applied_instrument` shows what was applied. " + parityWhere,
       inputSchema: {
         pine: z.string().describe("The Pine v6 strategy source TradingView ran (at most 262,144 bytes of UTF-8)."),
         tradingview_trades: z.string().describe(
@@ -1374,12 +1408,12 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
           "How many mismatching trades to list (default 10, at most 50); the counts are always complete."
         ),
         syminfo: SyminfoArgSchema.optional().describe(
-          "What you state of the instrument (qty_step, mintick, pointvalue, ...), as in backtest_pine: beside what an XLSX " +
-          "report states, all that the run uses."
+          "What you state of the instrument (qty_step, mintick, pointvalue, ..., and for a market that closes its type, timezone and " +
+          "session), as in backtest_pine: beside what an XLSX report states, all that the run uses."
         ),
         ohlcv_csv: z.string().optional().describe(
           "Your bars as CSV text: header timestamp,open,high,low,close,volume (epoch ms), or " +
-          "TradingView's chart export time,open,high,low,close,Volume (epoch seconds, or ISO 8601 with its offset). " +
+          "TradingView's chart export time,open,high,low,close,Volume, its times in the forms of backtest_pine's ohlcv_csv_path. " +
           "At most 67,108,864 characters; use ohlcv_csv_path for more."
         ),
         ohlcv_csv_path: z.string().optional().describe(

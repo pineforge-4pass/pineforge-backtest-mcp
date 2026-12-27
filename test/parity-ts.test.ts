@@ -22,6 +22,7 @@ import {
   DEFAULT_EXPORT_LIMITS,
   type InflateFn,
 } from "../src/parity/index.js";
+import { core } from "./core.js";
 import { buildXlsx, reportXlsx, tradesSheetFromCsv, zip, SAMPLE_PROPERTIES } from "./fixtures/parity/xlsx.js";
 
 const inflate: InflateFn = (data, max) => new Uint8Array(inflateRawSync(data, { maxOutputLength: max }));
@@ -225,6 +226,8 @@ test("timezones: IANA via Intl, fixed offsets, Exchange refused", () => {
   assert.throws(() => canonicalTimezone("UTC+5:30"), /Asia\/Kolkata/);
   assert.throws(() => canonicalTimezone("Exchange"), (e: unknown) => e instanceof ParityInputError && e.kind === "bad_timezone");
   assert.throws(() => canonicalTimezone("Mars/Olympus"), /not an IANA timezone/);
+  // The grading core knows the plain name by itself: the grader's own table of names is no part of every release.
+  assert.deepEqual(core("(pf.vc.__dict__.pop('TV_TZ_BY_NAME', None), [pf.resolve_timezone(name)[0] for name in x])[1]", ["UTC", "GMT", "Asia/Taipei"]), ["UTC", "utc", "Asia/Taipei"]);
 });
 
 test("wall clock and instants across DST", () => {

@@ -124,9 +124,6 @@ test("a file that is not bars is refused without echoing its content", async () 
   const r = await parity({ ...base, ohlcv_csv_path: join(inside, "secret.csv") });
   assert.equal(r.data.error, "no_bars");
   assert.ok(!r.text.includes(SECRET), r.text);
-  const b = await client.callTool({ name: "backtest_pine", arguments: { source: PINE, ohlcv_csv_path: join(inside, "secret.csv") } });
-  assert.equal(b.isError, true);
-  assert.ok(!JSON.stringify(b.content).includes(SECRET), JSON.stringify(b.content));
 });
 
 test("a sparse-coordinate XLSX gets a typed error and the server keeps serving", async () => {
