@@ -39,6 +39,7 @@ import {
   magnifierWindow,
   formatParityResult,
   formatWall,
+  howRead,
   lotOfList,
   parseTicker,
   readTradingViewExport,
@@ -56,6 +57,7 @@ export interface ParityToolArgs {
   timeframe?: string;
   range_start?: string;
   range_end?: string;
+  compare_from?: string;
   chart_timezone?: string;
   inputs?: ParamMap;
   strategy_overrides?: Record<string, Scalar>;
@@ -127,12 +129,6 @@ async function convertBars(from: string, head: string, to: string, times: Pick<P
 
 const NUMBER = /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/;
 
-/** A cell of the core's own column `timestamp`, in a file whose first line isn't the core's. */
-function milliseconds(cell: string, row: number): number {
-  if (/^\d{1,15}$/.test(cell)) return Number(cell);
-  throw new PriceFileError(`"${cell.slice(0, 40)}" in the column timestamp is no whole number of milliseconds since 1970.`, row);
-}
-
 interface Bars {
   path: string;
   source: string;
@@ -171,15 +167,12 @@ async function suppliedBars(
       await rewrite(from, path, (line, row) => (row === 1 ? line.slice(1) : line));
       return { path };
     }
-    const stamps = placeOf(head, "timestamp");
-    // The first line itself is not echoed: the path may name any readable file.
-    if (["open", "high", "low", "close"].some((name) => placeOf(head, name) < 0) || (stamps < 0 && placeOf(head, "time") < 0)) {
-      throw noBars("The bars file's first line is neither header.");
-    }
     try {
-      const times = stamps < 0 ? (await timesOf(from, clock))! : { place: stamps, read: milliseconds };
+      const times = await timesOf(from, clock);
+      // The first line itself is not echoed: the path may name any readable file.
+      if (!times || ["open", "high", "low", "close"].some((name) => placeOf(head, name) < 0)) throw noBars("The bars file's first line is neither header.");
       await convertBars(from, head, path, times);
-      return { path, converted: stamps < 0 ? "TradingView chart export, converted" : "converted", ...("said" in times ? { said: times.said } : {}) };
+      return { path, converted: names.includes("time") ? "TradingView chart export, converted" : "converted", said: times.said };
     } catch (error) {
       throw error instanceof PriceFileError ? new ParityInputError("no_bars", `Bars row ${error.row}: ${error.why}`) : error;
     }
@@ -335,6 +328,7 @@ export async function checkParity(
       timeframe: args.timeframe,
       range_start: args.range_start,
       range_end: args.range_end,
+      compare_from: args.compare_from,
       chart_timezone: args.chart_timezone,
       strategy_overrides: args.strategy_overrides,
       runtime: args.runtime as Record<string, Scalar> | undefined,
@@ -343,6 +337,8 @@ export async function checkParity(
     exp.settings,
     { symbolRequired: !barsGiven },
   );
+  const times = howRead(s.timesRead);
+  if (times) notes.push(`Times: ${times}.`); // first of all, so that a refusal has it, too
   const span = exportSpan(exp.csv, s.chartTimezone);
   if (span.firstEntryMs < s.rangeStartMs) {
     throw new ParityInputError(
@@ -351,7 +347,7 @@ export async function checkParity(
         `(${formatWall(s.rangeStartMs, s.chartTimezone)}): set range_start to the first bar of the TradingView backtest.`,
     );
   }
-  const endMs = s.rangeEndMs ?? span.lastRowMs;
+  const endMs = Math.max(s.rangeEndMs ?? span.lastRowMs, span.lastRowMs);
   const docker = runner.mode === "docker";
   const clock = marketClock(s.syminfo as UserSyminfo, s.symbol !== null && parseTicker(s.symbol).exchange === "BINANCE");
   const work = await mkdtemp(join(tmpdir(), "pineforge-pt-"));
@@ -414,6 +410,8 @@ export async function checkParity(
       timeframe: s.timeframe,
       range_start_ms: s.rangeStartMs,
       range_end_ms: s.rangeEndMs,
+      ...(s.compareFromMs === null ? {} : { compare_from_ms: s.compareFromMs }),
+      ...(chart && s.rangeEndMs === null ? { bars_end_with_list: true } : {}), // fetched as far as the list goes, so nobody knows what comes after it
       inputs: args.inputs ?? {},
       strategy_overrides: s.strategyOverrides,
       runtime: s.runtime,
@@ -433,7 +431,8 @@ export async function checkParity(
     if (instrument) notes.push(`Instrument: ${describeInstrument(instrument.instrument, s.fromExport.includes("syminfo.mintick"))}`);
     if (magnifier) notes.push(`Magnifier bars: ${magnifier.source}.`);
     if (s.rangeEndMs === null) {
-      notes.push(`Range end: not given, so the export's last row (${span.lastRow} ${s.chartTimezone}) ends the run.`);
+      notes.push(`Range end: not given, so the export's last row (${span.lastRow} ${s.chartTimezone}) ends the run. ` +
+        "With the last bar of your test on TradingView as `range_end` every trade up to there counts.");
     }
     if (s.fromExport.length) notes.push(`From the export's Properties: ${s.fromExport.join(", ")}.`);
     if (exp.warnings.length && Array.isArray(response.warnings)) {
@@ -457,6 +456,7 @@ export async function checkParity(
       settings_from_export: s.fromExport,
       ...(exp.format === "xlsx" ? { properties: exp.properties } : {}),
     };
+    if (times) response.times_read = s.timesRead;
     response.bars_source = bars.source;
     if (magnifier) response.magnifier_bars_source = magnifier.source;
     return response;

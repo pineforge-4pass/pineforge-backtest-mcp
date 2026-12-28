@@ -114,7 +114,7 @@ and receipt acceptance/refusal rather than actual runtime execution.
 
 Each entry point runs the parity, syminfo, trading hours and negative stdio suites,
 plus an identity assertion. The declared top-level test counts are respectively
-1, 13, 9, 19 and 1. Parity additionally requires agreement for all 30 seeded probes.
+1, 13, 9, 23 and 1. Parity additionally requires agreement for all 30 seeded probes.
 The corpus is pinned to commit `11ef0350f60a27245f400b669a6edb329a1dfca6`, the one
 that engine v2.0.0 pins and is graded on, the
 original LFS feed is SHA-256 checked, and the vendored resampler derives 15m

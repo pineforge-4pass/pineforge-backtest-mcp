@@ -424,7 +424,7 @@ for (const { market, records, mintick, step } of [
     assert.deepEqual([given.instrument.resolved, given.instrument.mintick], [true, undefined]);
     assert.deepEqual(given.warnings, [
       why,
-      "the instrument has no mintick, so the engine's default tick of 0.01 applies and rounds every fill to it (a price below 0.01 fills at 0): " +
+      "the instrument has no mintick, so the engine's default tick of 0.01 applies and rounds every fill to it (far lower prices fill at 0): " +
       "pass `syminfo.mintick`. The prices in the file are multiples of 0.5; if that is the symbol's price step: " +
       "`\"syminfo\": {\"qty_step\":0.001,\"mintick\":0.5}`",
     ]);
@@ -451,9 +451,9 @@ test("where no tick size is known, the step of the file's prices is told as the 
   const fine = csv(["1000,0.12345,0.1236,0.1229,0.1235,7", "2000,0.1235,0.12395,0.1234,0.12385,9"]);
   const got = await resolveInstrument({}, fine, neverLookup);
   assert.deepEqual([got.instrument.mintick, got.fileStep], [undefined, 0.00005]);
-  assert.deepEqual([got.warnings.length, got.warnings[2]], [3, NO_HOURS_WARNING], "one for the lot size, one for the tick size, one for the hours");
-  assert.equal(got.warnings[1], "the instrument has no mintick, so the engine's default tick of 0.01 applies and rounds every fill to it " +
-    "(a price below 0.01 fills at 0): pass `syminfo.mintick`. The prices in the file are multiples of 0.00005; if that is the symbol's price step: " +
+  assert.deepEqual([got.warnings.length, got.warnings[0]], [3, NO_HOURS_WARNING], "one for the hours, one for the lot size, one for the tick size");
+  assert.equal(got.warnings[2], "the instrument has no mintick, so the engine's default tick of 0.01 applies and rounds every fill to it " +
+    "(far lower prices fill at 0): pass `syminfo.mintick`. The prices in the file are multiples of 0.00005; if that is the symbol's price step: " +
     "`\"syminfo\": {\"mintick\":0.00005}`");
   // passed on, it is the user's
   const passed = await resolveInstrument({ syminfo: { qty_step: 1, mintick: 0.00005, ...COIN } }, fine, neverLookup);
@@ -469,7 +469,7 @@ test("a file whose prices show no step still has the warning, and `pricesPath` i
   const got = await resolveInstrument({ syminfo: { qty_step: 1, ...COIN } }, csv(["1000,1e-5,2e-5,1e-5,1e-5,1"]), neverLookup);
   assert.equal(got.fileStep, undefined);
   assert.deepEqual(got.warnings, ["the instrument has no mintick, so the engine's default tick of 0.01 applies and rounds every fill to it " +
-    "(a price below 0.01 fills at 0): pass `syminfo.mintick`"]);
+    "(far lower prices fill at 0): pass `syminfo.mintick`"]);
   const other = await resolveInstrument({ syminfo: { qty_step: 1 }, pricesPath: csv(["1000,2,4,2,2,1"]) }, csv(), neverLookup);
   assert.equal(other.fileStep, 2);
 });
@@ -499,7 +499,7 @@ test("symbol without market and no sidecar that names it: what is told is spot's
 test("a price step below the engine's own: the sentence says what became of the fills", async () => {
   const got = await resolveInstrument({ symbol: "DOGEUSDT", market: "spot", syminfo: { qty_step: 1 } }, csv(["1000,0.12341,0.1236,0.1229,0.1235,7"]), lookupIn(SPOT));
   assert.deepEqual(got.warnings, [TOLD("Binance's public list (spot DOGEUSDT)", words(0.00001, "DOGE"), { qty_step: 1, ...listed(0.00001, "DOGE") },
-    ", and rounded every fill to that (a price below 0.01 fills at 0)")]);
+    ", and rounded every fill to that (far lower prices fill at 0)")]);
 });
 
 test("a market that is given, either one, is not warned about; neither is a syminfo-only or sidecar-only run", async () => {
@@ -601,9 +601,9 @@ test("neither symbol nor sidecar nor syminfo: unresolved, warned, says what to p
   const got = await resolveInstrument({}, csv(), neverLookup);
   assert.deepEqual(got.instrument, { schema: INSTRUMENT_SCHEMA, resolved: false, reason: NO_LOT });
   assert.equal(got.warnings.length, 2);
-  assert.match(got.warnings[0]!, /^instrument grid unavailable for bars-\d+\.csv \(TradingView's lot size for this symbol was not given\): order quantity is not floored/);
-  assert.match(got.warnings[0]!, /Pass the lot size as `syminfo\.qty_step` .*`syminfo\.mincontract`\)\.$/);
-  assert.deepEqual((await resolveInstrument({}, undefined, neverLookup)).warnings, [NO_LOT_WARNING("the instrument"), NO_HOURS_WARNING]);
+  assert.match(got.warnings[1]!, /^instrument grid unavailable for bars-\d+\.csv \(TradingView's lot size for this symbol was not given\): order quantity is not floored/);
+  assert.match(got.warnings[1]!, /Pass the lot size as `syminfo\.qty_step` .*`syminfo\.mincontract`\)\.$/);
+  assert.deepEqual((await resolveInstrument({}, undefined, neverLookup)).warnings, [NO_HOURS_WARNING, NO_LOT_WARNING("the instrument")]);
 });
 
 test("a stale sidecar is not told, and the result says why", async () => {
@@ -612,9 +612,9 @@ test("a stale sidecar is not told, and the result says why", async () => {
   const got = await resolveInstrument({}, path, neverLookup);
   assert.deepEqual([got.instrument, got.told], [{ schema: INSTRUMENT_SCHEMA, resolved: false, reason: NO_LOT }, undefined]);
   assert.deepEqual(got.warnings, [
+    NO_HOURS_WARNING,
     NO_LOT_WARNING(basename(path)),
     `the note beside your CSV was not read: ${basename(path)}.instrument.json was written for bars 1000..3000 and the CSV now holds 1000..9000`,
-    NO_HOURS_WARNING,
   ]);
 });
 
@@ -629,7 +629,7 @@ test("a symbol whose record has no price step: the rest is told, and the step of
 test("settleInstrument: of another exchange (the parity tool) only the user's values count, with the same hint", async () => {
   const none = await settleInstrument({ label: "BYBIT:BTCUSDT" });
   assert.deepEqual([none.instrument.resolved, none.warnings, none.noHours],
-    [false, [NO_LOT_WARNING("BYBIT:BTCUSDT"), NO_HOURS_WARNING], NO_HOURS_WARNING]);
+    [false, [NO_HOURS_WARNING, NO_LOT_WARNING("BYBIT:BTCUSDT")], NO_HOURS_WARNING]);
   const given = await settleInstrument({ user: { qty_step: 0.001, mintick: 0.5, ...COIN }, label: "BYBIT:BTCUSDT" });
   assert.deepEqual([given.instrument.resolved, given.instrument.qty_step, given.instrument.mintick, given.warnings], [true, 0.001, 0.5, []]);
 });

@@ -27,6 +27,8 @@ import sys
 import tempfile
 import threading
 import time
+from array import array
+from bisect import bisect_right
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,7 +38,7 @@ VENDOR = HERE / "vendor"
 sys.path.insert(0, str(VENDOR))
 
 import verify_corpus as vc  # noqa: E402
-from run_strategy import _VALIDATION_META_KEYS  # noqa: E402
+from run_strategy import _VALIDATION_META_KEYS, _tf_seconds  # noqa: E402
 
 GRADER_SHA256 = "f10f4f3cb0015313c19459e6e05be7c85cedb00bdba81c830cce888d26e9f276"
 GRADER_SOURCE = "pineforge-engine v2.0.2 commit 99e74e6d9817e548975174a387fae9cc9068efe8 scripts/verify_corpus.py"
@@ -80,7 +82,7 @@ HARNESS_ENV = ("PINEFORGE_RUN_MAGNIFIER_FEED", "PINEFORGE_RUN_MAGNIFIER_FEED_SHA
                "PINEFORGE_RUN_REPORT_CHART_QUOTE", "PINEFORGE_RUN_REPORT_CHART_QUOTE_SHA256")
 
 TIER_MEANING = {
-    "excellent": "PineForge reproduces TradingView's trades: every gate passes.",
+    "excellent": "PineForge reproduces TradingView's trades: every check passes.",
     "strong": "Close to TradingView: small differences in count or prices.",
     "moderate": "Most trades reproduce, with real differences in some.",
     "weak": "Some trades reproduce; many differ or are missing.",
@@ -238,8 +240,8 @@ def read_trades_csv(text) -> list[dict]:
     return rows
 
 
-def read_bars(path, start_ms: int | None, end_ms: int | None) -> dict:
-    """Header check and the bars inside [start, end] of the OHLCV CSV the run reads."""
+def bar_times(path):
+    """The time of every bar in an OHLCV CSV, one by one; its header and the width of each row are checked on the way."""
     if not isinstance(path, str) or not path:
         raise UserError("no_bars", "ohlcv_csv_path is required.")
     p = Path(path)
@@ -252,8 +254,6 @@ def read_bars(path, start_ms: int | None, end_ms: int | None) -> dict:
             raise UserError("no_bars", "The OHLCV CSV header must hold "
                             "timestamp,open,high,low,close,volume (timestamp in epoch ms).")
         ti = header.index("timestamp")
-        first = second = last = None
-        count = 0
         for number, line in enumerate(f, 2):
             if not line.strip():
                 continue
@@ -267,18 +267,245 @@ def read_bars(path, start_ms: int | None, end_ms: int | None) -> dict:
                 ts = int(cells[ti])
             except ValueError:
                 raise UserError("no_bars", f"OHLCV timestamp '{line.strip()[:40]}' is not epoch ms.")
-            if (start_ms is not None and ts < start_ms) or (end_ms is not None and ts > end_ms):
-                continue
-            if first is None:
-                first = ts
-            elif second is None:
-                second = ts
-            last = ts
-            count += 1
+            yield ts
+
+
+def bar_ms(timeframe: str) -> int:
+    """How long a bar of this timeframe is, 0 where that is unknown. It isn't measured: between any two bars of a file there can
+    lie a night, closed days, a short first bar of the day or a change of the clock. A month has 28 days at least, and the
+    harness takes it so."""
+    seconds = _tf_seconds(timeframe)
+    return (seconds if seconds >= 0 else int(timeframe.strip()[:-1] or 1) * 28 * 86_400) * 1000
+
+
+def read_bars(path, start_ms: int | None, end_ms: int | None, timeframe: str) -> dict:
+    """The bars inside [start, end] of the OHLCV CSV the run reads; `timeframe` is the one of this file."""
+    first = last = None
+    count = 0
+    for ts in bar_times(path):
+        if (start_ms is not None and ts < start_ms) or (end_ms is not None and ts > end_ms):
+            continue
+        first, last = ts if first is None else first, ts
+        count += 1
     if not count:
         raise UserError("no_bars", "The OHLCV file has no bar inside the requested range.")
-    return {"first_ms": first, "last_ms": last, "count": count,
-            "interval_ms": (second - first) if second is not None else None}
+    return {"first_ms": first, "last_ms": last, "count": count, "interval_ms": bar_ms(timeframe)}
+
+
+# --- how far a grade goes -------------------------------------------------
+
+NEWEST_TRADES = 9000  # as many TradingView's chart page keeps of a strategy, the newest ones
+COUNTED_BY_S = 45  # when the trades outside of a list have to be counted, from the start of the check
+BEGAN_LATER = ("TradingView's backtest probably began later than the range start. Set the range start to its first bar; "
+               "earlier trades change the position sizes.")
+
+
+def may_be_cut(numbers: list[int]) -> str | None:
+    """What in a trade list's own numbers says that its older trades may be missing; None where nothing does.
+    It is a guess, so it makes a note and never moves a grade."""
+    if min(numbers) > 1:
+        return f"begins with trade {min(numbers):,}"
+    trades = len(set(numbers))
+    if trades in (NEWEST_TRADES, NEWEST_TRADES + 1):  # the one more is still open
+        return f"has {trades:,} trades, as many as TradingView's chart page keeps"
+    return None
+
+
+def graded_range(rows: list[tuple], start_ms: int, end_ms: int | None, front_ms: int | None,
+                 zone_name: str) -> tuple[int | None, dict, list]:
+    """The range's end for the run (None: the list's last row), the stretch in which every trade of both sides counts, and
+    what the user has to know of it. With a stated end that is the whole range, which never ends within the list; else it
+    goes from the list's first entry to its last. `front_ms`: from when on trades count, where the user names it for a list
+    that TradingView has cut. `rows`: number, entry or exit, and time (ms) of each row of TradingView's list."""
+    from zoneinfo import ZoneInfo
+    tz, entered = ZoneInfo(zone_name), [ms for _, entry, ms in rows if entry]
+    if front_ms is not None and front_ms > max(entered):
+        raise UserError("bad_range", f"compare_from ({_fmt_ms(front_ms, tz)}) leaves no trade of your list, whose last entry is at {_fmt_ms(max(entered), tz)}.")
+    if end_ms is None:
+        return None, {"from": max(min(entered), front_ms or 0), "to": max(entered)}, []
+    last, said = max(ms for _, _, ms in rows), []
+    if last > end_ms:
+        said = [f"Your list goes on after the range end that you gave ({_fmt_ms(end_ms, tz)}), until {_fmt_ms(last, tz)}; so the comparison does, too."]
+    return max(end_ms, last), {"from": max(start_ms, front_ms or 0), "to": max(end_ms, last)}, said
+
+
+def without_trades(text: str, numbers: set[int]) -> str:
+    """A trade list without the trades of these numbers."""
+    if not numbers:
+        return text
+    head, *rows = csv.reader(io.StringIO(text.lstrip("\ufeff")))
+    at = next(i for i, name in enumerate(head) if name in ("Trade #", "Trade number"))
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n").writerows([head, *(row for row in rows if row and int(row[at]) not in numbers)])
+    return out.getvalue()
+
+
+def entries(jail: Path) -> list[int]:
+    """When the trades in the engine's list enter, in ms."""
+    return [t.entry_time * 1000 for t in vc.parse_trades(jail / "engine_trades.csv", tz=timezone.utc)]
+
+
+def keep_stretch(jail: Path, meta: dict, stretch: dict) -> None:
+    """Leaves in the engine's list the trades that enter in the stretch that is graded, and tells the grader of it, so that
+    every trade there counts on both sides, also before the first pair and after the last. The run has made the others, so
+    the ones that stay have the sizes that they give."""
+    path = jail / "engine_trades.csv"
+    outside = {t.trade_num for t in vc.parse_trades(path, tz=timezone.utc) if not stretch["from"] <= t.entry_time * 1000 <= stretch["to"]}
+    path.write_text(without_trades(path.read_text(encoding="utf-8-sig"), outside), encoding="utf-8")
+    (jail / "inputs.json").write_text(json.dumps({**meta, "tv_served_range_ms": stretch}, indent=1), encoding="utf-8")
+
+
+def entries_on_all_bars(jail: Path, meta: dict, command: list[str], last_ms: int, timeout_s: float, env: dict) -> list[int] | None:
+    """When every trade enters that the strategy makes: one more run, for the harness writes only the trades that it
+    compares. None where it takes too long or fails; the grade stands without it. It writes over the jail."""
+    whole = {**meta, "tv_served_range_ms": {"from": meta["ohlcv_start_ms"], "to": last_ms}}
+    (jail / "inputs.json").write_text(json.dumps(whole, indent=1), encoding="utf-8")
+    code, _ = run_capped(command, timeout_s=timeout_s, cwd=jail, env=env)
+    return entries(jail) if code == 0 else None
+
+
+def end_of(bars: dict) -> int:
+    """When the last of these bars is over."""
+    return bars["last_ms"] + max(1, bars.get("interval_ms") or 0)
+
+
+def beyond(rows: list[tuple], bars: dict) -> tuple[int, int]:
+    """How many trades of TradingView's list begin before the first of these bars, and how many after the last. One that begins
+    within them has its partner, also where its second row lies behind them: an exit, or the mark of a trade that is still open."""
+    begin = [(n, ms) for n, entry, ms in rows if entry]
+    return len({n for n, ms in begin if ms < bars["first_ms"]}), len({n for n, ms in begin if ms >= end_of(bars)})
+
+
+def _no_match(count: int, which: str, where: str) -> str:
+    return (f"the {which} trade of your list, which begins {where}, can't match" if count == 1 else
+            f"the {which} {count:,} trades of your list, which begin {where}, can't match")
+
+
+def seen_with_minutes(rows: list[tuple], bars: dict, bars_path, fine_path, start_ms: int, timeframe: str, zone_name: str) -> tuple[dict, list]:
+    """The chart's bars that a run with the bar magnifier has computed, and what the user has to know of the others. On a
+    chart below a day the run reads the minute bars in place of the chart's, so a bar without any isn't there for it. A bar
+    of a day or longer without minute bars follows its own high and low."""
+    from zoneinfo import ZoneInfo
+    tz, length = ZoneInfo(zone_name), bar_ms(timeframe)
+    days, opens = length >= 86_400_000, array("q", (ms for ms in bar_times(bars_path) if start_ms <= ms <= bars["last_ms"]))
+    has_minutes = bytearray(len(opens))
+    first = last = begins = ends = None  # of the file, and of its minutes that lie in a bar
+    for ms in bar_times(fine_path):
+        first, last = ms if first is None else first, ms
+        bar = bisect_right(opens, ms) - 1
+        if bar >= 0 and (ms < opens[bar] + length or (days and bar + 1 < len(opens))):
+            has_minutes[bar] = 1
+            begins, ends = ms if begins is None else begins, ms
+
+    def at(ms: int) -> str:
+        return _fmt_ms(ms, tz)
+
+    if begins is None:
+        raise UserError("no_bars", ("Your file of minute bars has no rows." if first is None else
+                                    f"None of your minute bars lies in a bar of your chart: they go from {at(first)} to {at(last)}, and your chart from "
+                                    f"{at(bars['first_ms'])} to {at(bars['last_ms'])}.") + " Pass minute bars from your first bar up to the end of your last bar.")
+    computed = [bar for bar, has in enumerate(has_minutes) if has]
+    left_out = [opens[bar] for bar in range(computed[0], computed[-1]) if not has_minutes[bar]]
+    late_start, early_end = computed[0] > 0, computed[-1] < len(opens) - 1
+    gap = left_out and (f"leave out the bar of your chart at {at(left_out[0])}" if len(left_out) == 1 else
+                        f"leave out {len(left_out):,} bars of your chart between {at(left_out[0])} and {at(left_out[-1])}")
+    seen = dict(bars) if days else {"first_ms": opens[computed[0]], "last_ms": opens[computed[-1]], "count": len(computed), "interval_ms": bars["interval_ms"]}
+    if opens[computed[-1]] == seen["last_ms"] and ends + 60_000 < seen["last_ms"] + length:
+        seen["minutes_end"] = at(ends)  # for the hints beside trades in this bar; a market's last bar of the day can be a short one, so by itself it says nothing
+    if days:
+        parts = [part for part in (late_start and f"begin at {at(begins)}", early_end and f"end at {at(ends)}", gap) if part]
+        listed = " and ".join(filter(None, [", ".join(parts[:-1]), *parts[-1:]]))
+        return seen, [f"Your minute bars {listed}. The bars of your chart that have none were filled by their own high and low, so fills inside them can "
+                      "differ from TradingView's."] if parts else []
+    early, late = beyond(rows, seen)
+    said = []
+    if late_start:
+        said.append(f"Your minute bars begin at {at(begins)}, and your first bar at {at(bars['first_ms'])}. With the bar magnifier a run begins with the minute bars, so "
+                    f"{_no_match(early, 'first', 'before them') if early else 'nothing before them was compared'}. "
+                    "Pass minute bars from your first bar on to compare all of it.")
+    if early_end:
+        seen["lacks"] = "minute bars"  # what a trade needs that leaves behind the run's last bar: the prices go on there
+        said.append(f"Your minute bars end at {at(ends)}, and your last bar begins at {at(bars['last_ms'])}. With the bar magnifier a run goes as far as the minute bars, so "
+                    f"{_no_match(late, 'last', 'after them') if late else 'nothing after them was compared'}. "
+                    "Pass minute bars up to the end of your last bar to compare all of it.")
+    if gap:
+        said.append(f"Your minute bars {gap}. With the bar magnifier a run leaves {'it' if len(left_out) == 1 else 'them'} out, too, so trades from there on can differ. "
+                    "Pass minute bars without a gap to compare all of it.")
+    return seen, said
+
+
+def outside_the_prices(rows: list[tuple], bars: dict, zone_name: str) -> list[str]:
+    """What the user has to know where the list begins before the prices or goes on after them."""
+    from zoneinfo import ZoneInfo
+    tz, (early, late) = ZoneInfo(zone_name), beyond(rows, bars)
+    return ([f"The prices begin at {_fmt_ms(bars['first_ms'], tz)}, so {_no_match(early, 'first', 'before them')}. "
+             "Give prices from the beginning of your test on TradingView."] if early else []) + (
+            [f"The prices end at {_fmt_ms(bars['last_ms'], tz)}, so {_no_match(late, 'last', 'after them')}. "
+             "Give prices up to the end of your test on TradingView."] if late else [])
+
+
+def compared(rows: list[tuple], ours: list[int] | None, bars: dict, stretch: dict, *, whole: bool, zone_name: str, named: bool = False,
+             left_out: int = 0, fetched: bool = False) -> tuple[dict, str, list]:
+    """How far a grade goes: the facts, the words beside the tier, and the warnings. `rows`: the trades of TradingView's list
+    that count, as in graded_range; `stretch`: where every trade counts, all of a stated range if `whole`; `ours`: when our
+    trades enter on all the bars (ms), None where nobody could count them. `named`: the user has said from when on trades
+    count, and `left_out` trades of the list lie before that. `fetched`: this server fetched the prices as far as the list
+    goes, so nobody knows what the strategy does after it."""
+    from zoneinfo import ZoneInfo
+    tz, numbers = ZoneInfo(zone_name), [n for n, _, _ in rows]
+    entered, times, trades = [ms for _, entry, ms in rows if entry], [ms for _, _, ms in rows], len(set(numbers))
+    first, last = min(entered), max(entered)
+    before = None if ours is None else sum(ms < first for ms in ours)
+    after = None if ours is None or fetched else sum(ms > last for ms in ours)
+    # A list that goes beyond the prices counts there, too.
+    start, end = (max(stretch["from"], min(bars["first_ms"], first)), max(bars["last_ms"], *times)) if whole else (min(times), max(times))
+    facts = {"from": _fmt_ms(start, tz), "to": _fmt_ms(end, tz), "timezone": zone_name, "whole_range": whole, "trades": trades,
+             "trades_before": before, "trades_after": after, "last_bar": _fmt_ms(bars["last_ms"], tz)}
+
+    def makes(count: int, where: str) -> list[str]:
+        return [f"the {'one' if count == 1 else f'{count:,}'} that the strategy makes {where}"] if count else []
+
+    long, them = f"from {facts['from']} to {facts['to']}", "it" if trades == 1 else "them"
+    if whole:
+        said, others = f"Compared: every trade {long}; your list has {trades:,}.", makes(sum(ms < stretch["from"] for ms in ours or []), "before that")
+    else:
+        said, others = f"Compared: the {'one trade' if trades == 1 else f'{trades:,} trades'} of your list, {long}.", makes(before or 0, f"before {them}") + makes(after or 0, f"after {them}")
+    if left_out:
+        others.append(f"the first {'one' if left_out == 1 else f'{left_out:,}'} of your list")
+    if ours is None:
+        others.append(f"what else the strategy does on these bars, which end on {facts['last_bar']}")
+    elif fetched and not whole:
+        others.append(f"what {'it' if before else 'the strategy'} does after {them}, for the prices that were fetched end there")
+    if others:
+        said += f" Not compared: {' and '.join(others)}."
+    elif not whole:
+        said += f" The strategy makes no other trade on these bars, which end on {facts['last_bar']}."
+
+    warnings, cut = [], may_be_cut(numbers)
+    if before and not named and cut:
+        which, count, trade, were = ("The one trade", "counts", "a trade", "was") if before == 1 else (f"The {before:,} trades", "count", "trades", "were")
+        # Where the cut went through the trades of one entry, the comparison can begin with the next one only.
+        begins = first if ours.count(first) <= entered.count(first) else min((ms for ms in entered if ms > first), default=first)
+        value = datetime.fromtimestamp(begins // 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        where, entry = ("", "that") if begins == first else (" in the middle of that trade", "the next")
+        warnings.append(f"Your list {cut}, so its older trades may be missing. {which} that the strategy makes before the first entry in "
+                        f"your list ({_fmt_ms(first, tz)}) " + (
+                            f"{count} as {trade} that only PineForge has. If the list was cut{where}, compare from {entry} entry on: "
+                            f'`"compare_from": "{value}"`.'
+                            if whole else f"{were} compared with nothing."))
+    elif before and not named:
+        warnings.append(f"PineForge's run entered at {_fmt_ms(min(ours))} UTC, before TradingView's first entry at "
+                        f"{_fmt_ms(first)} UTC: {BEGAN_LATER}")
+    place, pass_end = f"after the last entry in your list ({_fmt_ms(last, tz)})", "Pass the last bar of your test on TradingView as " \
+        "`range_end`: then every trade up to there counts."
+    more = f"The strategy makes {'one more trade' if after == 1 else f'{after:,} more trades'} {place}" if after else None
+    if whole and more:
+        warnings.append(f"{more}. If your test on TradingView ended before the range end, pass its last bar as `range_end`.")
+    elif more:
+        warnings.append(f"{more}, and {'it was' if after == 1 else 'they were'} compared with nothing. {pass_end}")
+    elif after is None and not whole:
+        warnings.append(f"What the strategy does {place} was compared with nothing. {pass_end}")
+    return facts, said, warnings
 
 
 def _instrument_string(value, field: str, allow_empty: bool = False, limit: int = 64) -> None:
@@ -631,6 +858,10 @@ def build_mismatches(result, rep: dict, thresh: dict, display_tz, edges: dict, b
                         "initial capital, pyramiding settings and the range start.")
             elif not price_off:
                 hint = "Same prices and size but the P&L differs: check commission and slippage."
+            elif edges.get("last_ms") is not None and t.exit_time * 1000 >= end_of(edges):
+                hint = f"TradingView's exit is after PineForge's last bar. Give {edges.get('lacks') or 'prices'} up to there."
+            else:
+                hint = minutes_end_in(t, edges)
             items.append({"kind": "deviating_pair", "at": t.entry_time,
                           "tradingview": trade_view(t, display_tz), "pineforge": trade_view(e, display_tz),
                           "deltas": d, "hint": hint})
@@ -645,6 +876,13 @@ def build_mismatches(result, rep: dict, thresh: dict, display_tz, edges: dict, b
     return items, counts, warnings
 
 
+def minutes_end_in(t, edges: dict) -> str | None:
+    """The hint beside a trade of TradingView's that begins or ends in the bar in which the minute bars stop."""
+    if edges.get("minutes_end") and edges["last_ms"] in (t.entry_time * 1000, t.exit_time * 1000):
+        return f"Your minute bars end at {edges['minutes_end']}, in a bar of this trade."
+    return None
+
+
 def hint_unmatched(t, side: str, edges: dict, better: dict | None, eng_by_better: list | None) -> str | None:
     ms = t.entry_time * 1000
     bar = edges.get("interval_ms") or 0
@@ -652,10 +890,14 @@ def hint_unmatched(t, side: str, edges: dict, better: dict | None, eng_by_better
         return ("Still open at the range end on TradingView; PineForge has no open position "
                 "to pair it with." if side == "tradingview" else
                 "Still open at PineForge's last bar; TradingView has no open position to pair it with.")
+    if edges.get("first_ms") is not None and ms < edges["first_ms"]:
+        return "Entered before PineForge's first bar."
     if bar and edges.get("first_ms") is not None and ms <= edges["first_ms"] + 3 * bar:
         return "Entered within three bars of the range start: more history before the range may be needed."
-    if edges.get("last_ms") is not None and ms > edges["last_ms"]:
+    if edges.get("last_ms") is not None and ms >= end_of(edges):
         return "Entered after PineForge's last bar."
+    if side == "tradingview" and (hint := minutes_end_in(t, edges)):
+        return hint
     if better and eng_by_better is not None:
         shift = better["shift_seconds"]
         for e in eng_by_better:
@@ -847,9 +1089,14 @@ def engine_warnings(run_log: str) -> list:
 
 def early_start_warnings(window_log: list[str]) -> list[str]:
     """The harness's word that its run traded before TradingView's did, as a warning on the range start."""
-    return [f"PineForge's{line.removeprefix('emit-window: the').split(';')[0]}: TradingView's backtest probably began "
-            "later than the range start. Set the range start to its first bar; earlier trades change the position sizes."
+    return [f"PineForge's{line.removeprefix('emit-window: the').split(';')[0]}: {BEGAN_LATER}"
             for line in window_log if line.startswith("emit-window: the run entered at")]
+
+
+def grader_hints(result) -> list[str]:
+    """Why whole parts of the lists differ, in the grader's own words, for somebody who gives arguments and has no inputs.json."""
+    hints = [h.replace('the "tv_trades_csv_tz" of inputs.json', "the `chart_timezone` that you gave") for h in getattr(result, "range_hints", [])]
+    return [h for h in hints if "inputs.json" not in h]  # what the others say of the range, compared() says with this tool's arguments
 
 
 # --- main -----------------------------------------------------------------
@@ -857,7 +1104,8 @@ def early_start_warnings(window_log: list[str]) -> list[str]:
 def grade(req: dict) -> dict:
     if not isinstance(req, dict):
         raise UserError("bad_request", "The request must be a JSON object.")
-    deadline = time.monotonic() + int(os.environ.get("PF_PARITY_TIMEOUT_MS") or DEFAULT_TIMEOUT_MS) / 1000
+    called = time.monotonic()
+    deadline = called + int(os.environ.get("PF_PARITY_TIMEOUT_MS") or DEFAULT_TIMEOUT_MS) / 1000
     pine = req.get("pine")
     if not isinstance(pine, str) or not pine.strip():
         raise UserError("bad_request", "pine is required: the Pine v6 source.")
@@ -873,6 +1121,8 @@ def grade(req: dict) -> dict:
     max_mm = 10 if max_mm is None else min(MAX_MISMATCHES, _int(max_mm, "max_mismatches", minimum=0))
     range_end = req.get("range_end_ms")
     range_end = None if range_end is None else _int(range_end, "range_end_ms", minimum=1)
+    front = req.get("compare_from_ms")
+    front = None if front is None else _int(front, "compare_from_ms", minimum=1)
     warnings: list[str] = []
 
     if passthrough is None:
@@ -905,8 +1155,20 @@ def grade(req: dict) -> dict:
         if passthrough is None:
             raise UserError("trades_before_range_start", message)
         warnings.append(message)
+    listed, stretch, left_out = [(r["n"], r["entry"], ts * 1000) for r, ts in zip(rows, span_rows)], None, set()
+    whole, fetched = range_end is not None, bool(req.get("bars_end_with_list"))
+    if passthrough is None:
+        range_end, stretch, said = graded_range(listed, start_ms, range_end, front, zone.key)
+        warnings += said
+        if whole:
+            meta["tv_served_range_ms"] = {"from": start_ms, "to": range_end}  # of the run; the grade can begin later
+        if front is not None:
+            left_out = {n for n, entry, ms in listed if entry and ms < front}
+            listed, rows = [row for row in listed if row[0] not in left_out], [r for r in rows if r["n"] not in left_out]
+            tv_text, first_entry_ms = without_trades(tv_text, left_out), min(ms for _, entry, ms in listed if entry)
     bars_path = req.get("ohlcv_csv_path")
-    bars = read_bars(bars_path, start_ms, range_end)
+    bars = read_bars(bars_path, start_ms, max(ms for _, _, ms in listed) if fetched and not whole else range_end,
+                     str(meta.get("input_tf") or req.get("timeframe") or ""))
     magnifier = req.get("magnifier_ohlcv_csv_path")
     if magnifier is not None and (not isinstance(magnifier, str) or not Path(magnifier).is_file()):
         raise UserError("no_bars", "magnifier_ohlcv_csv_path names no file.")
@@ -943,9 +1205,11 @@ def grade(req: dict) -> dict:
         if magnifier is not None:
             env["PINEFORGE_RUN_MAGNIFIER_FEED"] = str(Path(magnifier).resolve())
         env.update(harness_env(meta))
-        code, run_log = run_capped([sys.executable, str(VENDOR / "run_strategy.py"), str(jail),
-                                    "--so-name", "strategy.so", "--ohlcv", meta["ohlcv_csv"]],
-                                   timeout_s=deadline - time.monotonic(), cwd=jail, env=env)
+        command = [sys.executable, str(VENDOR / "run_strategy.py"), str(jail),
+                   "--so-name", "strategy.so", "--ohlcv", meta["ohlcv_csv"]]
+        begun = time.monotonic()
+        code, run_log = run_capped(command, timeout_s=deadline - begun, cwd=jail, env=env)
+        took = time.monotonic() - begun
         if code is None:
             raise UserError("timeout", "The backtest ran out of time.")
         if code != 0:
@@ -953,6 +1217,17 @@ def grade(req: dict) -> dict:
                 raise UserError("timeout", "The backtest ran out of time: " + last_lines(run_log, 1))
             raise UserError("backtest", "The backtest failed: " + last_lines(run_log, 8))
 
+        window_log = [ln.strip() for ln in run_log.splitlines()
+                      if ln.strip().startswith(("range-end:", "emit-window:", "magnifier:"))]
+        ours = None
+        if passthrough is None:
+            own = bars
+            if magnifier is not None and any(ln.startswith("magnifier: declared: ") for ln in window_log):
+                bars, said = seen_with_minutes(listed, bars, bars_path, magnifier, start_ms, meta["script_tf"], zone.key)
+                warnings += said
+            warnings += outside_the_prices(listed, own, zone.key)
+            ours = entries(jail) if whole else None
+            keep_stretch(jail, meta, stretch)
         result = vc.analyze_strategy(jail)
         thresh = vc.parity_for_profile(result.profile)
         display_tz = zone
@@ -963,7 +1238,7 @@ def grade(req: dict) -> dict:
         range_end_found = rs._load_tv_range_end(jail, meta)
         eng_shifted = rep["eng"] if tz_info["better"] else None
         last_ms = bars["last_ms"] if range_end_found is None else min(bars["last_ms"], range_end_found[0])
-        edges = {"first_ms": bars["first_ms"], "last_ms": last_ms, "interval_ms": bars["interval_ms"]}
+        edges = {"first_ms": bars["first_ms"], "last_ms": last_ms, "interval_ms": bars["interval_ms"], "minutes_end": bars.get("minutes_end"), "lacks": bars.get("lacks")}
         ro = meta.get("runtime_overrides") or {}
         money_tick = ro["mintick"] * ro["pointvalue"] if "mintick" in ro and "pointvalue" in ro else None
         items, counts, mm_warnings = build_mismatches(result, rep, thresh, display_tz, edges,
@@ -971,17 +1246,25 @@ def grade(req: dict) -> dict:
         warnings += mm_warnings
         if passthrough is not None:
             warnings.append("meta_passthrough: graded with the given inputs.json (test only).")
-        window_log = [ln.strip() for ln in run_log.splitlines()
-                      if ln.strip().startswith(("range-end:", "emit-window:", "magnifier:"))]
-        warnings += early_start_warnings(window_log)
-        warnings += getattr(result, "range_hints", [])  # why whole parts of the lists differ, in the grader's words
+        early = [] if front is not None or may_be_cut([n for n, _, _ in listed]) else early_start_warnings(window_log)
+        warnings += early
+        warnings += grader_hints(result)
+        scope = said = None
+        if passthrough is None:
+            # The second run counts trades and grades nothing, so it may not cost the answer: many assistants wait a minute for one.
+            left = min((deadline - time.monotonic()) / 2, called + COUNTED_BY_S - time.monotonic())
+            if not whole and took < left:
+                ours = entries_on_all_bars(jail, meta, command, bars["last_ms"], left, env)
+            scope, said, more = compared(listed, ours, bars, stretch, whole=whole, zone_name=zone.key, named=front is not None, left_out=len(left_out), fetched=fetched)
+            warnings += [w for w in more if w not in early]
         report_start = first_entry_ms - (bars["interval_ms"] or 0)
         last_entry_ms = max(int(datetime.strptime(r["time"], TV_TIME_FORMAT)
                                 .replace(tzinfo=grader_tz).timestamp()) * 1000 for r in rows if r["entry"])
         return {
             "ok": True,
             "tier": result.label,
-            "tier_meaning": TIER_MEANING.get(result.label, ""),
+            "tier_meaning": " ".join(filter(None, [TIER_MEANING.get(result.label), said])),
+            "compared": scope,
             "profile": result.profile,
             "checks": build_checks(result, thresh),
             "metrics": build_metrics(result),
@@ -995,7 +1278,8 @@ def grade(req: dict) -> dict:
                 "range_start": _fmt_ms(bars["first_ms"]),
                 "range_end": _fmt_ms(range_end_found[0]) if range_end_found else None,
                 "range_end_source": range_end_found[1] if range_end_found else None,
-                "report_window": [_fmt_ms(report_start), _fmt_ms(last_entry_ms)],
+                "report_window": [_fmt_ms(bars["first_ms"]), _fmt_ms(bars["last_ms"])] if whole and passthrough is None else
+                                 [_fmt_ms(report_start), _fmt_ms(last_entry_ms)],
                 "timezone_of_times": "UTC",
                 "harness_log": window_log,
             },

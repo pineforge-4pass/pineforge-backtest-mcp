@@ -10,8 +10,8 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { mkdtemp, mkdir, writeFile, rm, stat } from "node:fs/promises";
-import { lstatSync, realpathSync } from "node:fs";
+import { access, mkdtemp, mkdir, writeFile, rm, stat } from "node:fs/promises";
+import { constants, lstatSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, isAbsolute, dirname, relative, sep, basename } from "node:path";
 import { VERSION } from "./version.js";
@@ -35,6 +35,7 @@ import {
   factsOf,
   instrumentFromBinance,
   marketClock,
+  noTradesByStep,
   redactCredentials,
   removeSidecar,
   resolveInstrument,
@@ -52,6 +53,7 @@ import { parityToolResult, type ParityDeps, type ParityToolArgs } from "./parity
 import { PriceFileError, timesOf, writeWithMoments, type MarketClock } from "./price-file.js";
 import { isInFile, type LeftOut } from "./report-stream.js";
 import { toolMeta } from "./tool-meta.js";
+import { MOUNTED, closedFolder, mountOf } from "./workdir.js";
 
 // ─── Config ───────────────────────────────────────────────────────────────
 
@@ -106,51 +108,94 @@ interface BacktestGridArgs extends InstrumentArgs {
 // points at it via `report_path`. Tunable via PINEFORGE_MAX_INLINE_BYTES.
 const MAX_INLINE_BYTES = Number(process.env.PINEFORGE_MAX_INLINE_BYTES) || 200_000;
 
-// The working dir (/work) is a bind mount of a HOST directory the user passed
-// via `-v <hostdir>:/work`. A container path like /work/foo.json is NOT
-// openable on the host, so the path we hand back must be host-resolvable:
-//   - if PINEFORGE_HOST_WORKDIR is set (the host side of the mount), return an
-//     absolute HOST path the user can open directly;
-//   - otherwise return the path RELATIVE to the mount root, which the user
-//     resolves against their own <hostdir>. Either way the file physically
-//     lands in their mounted directory and survives `--rm`.
+// In a container the server can't open the user's own paths, and the user can't open the server's. The folder that the
+// user mounts at /work is the server's working folder there (src/workdir.ts), and PINEFORGE_HOST_WORKDIR is its name outside.
 const HOST_WORKDIR = process.env.PINEFORGE_HOST_WORKDIR;
 
 interface ReportLocation {
-  /** Host-openable path: absolute when PINEFORGE_HOST_WORKDIR is set, else relative to the mount. */
+  /** The file as the user opens it: its whole path, or from a container without PINEFORGE_HOST_WORKDIR its path within the mounted folder. */
   user_path: string;
-  /** The in-container path (under /work) — for reference/debugging. */
+  /** The file as this server opens it. */
   container_path: string;
-  /** Human note explaining where to find the file on the host. */
+  /** Where the file is, in words. */
   note: string;
 }
 
-async function writeReportFile(value: unknown, explicitPath: string | undefined, kind: string): Promise<ReportLocation> {
-  const location = reportLocation(explicitPath, kind);
-  await mkdir(dirname(location.container_path), { recursive: true });
-  await writeFile(location.container_path, JSON.stringify(value, null, 2), "utf8");
-  return location;
-}
-
-function reportLocation(explicitPath: string | undefined, kind: string): ReportLocation {
-  const name = explicitPath ?? `pineforge-${kind}-${Date.now()}.json`;
-  const containerPath = resolveScopedPath(name, "report");
-  const rel = relative(process.cwd(), containerPath) || name;
-  if (HOST_WORKDIR) {
+/** Writes a report that is too long for an answer, or says why it can't: the run is over, and its summary is worth more than its file. */
+async function writeReportFile(value: unknown, mode: EngineRunner["mode"], explicitPath: string | undefined, kind: string): Promise<ReportLocation | { failed: string }> {
+  const location = reportLocation(mode, explicitPath, kind);
+  try {
+    await mkdir(dirname(location.container_path), { recursive: true });
+    await writeFile(location.container_path, JSON.stringify(value, null, 2), "utf8");
+    return location;
+  } catch (e) {
+    const { code = "", message } = e as NodeJS.ErrnoException, refused = ["EACCES", "EPERM", "EROFS"].includes(code);
     return {
-      user_path: join(HOST_WORKDIR, rel),
-      container_path: containerPath,
-      note: "Report written to your host directory (PINEFORGE_HOST_WORKDIR); open report_path directly.",
+      failed: `The full report could not be written to ${location.container_path}: ${refused ? `this server may not write there (${code})` : message}. Name another file in \`report_path\`.` +
+        (!refused || mode === "docker" ? "" : mountOf(location.container_path) === undefined ? ` Or ${MOUNT_ONE}` :
+          " Where the server runs on Linux, start it with `--user \"$(id -u):$(id -g)\"`, so that it writes as you."),
     };
   }
-  return {
-    user_path: rel,
-    container_path: containerPath,
-    note:
-      `Report written inside the host directory you mounted at /work — open <your -v hostdir>/${rel}. ` +
-      `Pass -e PINEFORGE_HOST_WORKDIR=<hostdir> to get an absolute host path in report_path instead.`,
-  };
 }
+
+const MOUNT_ONE = "mount a folder of yours: `-v \"$PWD:/work\"` in the command that starts the server.";
+
+function reportLocation(mode: EngineRunner["mode"], explicitPath: string | undefined, kind: string): ReportLocation {
+  const path = resolveScopedPath(explicitPath ?? `pineforge-${kind}-${Date.now()}.json`, "report");
+  // With the engine in a container of its own, this server runs on the user's computer.
+  if (mode === "docker") return { user_path: path, container_path: path, note: `The full report is in ${path}.` };
+  const mount = mountOf(path), within = relative(mount ?? "/", path);
+  if (mount === undefined) return { user_path: path, container_path: path, note: `The full report is in ${path}, inside this server's container, and is lost when the server ends. To keep one, ${MOUNT_ONE}` };
+  if (HOST_WORKDIR && mount === MOUNTED) return { user_path: join(HOST_WORKDIR, within), container_path: path, note: `The full report is in ${join(HOST_WORKDIR, within)}.` };
+  return { user_path: within, container_path: path, note: `The full report is ${within} in the folder that you mounted at ${mount}.` };
+}
+
+/** Whether a file can be written there; a folder that is missing would be made in the nearest one above it that is there. */
+async function writable(path: string): Promise<boolean> {
+  if (await stat(path).then((found) => found.isDirectory(), () => false)) return false;
+  for (let folder = dirname(path); ; folder = dirname(folder)) {
+    try {
+      await access(folder, constants.W_OK | constants.X_OK);
+      return (await stat(folder)).isDirectory();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT" || folder === dirname(folder)) return false;
+    }
+  }
+}
+
+/** A script without the byte-order mark that some editors put in front of it ("UTF-8 with BOM"); behind one the converter finds no //@version=6. */
+const withoutMark = (script: string) => script.replace(/^\uFEFF/, "");
+
+const BEFORE_COSTS = "The profit is before commission: none was paid in this run. To count one, pass for example `\"overrides\": {\"commission_type\": \"percent\", " +
+  "\"commission_value\": 0.1}`, 0.1 percent of each order; `slippage` counts in price steps.";
+
+/** What a run has paid in commission; undefined for one without trades, or where its report doesn't say. */
+function commissionOf(report: unknown): number | undefined {
+  if (!isRecord(report) || !isRecord(report.summary) || !report.summary.total_trades) return undefined;
+  const paid = isRecord(report.metrics) && isRecord(report.metrics.all) ? report.metrics.all.commission_paid : undefined;
+  return typeof paid === "number" ? paid : undefined;
+}
+
+/** Which combinations of a sweep gave the very same result, by the settings that vary in it. `rows`: the best first; `result`: all the numbers of a row. */
+function sameResults<Row extends { inputs: Record<string, string>; overrides: Record<string, string>; summary?: Record<string, unknown> }>(rows: Row[], axes: string[], result: (row: Row) => string): string[] {
+  const groups = new Map<string, string[]>();
+  for (const row of rows) {
+    const { inputs, overrides, summary } = row;
+    if (!summary?.total_trades) continue;
+    const named = (settings: Record<string, string>) => Object.entries(settings).filter(([name]) => axes.includes(name)).map(([name, value]) => `${name} ${value}`).join(", ");
+    const key = result(row), name = [named(inputs), named(overrides)].filter(Boolean).join(" with ");
+    groups.set(key, [...(groups.get(key) ?? []), name]);
+  }
+  // A comma stands between the settings of a combination.
+  const many = (names: string[]) => (names.length > 10 ? [...names.slice(0, 10), `${names.length - 10} more`] : names).join("; ");
+  const same = [...groups.values()].filter((names) => names.length > 1), told = 5, more = same.length - told;
+  return [...same.slice(0, told).map((names) => `The same result for: ${many(names)}.${axes.length === 1 ? " Between these the setting changed nothing." : ""}`),
+    ...(more > 0 ? [`${more === 1 ? "One more group" : `${more} more groups`} of combinations gave the same result among themselves.`] : [])];
+}
+
+/** How many trades a run has, those that are still open at its end too. */
+const tradesOf = (report: { summary?: Record<string, unknown>; trades?: unknown }): number =>
+  Math.max(Number(report.summary?.total_trades ?? 0), Array.isArray(report.trades) ? report.trades.length : 0);
 
 const MAX_REPORT_WARNINGS = 20;
 const MAX_REPORT_WARNING_CHARS = 1000;
@@ -184,15 +229,15 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     const resolution = await resolveInstrument(args, csvPath, lookupBinanceSymbol, prices.snapshot);
     const instrument = resolution.instrument;
     const syminfoPath = await writeSyminfo(runner, tmp, instrument);
-    const cpp = await runner.transpile(args.source, args.image);
+    const cpp = await runner.transpile(withoutMark(args.source), args.image);
     const cppPath = await writeRunInput(runner, tmp, "strategy.cpp", cpp);
     // `instrument` is what this server handed over and where it is from, the text the same in one line; the report beside
     // them is the engine's own.
     const facts = { instrument, instrument_text: describeInstrument(instrument) };
     // The long lists of a very long run go straight into the report's file.
     let place: ReportLocation | undefined;
-    try { place = reportLocation(args.report_path, "backtest"); } catch { /* writeReportFile refuses it where a file is needed */ }
-    const reportFile = place && { path: place.container_path, curve: args.report_path !== undefined, head: facts };
+    try { place = reportLocation(runner.mode, args.report_path, "backtest"); } catch { /* writeReportFile refuses it where a file is needed */ }
+    const reportFile = place && await writable(place.container_path) ? { path: place.container_path, curve: args.report_path !== undefined, head: facts } : undefined;
     const report = await runner.backtest({
       cppPath,
       csvPath: prices.path,
@@ -211,11 +256,13 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     const warnings = [
       ...new Set([
         ...(longCurve && !reportFile?.curve ? [curveSentence(longCurve)] : []),
+        ...(isRecord(engineReport.summary) && tradesOf(engineReport) === 0 ? noTradesByStep(resolution) : []),
         ...resolution.warnings,
         ...prices.said,
         ...(syminfoPath ? appliedWarnings(instrument, report) : [NOT_APPLIED_WARNING]),
         ...notesOf(report),
         ...reportWarnings(fromEngine),
+        ...(commissionOf(report) === 0 ? [BEFORE_COSTS] : []),
       ]),
     ];
     const full = {
@@ -230,7 +277,8 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
     const fits = text.length <= MAX_INLINE_BYTES;
     if (fits && !inFile) return full;
 
-    const loc = inFile ? place! : await writeReportFile(full, args.report_path, "backtest");
+    const loc = inFile ? place! : await writeReportFile(full, runner.mode, args.report_path, "backtest");
+    if ("failed" in loc) warnings.unshift(loc.failed);
     const r = full as Record<string, unknown>;
     const trades = Array.isArray(r.trades) ? r.trades : undefined;
     const longLists = [longTrades && "trades", longCurve && reportFile?.curve && "equity curve"].filter(Boolean).join(" and ");
@@ -245,19 +293,22 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs): Promise<un
         elapsed_seconds: r.elapsed_seconds,
       }),
       total_trades: trades ? trades.length : longTrades?.count,
-      report_path: loc.user_path,
-      report_path_in_container: loc.container_path,
+      ...reportPlace(loc),
       truncated: true,
       note:
         (inFile ? `The ${longLists} of this long run went straight into the file, with the rest of the report`
           : `Full report (${text.length} bytes, including the trade list${longCurve ? "" : " and equity curve"}) exceeded the inline limit (${MAX_INLINE_BYTES} bytes)`) +
-        `; the summary above has the headline P&L metrics. ${loc.note}`,
+        `; the summary above has the headline P&L metrics.${"note" in loc ? ` ${loc.note}` : ""}`,
       _meta: r._meta,
     };
   } finally {
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
   }
 }
+
+/** The report's place in an answer; null where it could not be written. */
+const reportPlace = (loc: ReportLocation | { failed: string }) =>
+  "failed" in loc ? { report_path: null } : { report_path: loc.user_path, report_path_in_container: loc.container_path };
 
 async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Promise<unknown> {
   const csvPath = await resolveCsvPath(args.ohlcv_csv_path);
@@ -294,7 +345,9 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
     const engineWarnings = new Set<string>(syminfoPath ? [] : [NOT_APPLIED_WARNING]);
     const notes = new Set<string>(); // the engine's own, each once however many combinations it holds for
     let checkedQuantities = false; // one report is enough to see whether the engine floors to the lot size
-    const cpp = await runner.transpile(args.source, args.image);
+    const commissions = new Set<number | undefined>();
+    let traded = false;
+    const cpp = await runner.transpile(withoutMark(args.source), args.image);
     const cppPath = await writeRunInput(runner, tmp, "strategy.cpp", cpp);
 
     type Row = {
@@ -309,6 +362,7 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
       error?: string;
     };
 
+    const results = new Map<Row, string>(); // all the numbers of each, more than its row shows
     const rows = await pMap<typeof combos[number], Row>(
       combos, concurrency,
       async (combo) => {
@@ -319,14 +373,16 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
             inputs: combo.inputs, overrides: combo.overrides,
             runtime: args.runtime,
             syminfoPath,
-          }) as { summary?: Record<string, unknown>; applied_inputs?: unknown;
+          }) as { summary?: Record<string, unknown>; metrics?: unknown; applied_inputs?: unknown;
                   applied_overrides?: unknown; elapsed_seconds?: number; trades?: unknown[] };
           if (syminfoPath) {
             for (const w of appliedWarnings(instrument, report, !checkedQuantities)) engineWarnings.add(w);
             checkedQuantities = true;
           }
           for (const note of notesOf(report)) if (notes.size < MAX_REPORT_WARNINGS) notes.add(note);
-          return {
+          if (report.summary?.total_trades) commissions.add(commissionOf(report));
+          traded ||= tradesOf(report) > 0;
+          const row: Row = {
             ok: true,
             inputs: combo.inputs,
             overrides: combo.overrides,
@@ -336,6 +392,8 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
             elapsed_seconds: report.elapsed_seconds,
             ...(includeTrades ? { trades: report.trades } : {}),
           };
+          results.set(row, JSON.stringify([report.summary, report.metrics]));
+          return row;
         } catch (e) {
           // No other combination can read the price file either.
           if (e instanceof BacktestFailed && e.code?.startsWith("chart_bars_")) throw e;
@@ -351,14 +409,17 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
 
     const succeeded = rows.filter(r => r.ok);
     const failed = rows.filter(r => !r.ok);
-    const warnings = [...resolution.warnings, ...prices.said, ...engineWarnings, ...notes];
-
+    const axes = [args.inputs, args.overrides].flatMap((grid) => Object.entries(grid ?? {}).filter(([, values]) => values.length > 1).map(([name]) => name));
     const sortValue = (r: Row): number => {
       if (!r.ok || !r.summary) return -Infinity;
       const v = r.summary[sortBy];
       return typeof v === "number" ? v : -Infinity;
     };
     succeeded.sort((a, b) => sortValue(b) - sortValue(a));
+    const warnings = [
+      ...(succeeded.length > 0 && !traded ? noTradesByStep(resolution) : []),
+      ...resolution.warnings, ...prices.said, ...engineWarnings, ...notes, ...(commissions.size === 1 && commissions.has(0) ? [BEFORE_COSTS] : []), ...sameResults(succeeded, axes, (row) => results.get(row)!),
+    ];
 
     const full = {
       ...(warnings.length ? { warnings } : {}),
@@ -377,7 +438,8 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
     const text = JSON.stringify(full, null, 2);
     if (text.length <= MAX_INLINE_BYTES) return full;
 
-    const loc = await writeReportFile(full, args.report_path, "grid");
+    const loc = await writeReportFile(full, runner.mode, args.report_path, "grid");
+    if ("failed" in loc) warnings.unshift(loc.failed);
     const TOP = 10;
     return {
       ...(warnings.length ? { warnings } : {}),
@@ -391,11 +453,10 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs): Pr
       best: full.best,
       top_results: succeeded.slice(0, TOP),
       results_truncated: succeeded.length > TOP || failed.length > 0,
-      report_path: loc.user_path,
-      report_path_in_container: loc.container_path,
+      ...reportPlace(loc),
       note:
         `Full sweep (${text.length} bytes across ${combos.length} combinations) exceeded the inline limit ` +
-        `(${MAX_INLINE_BYTES} bytes). Inlined the top ${TOP} by ${sortBy}. ${loc.note}`,
+        `(${MAX_INLINE_BYTES} bytes). Inlined the top ${TOP} by ${sortBy}.${"note" in loc ? ` ${loc.note}` : ""}`,
     };
   } finally {
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
@@ -513,7 +574,7 @@ function resolveScopedPath(p: string, label: string): string {
 async function resolveCsvPath(p: string): Promise<string> {
   const abs = resolveScopedPath(p, "OHLCV");
   const st = await stat(abs).catch(() => null);
-  if (!st || !st.isFile()) throw new Error(`OHLCV file not found: ${abs}`);
+  if (!st || !st.isFile()) throw new Error(`OHLCV file not found: ${abs}${closedFolder()}`);
   return abs;
 }
 
@@ -1189,7 +1250,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
     async ({ source, image }) => ({
       content: [{
         type: "text" as const,
-        text: await runner.transpile(source, image),
+        text: await runner.transpile(withoutMark(source), image),
       }],
     }),
   );
@@ -1257,7 +1318,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
           "inline. Large backtests (long trade lists + equity curves) are " +
           "offloaded to this file and the tool returns a compact summary + " +
           "report_path instead; read the file for the complete trades/equity. " +
-          "Defaults to pineforge-backtest-<timestamp>.json in the working dir. " +
+          "Default: pineforge-backtest-<timestamp>.json in the server's working folder (in Docker the one mounted at /work). " +
           "Name a file if you want the equity curve of a run over half a million bars or more: " +
           "so long a curve is written into a file that you name, and nowhere else."
         ),
@@ -1338,6 +1399,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
   const parityWhere = runner.mode === "docker"
     ? "The run and the grading use the pineforge-release Docker image (no network inside the container)."
     : "The run and the grading happen in this image.";
+  const BY_THE_CHART = "by the chart's clock (`chart_timezone`) unless it has an offset";
 
   server.registerTool(
     "check_tradingview_parity",
@@ -1349,7 +1411,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "as base64. PineForge runs the script on the same market and window and grades the two trade lists " +
         "with the grader behind its recorded parity figures (scripts/verify_corpus.py of pineforge-engine, taken " +
         "with the release this server is built on; the result names its version and digest). " +
-        "Returns the tier (excellent, strong, moderate, weak, minimal), each check " +
+        "Returns the tier (excellent, strong, moderate, weak, minimal) with the trades that it covers, each check " +
         "with its value and thresholds, matched and unmatched trade counts, the first mismatches side by side " +
         "with hints, and a timezone check. Bars: pass ohlcv_csv or ohlcv_csv_path for any market; without " +
         "them, BINANCE:<SYMBOL> (spot) and BINANCE:<SYMBOL>.P (USDT-M perpetual) bars are fetched from " +
@@ -1384,11 +1446,15 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
           "unless the XLSX states it."
         ),
         range_start: z.string().optional().describe(
-          "ISO 8601 date or datetime of the first bar TradingView computed (UTC unless it has an " +
-          "offset). Required unless the XLSX states it."
+          `ISO 8601 date or datetime of the first bar TradingView computed, ${BY_THE_CHART}. Required unless the XLSX states it.`
         ),
         range_end: z.string().optional().describe(
-          "ISO 8601 end of TradingView's range. Default: the export's last row (the result says so)."
+          `The last bar of TradingView's backtest, ISO 8601, ${BY_THE_CHART}; a day alone is the whole of that day (today: until now). Pass it whenever it is known: only then is every trade of the range compared. ` +
+          "Default: the last row of the list, and the result says how many trades the script makes after its last entry, compared with nothing."
+        ),
+        compare_from: z.string().optional().describe(
+          `Only for a list that has lost its older trades, for TradingView's chart page keeps the newest 9,000: the list's first entry, ISO 8601, ${BY_THE_CHART}. ` +
+          "With range_end every trade from there on is compared; the run still begins at range_start. Where a list may have been cut, the result says so and names the value."
         ),
         chart_timezone: z.string().optional().describe(
           "IANA timezone TradingView printed the trade times in (its chart timezone), e.g. " +
@@ -1431,7 +1497,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         ),
       },
     },
-    async (args) => parityToolResult(runner, args as ParityToolArgs, parityDeps),
+    async (args) => parityToolResult(runner, { ...(args as ParityToolArgs), pine: withoutMark(args.pine) }, parityDeps),
   );
 
   server.registerTool(

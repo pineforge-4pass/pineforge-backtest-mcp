@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { FIRST_MS, MADE_PINE, listOfTrades, madeBars, type ReportTrade } from "../fixtures/made.js";
+import { FIRST_MS, LAST_MS, MADE_PINE, listOfTrades, madeBars, type ReportTrade } from "../fixtures/made.js";
 import { buildXlsx, tradesSheetFromCsv, zip } from "../fixtures/parity/xlsx.js";
 import { parseCsv, toCsv } from "../../src/parity/csv.js";
 import { binanceStub, type BinanceStub } from "./binance-stub.js";
@@ -106,6 +106,185 @@ test("a dropped trade shows as unmatched", async () => {
   const entered = new Date(trades[1]!.entry_time).toISOString().slice(0, 16).replace("T", " ");
   const mm = out.data?.mismatches as Array<Record<string, any>>;
   assert.ok(mm.some((m) => m.kind === "unmatched_pineforge" && String(m.pineforge?.entry_time).startsWith(entered)), JSON.stringify(mm));
+  const whole = await callParity(client, { ...args(listOfTrades(trades.filter((_, i) => i !== 1))), ...WHOLE }); // it begins with trade 1, so nothing says that it was cut
+  assert.deepEqual([scope(whole).counts.slice(1), scope(whole).warned], [[trades.length - 1, 1], []], whole.formatted);
+});
+
+test("a long list whose last trade is another one than ours isn't excellent, with the range's end and without it", async () => {
+  const inputs = { "Fast Length": 2, "Slow Length": 3 }; // they cross often: of a hundred trades and more a single one is less than a percent
+  const run = await client.callTool({ name: "backtest_pine", arguments: { source: MADE_PINE, ohlcv_csv_path: map(join(dir, "made-4h.csv")), inputs, syminfo: { ...LOT, type: "crypto", mintick: 0.01 } } }, undefined, { timeout: 600_000 });
+  const many = (JSON.parse((run.content as Array<{ text?: string }>)[0]!.text!) as { trades: ReportTrade[] }).trades, last = many.at(-1)!;
+  assert.ok(many.length > 100, `${many.length} trades are too few for this case`);
+  const other = [...many.slice(0, -1), { ...last, entry_time: last.entry_time - 4 * 3_600_000, entry_price: last.entry_price * 1.02 }];
+  for (const more of [{}, WHOLE]) {
+    const out = await callParity(client, { ...args(listOfTrades(other)), inputs, ...more });
+    report(`the last of ${many.length} trades a bar earlier${"range_end" in more ? ", the whole range" : ""}`, out);
+    assert.deepEqual([out.data?.matched, out.data?.unmatched_tradingview], [many.length - 1, 1], out.formatted);
+    assert.notEqual(out.data?.tier, "excellent", out.formatted);
+  }
+  const whole = await callParity(client, { ...args(listOfTrades(many)), inputs });
+  assert.deepEqual([whole.data?.tier, whole.data?.matched], ["excellent", many.length], whole.formatted);
+});
+
+const time = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+const WHOLE = { range_end: new Date(LAST_MS).toISOString() };
+/** The grade's own words on how far it goes, and the warnings that go with them. */
+const scope = ({ data }: CallOutcome) => ({ said: String(data?.tier_meaning).replace(/^.*? (?=Compared: )/, ""), counts: [data?.tier, data?.matched, data?.unmatched_pineforge],
+  warned: (data?.warnings as string[]).filter((w) => /^(Your list|The strategy makes|What the strategy does|PineForge's run)/.test(w)) });
+
+test("a list that ends early: the grade says how far it goes, and with the range's end every trade after it counts", async () => {
+  const short = args(listOfTrades(trades.slice(0, 3))), rest = trades.length - 3;
+  const alone = await callParity(client, short), { said, counts, warned } = scope(alone);
+  report("the first three trades", alone);
+  assert.deepEqual(counts, ["excellent", 3, 0], alone.formatted);
+  assert.equal(said, `Compared: the 3 trades of your list, from ${time(trades[0]!.entry_time)} to ${time(trades[2]!.exit_time)}. Not compared: the ${rest} that the strategy makes after them.`);
+  assert.ok(alone.text.split("\n")[0]!.endsWith(said), alone.text.slice(0, 400));
+  assert.deepEqual(warned, [`The strategy makes ${rest} more trades after the last entry in your list (${time(trades[2]!.entry_time)}), and they were compared with nothing. ` +
+    "Pass the last bar of your test on TradingView as `range_end`: then every trade up to there counts."]);
+
+  const whole = await callParity(client, { ...short, ...WHOLE }), all = scope(whole);
+  report("the first three trades of the whole range", whole);
+  assert.notEqual(all.counts[0], "excellent", whole.formatted);
+  assert.deepEqual(all.counts.slice(1), [3, rest]);
+  assert.equal(all.said, `Compared: every trade from ${time(FIRST_MS)} to ${time(LAST_MS)}; your list has 3.`);
+  assert.match(all.warned.join(), / If your test on TradingView ended before the range end, pass its last bar as `range_end`\.$/);
+});
+
+test("a list that begins late: the same at its front; where TradingView may have cut it, a note has the value that settles it", async () => {
+  const late = listOfTrades(trades.slice(3)), numbered = listOfTrades(trades).split("\n").filter((row) => !/^[123],/.test(row)).join("\n");
+  const [out, whole, cut] = [await callParity(client, args(late)), await callParity(client, { ...args(late), ...WHOLE }), await callParity(client, { ...args(numbered), ...WHOLE })];
+  report("without its first three", out); report("without its first three, the whole range", whole); report("the same, counted from 4", cut);
+  const listed = `Compared: the ${trades.length - 3} trades of your list, from ${time(trades[3]!.entry_time)} to ${time(trades.at(-1)!.exit_time)}. Not compared: the 3 that the strategy makes before them.`;
+  assert.deepEqual([scope(out).counts, scope(out).said], [["excellent", trades.length - 3, 0], listed], out.formatted);
+  assert.match(scope(out).warned.join(), /^PineForge's run entered at .* Set the range start to its first bar/);
+  assert.deepEqual(scope(whole).counts.slice(1), [trades.length - 3, 3], whole.formatted);
+  assert.notEqual(whole.data?.tier, "excellent");
+  assert.match(scope(whole).warned.join(), /^PineForge's run entered at .* Set the range start to its first bar/);
+  // That it was cut is a guess: the same grade, with another word on the cause.
+  assert.deepEqual([scope(cut).counts, scope(cut).said], [scope(whole).counts, scope(whole).said], cut.formatted);
+  const first = new Date(trades[3]!.entry_time).toISOString().replace(".000Z", "Z");
+  assert.deepEqual(scope(cut).warned, [`Your list begins with trade 4, so its older trades may be missing. The 3 trades that the strategy makes before the first entry in your list (${time(trades[3]!.entry_time)}) ` +
+    `count as trades that only PineForge has. If the list was cut, compare from that entry on: \`"compare_from": "${first}"\`.`]);
+  // And as the note says it: the run keeps its earlier trades, and with them the money that sizes the later ones.
+  const settled = await callParity(client, { ...args(numbered), ...WHOLE, compare_from: first });
+  report("the same, compared from its first entry on", settled);
+  assert.deepEqual(scope(settled), { counts: ["excellent", trades.length - 3, 0], warned: [],
+    said: `Compared: every trade from ${time(trades[3]!.entry_time)} to ${time(LAST_MS)}; your list has ${trades.length - 3}. Not compared: the 3 that the strategy makes before that.` }, settled.formatted);
+  // From a later entry on, the ones before it are left out on both sides.
+  const later = await callParity(client, { ...args(numbered), ...WHOLE, compare_from: new Date(trades[5]!.entry_time).toISOString() });
+  report("the same, compared from its third entry on", later);
+  assert.deepEqual(scope(later), { counts: ["excellent", trades.length - 5, 0], warned: [],
+    said: `Compared: every trade from ${time(trades[5]!.entry_time)} to ${time(LAST_MS)}; your list has ${trades.length - 5}. Not compared: the 5 that the strategy makes before that and the first 2 of your list.` }, later.formatted);
+});
+
+test("the whole list is excellent, whatever is said of the range's end, and nobody is warned", async () => {
+  const until = `these bars, which end on ${time(LAST_MS)}.`, last = trades.at(-1)!.exit_time;
+  for (const [name, more, said, warned] of [
+    ["no range end", {}, `Compared: the ${trades.length} trades of your list, from ${time(trades[0]!.entry_time)} to ${time(last)}. The strategy makes no other trade on ${until}`, []],
+    ["the last bar", WHOLE, `Compared: every trade from ${time(FIRST_MS)} to ${time(LAST_MS)}; your list has ${trades.length}.`, []],
+    ["a range end inside the list", { range_end: new Date(trades[4]!.entry_time).toISOString() }, `Compared: every trade from ${time(FIRST_MS)} to ${time(last)}; your list has ${trades.length}.`,
+      [`Your list goes on after the range end that you gave (${time(trades[4]!.entry_time)}), until ${time(last)}; so the comparison does, too.`]],
+  ] as Array<[string, object, string, string[]]>) {
+    const out = await callParity(client, { ...args(), ...more });
+    report(`the whole list, ${name}`, out);
+    assert.deepEqual(scope(out), { said, warned, counts: ["excellent", trades.length, 0] }, out.formatted);
+  }
+});
+
+/** The made list up to its fourth trade, and prices that end two bars into that one. */
+function endsInTheFourth() {
+  const four = trades.slice(0, 4), last = four[3]!, bar = 4 * 3_600_000, end = last.entry_time + 2 * bar, path = join(dir, "short.csv"), [head, ...rows] = BARS.trim().split("\n");
+  assert.ok(last.exit_time > end + bar, "the fourth trade is too short for this case");
+  writeFileSync(path, [head, ...rows.filter((row) => Number(row.split(",")[0]) <= end)].join("\n") + "\n");
+  return { four, last, bar, end, ohlcv_csv_path: map(path) };
+}
+
+test("prices that end inside the list's last trade: it has its partner, nobody says that it can't match, and the pair says why its exit is another one", async () => {
+  const { four, ohlcv_csv_path } = endsInTheFourth(), cut = await callParity(client, { ...args(listOfTrades(four)), ohlcv_csv_path });
+  report("prices that end inside the last trade", cut);
+  assert.deepEqual([cut.data?.matched, cut.data?.unmatched_tradingview, (cut.data?.warnings as string[]).filter((w) => /can't match/.test(w)), (cut.data?.mismatches as any[]).map((m) => [m.kind, m.tradingview.trade, m.hint])],
+    [4, 0, [], [["deviating_pair", 4, "TradingView's exit is after PineForge's last bar. Give prices up to there."]]], cut.formatted);
+});
+
+test("a trade that is still open a bar after the prices end: its second row is no exit, so it matches and nobody says that it can't", async () => {
+  const { four, last, bar, end, ohlcv_csv_path } = endsInTheFourth();
+  const list = listOfTrades([...four.slice(0, 3), { ...last, exit_time: end + bar }]).replace(/^(4,Exit long,[^,]*),[^,]*/m, "$1,Open");
+  assert.match(list, /^4,Exit long,[^,]*,Open,/m);
+  const open = await callParity(client, { ...args(list), ohlcv_csv_path });
+  report("the last trade still open", open);
+  assert.deepEqual([open.data?.tier, open.data?.matched, open.data?.mismatches, (open.data?.warnings as string[]).filter((w) => /can't match/.test(w))], ["excellent", 4, [], []], open.formatted);
+});
+
+test("times typed as the chart shows them count by its clock: a list in New York's time without its last two trades isn't excellent, and the answer says how it read each time", async () => {
+  const quarter = 900_000, behind = 5 * 3_600_000, first = Date.UTC(2025, 0, 6, 5), last = first + 199 * quarter, path = join(dir, "quarters.csv"), syminfo = { type: "crypto", qty_step: 1, mintick: 0.01 };
+  const price = (i: number) => Math.round((100 + 10 * Math.sin(i / 7) + (i % 5) * 0.13) * 100) / 100, clock = (ms: number) => time(ms - behind);
+  writeFileSync(path, ["timestamp,open,high,low,close,volume", ...Array.from({ length: 200 }, (_, i) =>
+    [first + i * quarter, price(i), Math.max(price(i), price(i + 1)) + 0.5, Math.min(price(i), price(i + 1)) - 0.5, price(i + 1), 100].join(","))].join("\n") + "\n");
+  const pine = `//@version=6
+strategy("Every fourth", initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1)
+if bar_index % 4 == 0
+    strategy.entry("L", strategy.long)
+if bar_index % 4 == 2
+    strategy.close("L")
+`;
+  const run = await client.callTool({ name: "backtest_pine", arguments: { source: pine, ohlcv_csv_path: map(path), syminfo } }, undefined, { timeout: 600_000 });
+  const made = (JSON.parse((run.content as Array<{ text?: string }>)[0]!.text!) as { trades: ReportTrade[] }).trades;
+  assert.equal(made.length, 50);
+  /** Some of them with their times in New York, as a list that TradingView has cut in front of `before` of them. */
+  const list = (some: ReportTrade[], before = 0) => listOfTrades(some.map((t) => ({ ...t, entry_time: t.entry_time - behind, exit_time: t.exit_time - behind })))
+    .split("\n").map((row, i) => (i === 0 ? row : row.replace(/^\d+/, (n) => String(Number(n) + before)))).join("\n");
+  const ask = { pine, timeframe: "15", chart_timezone: "America/New_York", syminfo, range_start: clock(first), ohlcv_csv_path: map(path) };
+  const short = { ...ask, tradingview_trades: list(made.slice(0, -2)) };
+  const outs = [await callParity(client, { ...short, range_end: new Date(last).toISOString() }), await callParity(client, { ...short, range_end: clock(last) })];
+  report("without its last two trades, the range end with its offset", outs[0]!); report("the same, the range end as the chart shows it", outs[1]!);
+  assert.deepEqual(outs.map((out) => scope(out).counts), [["strong", 48, 2], ["strong", 48, 2]], outs[1]!.formatted);
+  const newest = await callParity(client, { ...ask, tradingview_trades: list(made.slice(25), 25), range_end: clock(last), compare_from: clock(made[25]!.entry_time) });
+  report("the newest 25 trades, compared from the first entry as the list writes it", newest);
+  assert.deepEqual([scope(newest).counts, scope(newest).warned], [["excellent", 25, 0], []], newest.formatted);
+  for (const out of outs) {
+    assert.deepEqual(out.data?.times_read, { range_start: "2025-01-06T00:00:00-05:00 (America/New_York)", range_end: "2025-01-08T01:45:00-05:00 (America/New_York)" });
+    assert.ok(out.formatted.includes("range_end read as 2025-01-08T01:45:00-05:00 (America/New_York)"), out.formatted);
+  }
+});
+
+test("a day typed alone as the end is the whole of that day by the chart's clock: its last trade counts, the first of the day behind it doesn't, also on a day on which the clocks change", async () => {
+  const quarter = 900_000, syminfo = { type: "crypto", qty_step: 1, mintick: 0.01 }, pine = `//@version=6
+strategy("Every fourth", initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1)
+if bar_index % 4 == 0
+    strategy.entry("L", strategy.long)
+if bar_index % 4 == 2
+    strategy.close("L")
+`;
+  const price = (i: number) => Math.round((100 + 10 * Math.sin(i / 7) + (i % 5) * 0.13) * 100) / 100;
+  // The first moment of the day before, that of the named day, that of the day behind it. New York's has 23 hours.
+  for (const [zone, before, day, starts] of [
+    ["Asia/Taipei", "2025-01-30", "2025-01-31", [Date.UTC(2025, 0, 29, 16), Date.UTC(2025, 0, 30, 16), Date.UTC(2025, 0, 31, 16)]],
+    ["America/New_York", "2025-03-08", "2025-03-09", [Date.UTC(2025, 2, 8, 5), Date.UTC(2025, 2, 9, 5), Date.UTC(2025, 2, 10, 4)]],
+  ] as const) {
+    const [first, begins, ends] = starts, count = (ends - first) / quarter + 96, path = join(dir, `days-${day}.csv`);
+    writeFileSync(path, ["timestamp,open,high,low,close,volume", ...Array.from({ length: count }, (_, i) =>
+      [first + i * quarter, price(i), Math.max(price(i), price(i + 1)) + 0.5, Math.min(price(i), price(i + 1)) - 0.5, price(i + 1), 100].join(","))].join("\n") + "\n");
+    const run = await client.callTool({ name: "backtest_pine", arguments: { source: pine, ohlcv_csv_path: map(path), syminfo } }, undefined, { timeout: 600_000 });
+    const made = (JSON.parse((run.content as Array<{ text?: string }>)[0]!.text!) as { trades: ReportTrade[] }).trades;
+    const clock = new Intl.DateTimeFormat("sv-SE", { timeZone: zone, dateStyle: "short", timeStyle: "medium" });
+    const shown = (ms: number) => Date.parse(`${clock.format(ms).replace(" ", "T")}Z`);
+    const list = (some: ReportTrade[]) => listOfTrades(some.map((t) => ({ ...t, entry_time: shown(t.entry_time), exit_time: shown(t.exit_time) })));
+    const upTo = (ms: number) => made.filter((t) => t.entry_time < ms), whole = upTo(ends), counted = whole.length;
+    assert.ok(made.length > counted && upTo(begins).length < counted - 20, `${made.length} trades, ${counted} up to the end of ${day}`);
+    const ask = async (what: string, some: ReportTrade[], range_end: string) => {
+      const out = await callParity(client, { pine, timeframe: "15", chart_timezone: zone, syminfo, range_start: before, range_end, ohlcv_csv_path: map(path), tradingview_trades: list(some) });
+      report(`${zone}, ${what}`, out);
+      return out;
+    };
+    const right = await ask(`${day} alone, the list goes to its end, the prices go on`, whole, day);
+    assert.deepEqual(scope(right).counts, ["excellent", counted, 0], right.formatted);
+    assert.ok(right.formatted.includes(`range_end ${day} = the end of that day in ${zone}`), right.formatted);
+    const lacks = await ask(`${day} alone, the list lacks the day's last trade`, whole.slice(0, -1), day);
+    assert.notEqual(lacks.data?.tier, "excellent", lacks.formatted);
+    assert.deepEqual(scope(lacks).counts.slice(1), [counted - 1, 1], lacks.formatted);
+    const midnight = await ask(`${day}T00:00, the list ends with the day before`, upTo(begins), `${day}T00:00`);
+    assert.deepEqual(scope(midnight).counts, ["excellent", upTo(begins).length, 0], midnight.formatted);
+  }
 });
 
 /** The list has its times in UTC; read in another zone, each lies off by as many hours. */
@@ -229,6 +408,12 @@ test("without bars, BINANCE:BTCUSDT is fetched from Binance's public API, and gr
   assert.match(String(out.data?.bars_source), /^Binance spot BTCUSDT 4h klines/, out.text.slice(0, 300));
   assert.ok(binance.hits.includes("/api/v3/klines"));
   assert.deepEqual([out.data?.tier, out.data?.matched], ["excellent", trades.length]);
+  // Fetched as far as the list goes, the bars can't show what the strategy does after it.
+  const short = await callParity(client, { ...args(listOfTrades(trades.slice(0, 3))), ohlcv_csv_path: undefined }), { counts, said, warned } = scope(short);
+  report("bars fetched for the first three trades", short);
+  assert.deepEqual([counts, (short.data?.compared as Record<string, unknown>).trades_after], [["excellent", 3, 0], null], short.formatted);
+  assert.match(said, / Not compared: what the strategy does after them, for the prices that were fetched end there\.$/);
+  assert.match(warned.join(), /^What the strategy does after the last entry in your list .* Pass the last bar of your test on TradingView as `range_end`/);
 });
 
 test("no trade lines up: minimal, with the trade counts the grader measured", async () => {

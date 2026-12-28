@@ -33,7 +33,12 @@ non-zero only when the driver itself fails.
    timezone, and deletes the folder.
 
 Request fields: `pine`, `tradingview_trades_csv`, `chart_timezone`,
-`timeframe`, `range_start_ms`, `range_end_ms` (null: the tape's last row),
+`timeframe`, `range_start_ms`, `range_end_ms` (null: the tape's last row, and
+only the trades between the tape's first and last entry are graded),
+`compare_from_ms` (null: from the range start; trades of either side that
+entered earlier are left out of the comparison, not of the run),
+`bars_end_with_list` (true: the bars were fetched for this check and end with
+the tape, so what the strategy does after it is unknown),
 `inputs`, `strategy_overrides`, `runtime` (`input_tf`, `script_tf`,
 `bar_magnifier`, `magnifier_samples`, `magnifier_dist`), `ohlcv_csv_path`
 (`timestamp,open,high,low,close,volume`, epoch ms), `magnifier_ohlcv_csv_path`,

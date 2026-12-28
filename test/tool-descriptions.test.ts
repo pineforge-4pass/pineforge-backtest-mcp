@@ -76,6 +76,23 @@ test("fetch_binance_ohlcv says what it records, that no run uses it by itself, a
   assert.match(text, /which use nothing that you don't state\. The lot size is not in it: add it as `qty_step`\./);
 });
 
+test("each time that the parity check takes says by whose clock it counts, in the tool's own words and in the README, and the README names the change", async () => {
+  const BY_THE_CHART = "by the chart's clock (`chart_timezone`) unless it has an offset";
+  const { properties } = (await tools()).find((t) => t.name === "check_tradingview_parity")!.inputSchema as any;
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  for (const name of ["range_start", "range_end", "compare_from"]) {
+    assert.ok(properties[name].description.includes(BY_THE_CHART), `${name}: ${properties[name].description}`);
+    const row = readme.split("\n").find((line) => line.startsWith(`| \`${name}\` |`))!;
+    assert.ok(row.includes(BY_THE_CHART), row);
+  }
+  const DAY = "a day alone is the whole of that day (today: until now)";
+  assert.ok(properties.range_end.description.includes(DAY), properties.range_end.description);
+  assert.ok(readme.split("\n").find((line) => line.startsWith("| `range_end` |"))!.includes(DAY));
+  const plain = readme.replace(/\s+/g, " ");
+  assert.match(plain, /Up to 0\.9\.55 `range_start` and `range_end` without an offset were UTC\. Times without an offset are the chart's now, [^.]*\. A day alone as `range_end` was its beginning/);
+  assert.match(plain, /it is the whole of that day now, and today is taken until now\. To keep the old reading, name the time and write `Z` behind it \(`2025-04-01T00:00:00Z`\), or write `2025-04-01Z`/);
+});
+
 test("the README says the same sentences", () => {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8").replace(/\s+/g, " ");
   for (const sentence of [TOLD, LOT, HOURS, ASKS]) assert.ok(readme.includes(sentence), `the README does not carry: ${sentence}`);

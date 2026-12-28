@@ -37,9 +37,10 @@ COPY --from=mcp /app/node_modules ./node_modules
 COPY --from=mcp /app/package.json ./
 COPY --from=mcp /app/release-lock.json ./
 RUN node --input-type=module -e 'import fs from "node:fs"; const l=JSON.parse(fs.readFileSync("release-lock.json")); if (process.argv[1] !== `${l.image.repository}@${l.image.digest}` || process.argv[2] !== l.release_version) throw Error("build arguments contradict release lock")' "${PINEFORGE_RELEASE_IMAGE}" "${PINEFORGE_RELEASE_VERSION}"
-# Reports default to cwd (= /app) when no host workdir is mounted; engine temp
+# The server works in the folder that the user mounts at /work (src/workdir.ts).
+# Without one its reports go to cwd (= /app), and with the container; engine temp
 # work already goes to world-writable /tmp. Give the non-root runtime user
-# ownership of /app so report offload works out of the box.
+# ownership of /app so that a report without a mounted folder is written at all.
 RUN chown -R 10001 /app
 # The check_tradingview_parity grading core (driver + the vendored engine
 # harness and grader), copied after the chown so it stays root-owned and
@@ -62,9 +63,8 @@ LABEL org.opencontainers.image.title="pineforge-backtest-mcp" \
       org.opencontainers.image.revision="${PINEFORGE_SOURCE_SHA}" \
       io.pineforge.release.image="${PINEFORGE_RELEASE_IMAGE}"
 # Drop privileges: run the MCP server as the engine base's non-root user (uid
-# 10001). To write into a HOST bind-mount, mount it (-v <hostdir>:/work), give
-# the tools absolute /work/... paths, and pass --user $(id -u):$(id -g) so the
-# files carry your ownership. Do not add -w /work: the ENTRYPOINT below is
-# relative to WORKDIR (/app), so the server would not start.
+# 10001). To write into a HOST bind-mount, mount it (-v <hostdir>:/work) and pass
+# --user $(id -u):$(id -g), so that the files carry your ownership. File names
+# count from /work then.
 USER 10001
-ENTRYPOINT ["node", "dist/index.local.js"]
+ENTRYPOINT ["node", "/app/dist/index.local.js"]

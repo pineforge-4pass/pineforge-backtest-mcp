@@ -453,3 +453,27 @@ test("the cut-off lies between 1.11.0-rc.1 and 1.11.0: the prerelease needs the 
   assert.deepEqual([stableReady.release_version, stableReady.prerelease], ["1.11.0", false]);
   refusesWith(() => validateReady(withoutParity(stable())), "engine: unexpected/missing fields");
 });
+
+test("a registry that fails for a moment is asked again, twice; every other answer is taken as it is", async () => {
+  const { answerOf } = await import("../scripts/release-contract.mjs");
+  const answer = async (...turns: Array<number | "broken" | "half">) => {
+    let asked = 0;
+    const ask = async () => {
+      const turn = turns[asked++]!;
+      if (turn === "broken") throw new TypeError("fetch failed");
+      return { ok: turn === 200 || turn === "half", status: turn === "half" ? 200 : turn, arrayBuffer: async () => {
+        if (turn === "half") throw new TypeError("terminated");
+        return new TextEncoder().encode(String(turn)).buffer;
+      } };
+    };
+    const said = await answerOf("https://registry.invalid/x", {}, { ask, pause: 0 }).then(({ status, body }) => `${status} ${body}`, (e: Error) => e.message);
+    return [said, asked];
+  };
+  assert.deepEqual(await answer(200), ["200 200", 1]);
+  assert.deepEqual(await answer(503, 200), ["200 200", 2]);
+  assert.deepEqual(await answer("broken", 502, 200), ["200 200", 3]);
+  assert.deepEqual(await answer("half", 200), ["200 200", 2]);
+  assert.deepEqual(await answer(503, 503, 503, 200), ["503 503", 3]);
+  assert.deepEqual(await answer("broken", "broken", "broken", 200), ["fetch failed", 3]);
+  assert.deepEqual(await answer(404, 200), ["404 404", 1]);
+});
