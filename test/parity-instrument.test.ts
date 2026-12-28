@@ -187,7 +187,7 @@ test("a list without sizes shows no lot size: the run goes ahead, the core is to
   // nothing known of the market and nothing to see but the price step
   const other = await parityToolResult(runner, { ...bare, symbol: "BYBIT:BTCUSDT", ohlcv_csv_path: barsFile() }, depsWith());
   assert.deepEqual(sent(), { schema: INSTRUMENT_SCHEMA, resolved: false, reason: NO_LOT });
-  assert.deepEqual(other.structuredContent.warnings, [gridWarning("BYBIT:BTCUSDT", NO_LOT), NO_HOURS_WARNING, NO_SIZES_WARNING]);
+  assert.deepEqual(other.structuredContent.warnings, [NO_HOURS_WARNING, gridWarning("BYBIT:BTCUSDT", NO_LOT), NO_SIZES_WARNING]);
   // the caller's own lot size is all it takes
   const given = await parityToolResult(runner, { ...bare, symbol: "BINANCE:BTCUSDT", ohlcv_csv_path: barsFile(), syminfo: { ...LOT, ...listed(0.01) } }, depsWith());
   assert.deepEqual(given.structuredContent.warnings, [NO_SIZES_WARNING]);
@@ -292,10 +292,10 @@ test("without a ticker, the sidecar next to your own bars file is told, not used
   // bars without one, and no sizes in the list: unresolved, and the warning names the file
   const none = await parityToolResult(runner, { ...base, tradingview_trades: NO_SIZES, ohlcv_csv_path: barsFile() }, depsWith());
   assert.equal(sent().resolved, false);
-  assert.match((none.structuredContent.warnings as string[])[0]!, /^instrument grid unavailable for bars-\d+\.csv \(TradingView's lot size/);
+  assert.match((none.structuredContent.warnings as string[])[1]!, /^instrument grid unavailable for bars-\d+\.csv \(TradingView's lot size/);
   // bars passed as text have no file next to them: the label is the instrument
   const inline = await parityToolResult(runner, { ...base, tradingview_trades: NO_SIZES, ohlcv_csv: BARS }, depsWith());
-  assert.match((inline.structuredContent.warnings as string[])[0]!, /^instrument grid unavailable for the instrument \(/);
+  assert.match((inline.structuredContent.warnings as string[])[1]!, /^instrument grid unavailable for the instrument \(/);
 });
 
 test("without the resolver (older callers of the module) no instrument is passed and nothing is asked or warned", async () => {

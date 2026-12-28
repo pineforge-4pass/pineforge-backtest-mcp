@@ -1,7 +1,7 @@
 /**
  * The times of a user's price file. The engine reads such a file itself, the names, the times and the numbers, and says in its own words
- * what is wrong; so a file goes to it as it came. Some kinds of time in a column `time` it refuses, though they say which moment is
- * meant, the last two together with the market that the caller has named:
+ * what is wrong; so a file goes to it as it came. A first line in other capitals and some kinds of time it refuses, though they say which
+ * moment is meant, the last two together with the market that the caller has named:
  *
  *   1764566100000      milliseconds
  *   2025-12-01 05:15Z  a date and time with its offset, in another spelling than the engine's
@@ -13,7 +13,7 @@
  */
 
 import { cellsOf, firstLine, linesOf, rewrite } from "./csv-lines.js";
-import { canonicalTimezone, csvCell, tzOffsetMs } from "./parity/index.js";
+import { canonicalTimezone, csvCell, momentsOf, tzOffsetMs, writtenTime as written } from "./parity/index.js";
 
 /** Why a file can't be read, and the row of it, counted from 1. Each tool puts its own name for the file and the row in front. */
 export class PriceFileError extends Error {
@@ -46,9 +46,6 @@ const pad = (n: number) => String(n).padStart(2, "0");
 const clockTime = (minutes: number) => `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
 const dayText = (day: number) => new Date(day).toISOString().slice(0, 10);
 const numberOf = (day: number) => Number(dayText(day).replaceAll("-", ""));
-const offsetText = (offset: number) => offset === 0 ? "Z" : `${offset < 0 ? "-" : "+"}${clockTime(Math.abs(offset) / MINUTE)}`;
-/** A time as the clocks show it, with its offset. */
-const written = (wall: number, offset: number) => `${new Date(wall).toISOString().slice(0, 19)}${offsetText(offset)}`;
 
 /** Where a column stands, by the names in the first line, as the engine finds it: its own spelling before other capitals, and of equals the last. */
 export function placeOf(head: string, name: string): number {
@@ -70,7 +67,7 @@ export function rowOf(line: string, columns: number, row: number): string[] {
 type Said = { ms: number } | { day: number; time?: number };
 
 const DATE = String.raw`(\d{4})([-/.])(\d{1,2})\2(\d{1,2})`, TURNED = String.raw`(\d{1,2})([-/.])(\d{1,2})\2(\d{4})`;
-const TIME = String.raw`(?:[T ,] *(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?`;
+const TIME = String.raw`(?:[T ,] *(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?: *([AP])\.?M\.?)?`;
 const YEAR_FIRST = new RegExp(`^${DATE}${TIME} *(Z|[+-]\\d{2}(?::?\\d{2})?)?)?$`, "i");
 const YEAR_LAST = new RegExp(`^${TURNED}${TIME})?$`, "i");
 
@@ -78,31 +75,40 @@ function dayOf(year: string, month: string, day: string): number | undefined {
   const at = Date.UTC(Number(year), Number(month) - 1, Number(day)), date = new Date(at);
   return date.getUTCMonth() === Number(month) - 1 && date.getUTCDate() === Number(day) ? at : undefined;
 }
-function timeOf(hours?: string, minutes?: string, seconds = "0"): number | undefined {
+/** The milliseconds behind midnight that a clock shows, in which the engine counts; NaN where none shows such a time. */
+function timeOf([hours, minutes = "0", seconds = "0", fraction = "", half]: Array<string | undefined>): number | undefined {
   if (hours === undefined) return undefined;
-  return Number(hours) < 24 && Number(minutes) < 60 && Number(seconds) < 60 ? (Number(hours) * 60 + Number(minutes)) * MINUTE + Number(seconds) * 1000 : NaN;
+  const hour = half === undefined ? Number(hours) : Number(hours) >= 1 && Number(hours) <= 12 ? (Number(hours) % 12) + (half.toUpperCase() === "P" ? 12 : 0) : NaN;
+  if (!(hour < 24 && Number(minutes) < 60 && Number(seconds) < 60)) return NaN;
+  return (hour * 60 + Number(minutes)) * MINUTE + Number(seconds) * 1000 + Number(`${fraction}000`.slice(0, 3));
 }
 
-/** `dayFirst`: how the file writes dates with their year behind; undefined where it isn't known, and then such a date says nothing. */
-function whatItSays(cell: string, dayFirst: boolean | undefined): Said | undefined {
-  const eight = /^((?:19|20)\d{2})(\d{2})(\d{2})$/.exec(cell);
-  if (/^\d+(\.\d+)?$/.test(cell) && !eight) {
+/**
+ * `dayFirst`: how the file writes dates with their year behind; undefined where it isn't known, and then such a date says nothing.
+ * `from1970`: a small number can be the seconds of the years up to 1973, for the column is TradingView's own.
+ */
+function whatItSays(cell: string, dayFirst: boolean | undefined, from1970: boolean): Said | undefined {
+  const digits = /^((?:19|20)\d{2})(0[1-9]|1[0-2])(\d{2})(?:([01]\d|2[0-3])([0-5]\d)([0-5]\d)?)?$/.exec(cell)
+    // Ten digits in this form are the hour of a day. As seconds they begin in 2030, and no market has prices of a day to come.
+    ?? (Number(cell) * 1000 > Date.now() ? /^((?:19|20)\d{2})(0[1-9]|1[0-2])(\d{2})(\d{2})$/.exec(cell) : null);
+  if (/^\d+(\.\d+)?$/.test(cell) && !digits) {
     const number = Number(cell);
     // Twelve to fourteen digits are the milliseconds of the years 1973 to 5138, and no market has the seconds of that size. A small number
-    // with a fraction is a day as Excel counts it.
-    if (number >= 1e14 || (number < 1e8 && !Number.isInteger(number))) return undefined;
+    // is a day as Excel counts it, or a time of day without its date.
+    if (number >= 1e14 || (number < 1e8 && !(from1970 && number % 60 === 0))) return undefined;
     return { ms: Math.round(number < 1e11 ? number * 1000 : number) };
   }
   const first = YEAR_FIRST.exec(cell), last = first ? null : YEAR_LAST.exec(cell);
   const inFront = last?.[2] === "." || dayFirst; // nobody writes the month first with dots
-  const [day, time, offset] = eight ? [dayOf(eight[1]!, eight[2]!, eight[3]!)]
-    : first ? [dayOf(first[1]!, first[3]!, first[4]!), timeOf(first[5], first[6], first[7]), first[8]]
-      : last && inFront !== undefined ? [inFront ? dayOf(last[4]!, last[3]!, last[1]!) : dayOf(last[4]!, last[1]!, last[3]!), timeOf(last[5], last[6], last[7])] : [];
+  const [day, time, offset] = digits ? [dayOf(digits[1]!, digits[2]!, digits[3]!), timeOf(digits.slice(4, 7))]
+    : first ? [dayOf(first[1]!, first[3]!, first[4]!), timeOf(first.slice(5, 10)), first[10]]
+      : last && inFront !== undefined ? [inFront ? dayOf(last[4]!, last[3]!, last[1]!) : dayOf(last[4]!, last[1]!, last[3]!), timeOf(last.slice(5, 10))] : [];
   if (day === undefined || Number.isNaN(time)) return undefined;
   if (offset === undefined) return { day, time };
-  const [, sign, hours, minutes = "0"] = /^([+-])(\d{2}):?(\d{2})?$/.exec(offset) ?? [];
-  const ahead = hours === undefined ? 0 : (Number(hours) * 60 + Number(minutes)) * MINUTE;
-  return { ms: day + time! - (sign === "-" ? -ahead : ahead) };
+  const [, sign, hours = "0", minutes = "0"] = /^([+-])(\d{2}):?(\d{2})?$/.exec(offset) ?? [];
+  const ahead = (sign === "-" ? -1 : 1) * (Number(hours) * 60 + Number(minutes));
+  if (Number(minutes) > 59 || ahead < -12 * 60 || ahead > 14 * 60) return undefined; // no place on earth has such a clock
+  return { ms: day + time! - ahead * MINUTE };
 }
 
 /** Whether dates such as 13/12/2025 have the day in front: in some row one of the two numbers goes beyond 12, and the whole file is written alike. */
@@ -133,8 +139,7 @@ function clockOf(zone: string): (day: number, time: number) => number | undefine
     }
     const wall = day + time, offset = offsets.get(day);
     // An hour that the clocks show twice: the second time comes behind the first in the file, too.
-    const moments = offset !== undefined ? [wall - offset]
-      : [...new Set([tzOffsetMs(wall - DAY, zone), tzOffsetMs(wall + DAY, zone)])].map((one) => wall - one).filter((ms) => tzOffsetMs(ms, zone) === wall - ms).sort((a, b) => a - b);
+    const moments = offset !== undefined ? [wall - offset] : momentsOf(wall, zone);
     const ms = moments.find((one) => one > before) ?? moments[0];
     before = ms ?? before;
     return ms;
@@ -247,21 +252,33 @@ async function daysOf(path: string, dayIn: (line: string) => number | undefined,
 
 /** The two spellings of a moment that the engine takes in a column `time`. */
 const ENGINES_OWN = /^(\d{1,11}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2}))$/;
+/** The columns that hold a time: the engine's in other capitals, TradingView's, and those of Yahoo's files. */
+const TIME_NAMES = ["timestamp", "time", "datetime", "date"];
+
+/** A cell of the engine's own column. */
+function milliseconds(cell: string, row: number): number {
+  if (/^\d{1,15}$/.test(cell)) return Number(cell);
+  throw new PriceFileError(`"${cell.slice(0, 40)}" in the column timestamp is no whole number of milliseconds since 1970.`, row);
+}
 
 /**
- * How the times of a file are read, by the form of its first row; undefined for a file without a column `time`, or with the engine's own
- * `timestamp` beside it. Each cell is read as it is written.
+ * How the times of a file are read, by the form of its first row; undefined for a file without a column for them. The engine's own
+ * `timestamp` goes before the others. Each cell is read as it is written.
  */
 export async function timesOf(path: string, market: MarketClock): Promise<PriceTimes | undefined> {
-  const head = await firstLine(path), place = placeOf(head, "time");
-  if (place < 0 || placeOf(head, "timestamp") >= 0) return undefined;
+  const head = await firstLine(path), names = cellsOf(head.replace(/^\uFEFF/, "")).map((one) => one.trim());
+  const spelledAs = (time: string) => [time, "open", "high", "low", "close"].every((name) => names.includes(name)); // a release of the engine takes small letters alone
+  if (names.includes("timestamp")) return { place: names.lastIndexOf("timestamp"), asItCame: spelledAs("timestamp"), read: milliseconds };
+  const places = TIME_NAMES.map((name) => placeOf(head, name)).filter((at) => at >= 0), place = places[0];
+  if (place === undefined) return undefined;
+  const says = (cell: string) => whatItSays(cell, dayFirst, places.length === 1 && names.includes("time"));
   const cellAt = (line: string) => (cellsOf(line)[place] ?? "").trim();
   let first = "", row = 0;
   search: for await (const lines of linesOf(path)) for (const line of lines) if (++row > 1 && line.trim() !== "") { first = cellAt(line); break search; }
 
   const dayFirst = /^\d{1,2}([-/])\d{1,2}\1\d{4}/.test(first) ? await dayComesFirst(path, place, first) : undefined;
-  const begins = whatItSays(first, dayFirst), inDays = begins !== undefined && "day" in begins && begins.time === undefined;
-  const dayIn = (line: string) => { const said = whatItSays(cellAt(line), dayFirst); return said !== undefined && "day" in said ? said.day : undefined; };
+  const begins = says(first), inDays = begins !== undefined && "day" in begins && begins.time === undefined;
+  const dayIn = (line: string) => { const said = says(cellAt(line)); return said !== undefined && "day" in said ? said.day : undefined; };
   const named = market.timezone ?? (market.coin ? "UTC" : undefined);
   const zoneFor = (row: number): string => {
     try {
@@ -279,7 +296,7 @@ export async function timesOf(path: string, market: MarketClock): Promise<PriceT
       `and the times of the file count by its clock. Or write each with its offset: ${written(wall, 0)} if it is UTC, ${written(wall, tzOffsetMs(wall, other))} if it is the time of ${other}.`;
   };
   const read = (cell: string, row: number): number => {
-    const said = whatItSays(cell.trim(), dayFirst);
+    const said = says(cell.trim());
     if (said === undefined) {
       throw new PriceFileError(`the time "${cell.trim().slice(0, 40)}" can't be read. Write it as year, month, day, time and offset, such as 2025-12-01T13:15:00+08:00, or in seconds since 1970.`, row);
     }
@@ -294,7 +311,8 @@ export async function timesOf(path: string, market: MarketClock): Promise<PriceT
       `another clock than the market's. Write each time with its offset, such as ${written(said.day + (said.time ?? 0), 0)} if it is UTC.`, row);
   };
   return {
-    place, asItCame: begins === undefined || ("ms" in begins && ENGINES_OWN.test(first)), read,
+    // What can't be read here the engine names in its own words, but it takes every number for seconds.
+    place, asItCame: spelledAs("time") && (begins === undefined ? !/^\d{1,11}$/.test(first) : "ms" in begins && ENGINES_OWN.test(first)), read,
     get said() {
       if (days) return days.said();
       return begins !== undefined && "day" in begins && named !== undefined ? `The times in your price file have no offset, so they count by the market's own clock, ${named}. ` +

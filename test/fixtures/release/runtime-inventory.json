@@ -9,6 +9,6 @@
     "parity-stdio.e2e.ts": 1,
     "syminfo-stdio.e2e.ts": 13,
     "trading-hours.e2e.ts": 9,
-    "parity-negative.e2e.ts": 19
+    "parity-negative.e2e.ts": 27
   }
 }

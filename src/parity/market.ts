@@ -183,11 +183,27 @@ export function parseWall(s: string, tz: string): number | null {
   return wallToUtcMs(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), tz);
 }
 
+/** The moments at which the clocks of `tz` show a time: one, or two where they are put back over it, or none where they are put forward. */
+export function momentsOf(wall: number, tz: string): number[] {
+  return [...new Set([tzOffsetMs(wall - 86_400_000, tz), tzOffsetMs(wall + 86_400_000, tz)])].map((offset) => wall - offset)
+    .filter((ms) => tzOffsetMs(ms, tz) === wall - ms).sort((a, b) => a - b);
+}
+
+/** A time as the clocks show it, with its offset. */
+export function writtenTime(wall: number, offset: number): string {
+  const minutes = Math.abs(offset) / 60_000, pad = (n: number) => String(n).padStart(2, "0");
+  return new Date(wall).toISOString().slice(0, 19) + (offset === 0 ? "Z" : `${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`);
+}
+
+/** The first moment of the day that begins at this midnight by the clocks of `tz`: behind it where they skip midnight itself. */
+const dayBegins = (midnight: number, tz: string): number => momentsOf(midnight, tz)[0] ?? midnight - tzOffsetMs(midnight - 86_400_000, tz);
+
 /**
- * ISO 8601 date or datetime to epoch ms; UTC when no offset is given.
- * "2025-04-01", "2025-04-01T08:00", "2025-04-01 08:00:00Z", "2025-04-01T08:00+08:00".
+ * A typed ISO 8601 date or datetime to epoch ms: "2025-04-01", "2025-04-01T08:00", "2025-04-01 08:00:00Z", "2025-04-01T08:00+08:00".
+ * Without an offset it is the time that the clocks of `tz` show, the first of the two where they show it twice; one that they skip is
+ * refused. A date alone is the day's first moment.
  */
-export function parseIsoUtc(raw: string, field: string): number {
+export function typedTimeMs(raw: string, field: string, tz: string): number {
   const s = raw.trim();
   const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3})\d*)?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i.exec(s);
   if (!m) {
@@ -213,7 +229,26 @@ export function parseIsoUtc(raw: string, field: string): number {
       h > 23 || mi > 59 || sec > 59 || !offsetOk) {
     throw new ParityInputError("bad_range", `${field} '${raw}' is not a valid date and time.`);
   }
-  return Date.UTC(y, mo - 1, d, h, mi, sec, Number((m[7] ?? "0").padEnd(3, "0"))) - offsetMin * 60_000;
+  const wall = Date.UTC(y, mo - 1, d, h, mi, sec, Number((m[7] ?? "0").padEnd(3, "0")));
+  if (z) return wall - offsetMin * 60_000;
+  if (m[4] === undefined) return dayBegins(wall, tz);
+  const [ms] = momentsOf(wall, tz);
+  if (ms !== undefined) return ms;
+  throw new ParityInputError("bad_range", `${field} '${raw}' is a time that the clocks of ${tz} never show: they are put forward in that night. ` +
+    `Write it with its offset, such as ${writtenTime(wall, 0)} if it is UTC.`);
+}
+
+/** The last moment of a day of the calendar that is typed alone, by the clocks of `tz`; undefined where a time or an offset stands beside it. */
+export function endOfTypedDay(raw: string, tz: string): number | undefined {
+  const [day] = /^\d{4}-\d{2}-\d{2}$/.exec(raw.trim()) ?? [];
+  return day === undefined ? undefined : dayBegins(Date.parse(`${day}T00:00:00Z`) + 86_400_000, tz) - 1;
+}
+
+/** How a time was read: on the clock of `tz`, with its offset. */
+export function readAs(ms: number, tz: string): string {
+  const offset = tzOffsetMs(ms, tz), [first, second] = momentsOf(ms + offset, tz);
+  return `${writtenTime(ms + offset, offset)} (${tz})` +
+    (second === undefined ? "" : `, the ${ms === first ? "first" : "second"} of the two times that the clocks show it`);
 }
 
 // ─── Export span ──────────────────────────────────────────────────────────

@@ -13,7 +13,9 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { LocalRunner } from "./engine.js";
 import { createServer } from "./server.js";
+import { workInMountedFolder } from "./workdir.js";
 
+workInMountedFolder();
 const server = createServer(new LocalRunner(), { imageTools: false });
 const transport = new StdioServerTransport();
 await server.connect(transport);

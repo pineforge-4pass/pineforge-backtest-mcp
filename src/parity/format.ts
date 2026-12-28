@@ -164,6 +164,17 @@ export function formatParityResult(response: unknown, opts: FormatOptions): stri
     );
   }
 
+  const tz = isObj(r.timezone) ? r.timezone : undefined;
+  const better = tz && isObj(tz.better) ? tz.better : undefined;
+  const win = isObj(r.window) ? r.window : undefined;
+  // What explains the differences goes before them. The time zone has lines of its own below.
+  const warnings = (Array.isArray(r.warnings) ? r.warnings.map(str) : [])
+    .filter((w) => w && w !== str(tz?.note) && !(better && w.startsWith(`Read in ${str(better.zone)},`)));
+  if (magnifierNotRun(win?.harness_log) !== null) {
+    warnings.push("The script declares the bar magnifier but ran without one, so fills inside bars may differ from TradingView's.");
+  }
+  if (warnings.length) lines.push("", "Warnings:", ...warnings.map((w) => `- ${w}`));
+
   const mismatches = Array.isArray(r.mismatches) ? r.mismatches.filter(isObj) : [];
   if (mismatches.length) {
     const all = (tvOnly ?? 0) + (pfOnly ?? 0) + (count(r.deviating_pairs) ?? 0);
@@ -179,15 +190,9 @@ export function formatParityResult(response: unknown, opts: FormatOptions): stri
     });
   }
 
-  const printed = new Set<string>();
-  const tz = isObj(r.timezone) ? r.timezone : undefined;
-  const better = tz && isObj(tz.better) ? tz.better : undefined;
   if (tz && (tz.note || better)) {
     lines.push("");
-    if (tz.note) {
-      lines.push(`Timezone: ${str(tz.note)}`);
-      printed.add(str(tz.note));
-    }
+    if (tz.note) lines.push(`Timezone: ${str(tz.note)}`);
     if (better) {
       lines.push(
         `Timezone: read in ${str(better.zone)}, ${str(better.matched)} trades match instead of ` +
@@ -195,7 +200,6 @@ export function formatParityResult(response: unknown, opts: FormatOptions): stri
       );
     }
   }
-  const win = isObj(r.window) ? r.window : undefined;
   if (win) {
     const utc = win.timezone_of_times ? ` ${str(win.timezone_of_times)}` : "";
     const parts: string[] = [];
@@ -204,15 +208,6 @@ export function formatParityResult(response: unknown, opts: FormatOptions): stri
       parts.push(`range end ${str(win.range_end)}${utc}${win.range_end_source ? `, set by ${str(win.range_end_source)}` : ""}`);
     }
     if (parts.length) lines.push("", `Window: ${parts.join(", ")}.`);
-  }
-  const warnings = (Array.isArray(r.warnings) ? r.warnings.map(str) : [])
-    .filter((w) => w && !printed.has(w) && !(better && w.startsWith(`Read in ${str(better.zone)},`)));
-  if (magnifierNotRun(win?.harness_log) !== null) {
-    warnings.push("The script declares the bar magnifier but ran without one, so fills inside bars may differ from TradingView's.");
-  }
-  if (warnings.length) {
-    lines.push("", "Warnings:");
-    for (const w of warnings) lines.push(`- ${w}`);
   }
   for (const n of opts.notes ?? []) lines.push(n);
 

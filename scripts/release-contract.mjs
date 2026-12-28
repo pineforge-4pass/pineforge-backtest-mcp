@@ -148,10 +148,26 @@ export function verifyManifest(payload, bytes) {
 }
 export const gh = (...args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).trim();
 export const api = (path) => JSON.parse(gh("api", path));
+/** A registry's answer, read whole. A moment's fault on its side (5xx, a broken connection) is asked again, twice; every other answer is the answer. */
+export async function answerOf(url, init, { ask = fetch, pause = 5_000 } = {}) {
+  for (let left = 2; ; left--) {
+    let fault;
+    try {
+      const r = await ask(url, init), body = Buffer.from(await r.arrayBuffer());
+      if (r.status < 500 || left === 0) return { ok: r.ok, status: r.status, body };
+      fault = `HTTP ${r.status}`;
+    } catch (e) {
+      if (left === 0) throw e;
+      fault = e.message;
+    }
+    console.error(`${new URL(url).host}: ${fault}; asked again`);
+    await new Promise((resolve) => setTimeout(resolve, pause));
+  }
+}
 async function bytes(url) {
-  const r = await fetch(url);
-  check(r.ok, `${new URL(url).host}: HTTP ${r.status}`);
-  return Buffer.from(await r.arrayBuffer());
+  const { ok, status, body } = await answerOf(url);
+  check(ok, `${new URL(url).host}: HTTP ${status}`);
+  return body;
 }
 async function tagCommit(repo, tag) {
   let ref = api(`repos/${repo}/git/ref/tags/${tag}`).object;
@@ -171,13 +187,12 @@ export async function verifyOCI(lock) {
   validateImage(lock.image);
   const token = JSON.parse((await bytes(`https://ghcr.io/token?scope=repository:${HUB}:pull`)).toString()).token;
   const get = async (kind, hash) => {
-    const r = await fetch(`https://ghcr.io/v2/${HUB}/${kind}/${hash}`, { headers: {
+    const { ok, status, body } = await answerOf(`https://ghcr.io/v2/${HUB}/${kind}/${hash}`, { headers: {
       Authorization: `Bearer ${token}`, Accept: "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json",
     } });
-    check(r.ok, `OCI ${kind}: HTTP ${r.status}`);
-    const b = Buffer.from(await r.arrayBuffer());
-    assert.equal(`sha256:${sha256(b)}`, hash, "OCI content hash mismatch");
-    return JSON.parse(b);
+    check(ok, `OCI ${kind}: HTTP ${status}`);
+    assert.equal(`sha256:${sha256(body)}`, hash, "OCI content hash mismatch");
+    return JSON.parse(body);
   };
   const index = await get("manifests", lock.image.digest);
   for (const arch of ["amd64", "arm64"]) {

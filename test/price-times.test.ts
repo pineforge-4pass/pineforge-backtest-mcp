@@ -109,6 +109,17 @@ test("a moment in the engine's own spelling goes to it as it came, in any other 
   for (const cell of ["2025-12-01 05:15Z", "2025-12-01T05:15Z", "2025-12-01T05:15:00z", "2025-12-01T05:15:00.000Z", "2025-12-01T13:15:00+0800", "2025-12-01 13:15:00+08", "2025/12/01T13:15:00+08:00", "1764566100.0"]) {
     assert.deepEqual(await moments(COIN, cell), { at: ["2025-12-01T05:15"], warnings: [] }, cell);
   }
+  // A fraction of a second counts, to the millisecond in which the engine counts.
+  for (const [cell, ms] of [["2025-12-01T05:15:00.5Z", 500], ["2025-12-01 05:15:00.062500Z", 62], ["2025-12-01T13:15:59.999+08:00", 59_999]] as const) {
+    assert.equal((await ask("backtest_pine", chart(cell), COIN)).isError, false, cell);
+    assert.equal(got.pop()!.split("\n")[1]!.split(",")[0], String(1764566100000 + ms), cell);
+  }
+});
+
+test("AM and PM are read, with the year in front and behind", async () => {
+  assert.deepEqual(await at(NEW_YORK, "01/02/2025 09:30 AM", "01/02/2025 12:30 PM", "01/02/2025 3:30:00 pm", "01/13/2025 09:30AM"),
+    ["2025-01-02T14:30", "2025-01-02T17:30", "2025-01-02T20:30", "2025-01-13T14:30"]);
+  assert.deepEqual(await at({ ...NEW_YORK, session: "24x7" }, "2025-01-02 12:00 AM", "2025-01-02 11:59 p.m.", "2025-01-03 09:30 AM -05:00"), ["2025-01-02T05:00", "2025-01-03T04:59", "2025-01-03T14:30"]);
 });
 
 test("a time without an offset counts by the clock of the market that the caller names, and the result says so", async () => {
@@ -237,7 +248,8 @@ test("without a market a time without an offset is refused, and the message says
 test("a form that nobody here knows goes to the engine as it came, and only the check, whose grading core can't read it either, says so by itself", async () => {
   const UNREADABLE = /: the time ".+" can't be read\. Write it as year, month, day, time and offset, such as 2025-12-01T13:15:00\+08:00, or in seconds since 1970\.$/;
   // The last one is a day as Excel counts it.
-  for (const cell of ["yesterday", "2025-02-30", "2025-12-01 25:00", "13/13/2025", "17645661000000000", "45992.5"]) {
+  for (const cell of ["yesterday", "2025-02-30", "2025-12-01 25:00", "2025-12-01 13:30 PM", "2025-12-01 0:30 AM", "2025-12-01T13:15:00+14:30", "2025-12-01T13:15:00-12:01", "2025-12-01T13:15:00+08:75",
+    "13/13/2025", "17645661000000000", "45992.5"]) {
     for (const name of ["backtest_pine", "backtest_pine_grid"]) {
       assert.equal((await ask(name, chart(cell), NEW_YORK)).isError, false, cell);
       assert.equal(got.pop(), chart(cell));
@@ -262,7 +274,7 @@ test("a row with more cells than names, or with fewer, is refused: a comma withi
   assert.equal(got.length, 0);
   // A file in the core's own form goes to it as it came, and the core counts, too.
   const own = (row: string) => { const path = join(dir, `own-${++n}.csv`); writeFileSync(path, `timestamp,open,high,low,close,volume\n1764566100000,1,2,0.5,1.5,10\n${row}\n`); return path; };
-  const [whole, quoted, more, fewer] = core("[said(pf.read_bars, path, None, None) for path in x]",
+  const [whole, quoted, more, fewer] = core("[said(pf.read_bars, path, None, None, '15') for path in x]",
     ["1764567000000,1,2,0.5,1.5,10", '"1764567000000","1","2","0.5","1.5","10"', "1764567000000,1,2,0.5,1.5,1,541,000", "1764567000000,1,2,0.5,1.5"].map(own));
   assert.deepEqual([whole.count, quoted.count], [2, 2]);
   assert.equal(more, "no_bars: Bars row 3: it has 8 cells, and the first line names 6 columns. There is a comma too many, as in 1,234.50, or a column has no name.");
@@ -275,7 +287,73 @@ test("nothing but the times changes: other columns go, a line stays in its place
   assert.equal(r.isError, false, r.text);
   assert.equal(got[0], 'timestamp,open,high,low,close,volume\n1764566100000,1,2,0.5,1.5,10\n\n1764567000000,1,2,0.5,"1,500",\n', "the engine judges the numbers");
   assert.equal(readFileSync(r.path, "utf8"), text, "the user's file is never written");
+  // A blank beside a quotation mark belongs to neither side.
+  assert.equal((await ask("backtest_pine", text.replaceAll('",', '" ,').replaceAll(',"', ', "'), TAIPEI)).isError, false);
+  assert.equal(got[1], got[0]);
   // The check's grading core gets plain numbers; one that isn't is refused with its row, a volume as well.
   assert.match((await ask("check_tradingview_parity", text, TAIPEI)).text, /^Bars row 4 has a missing or non-numeric price\./);
   assert.match((await ask("check_tradingview_parity", chart("2025-12-01 13:15").replace(",10\n", ',"1,000"\n'), TAIPEI)).text, /^Bars row 2 has a volume that is no number\./);
+});
+
+test("the first line in other capitals, and `Date` or `Datetime` in place of `time`, as Yahoo has it, are read by every tool", async () => {
+  const file = (head: string, ...cells: string[]) => [head, ...cells.map((cell) => `${cell},1,2,0.5,1.5,10`)].join("\n") + "\n";
+  const YAHOO = "Date,Open,High,Low,Close,Volume", moment = "2025-12-01T09:30:00-05:00", own = "timestamp,open,high,low,close,volume\n1764599400000,1,2,0.5,1.5,10\n";
+  for (const name of TOOLS) {
+    for (const text of [file(YAHOO, "2025-12-01"), file(YAHOO.replace("Date", "Datetime"), moment), file(YAHOO.replace("Date", "Time"), moment), file(YAHOO.replace("Date", "Timestamp"), "1764599400000"),
+      `Date,Open,High,Low,Close,Adj Close,Volume\n2025-12-01,1,2,0.5,1.5,1.4,10\n`]) {
+      got.length = 0;
+      const r = await ask(name, text, NEW_YORK);
+      assert.equal(r.isError, false, `${name} ${text.split("\n")[0]}: ${r.text}`);
+      assert.equal(got[0], own, `${name} ${text.split("\n")[0]}`);
+    }
+    // `time` goes before a `date` beside it, and what no column says is asked for as ever.
+    got.length = 0;
+    assert.equal((await ask(name, "date,time,open,high,low,close,volume\nMonday,1764599400,1,2,0.5,1.5,10\n", NEW_YORK)).isError, false);
+    assert.match(got[0]!, /1764599400(000)?,1,2,0\.5,1\.5,10/);
+  }
+});
+
+test("digits without a mark between them: a date with its time, seconds or milliseconds; a time of day or Excel's count of days is refused, never read as 1970", async () => {
+  const file = (head: string, ...cells: string[]) => [`${head},Open,High,Low,Close,Volume`, ...cells.map((cell) => `${cell},1,2,0.5,1.5,10`)].join("\n") + "\n";
+  const own = "timestamp,open,high,low,close,volume\n1764599400000,1,2,0.5,1.5,10\n";
+  for (const name of TOOLS) {
+    for (const [head, cell] of [["Datetime", "202512010930"], ["Datetime", "20251201093000"], ["time", "202512010930"], ["Timestamp", "1764599400"], ["Timestamp", "1764599400000"], ["Date", "1764599400"]] as const) {
+      got.length = 0;
+      const r = await ask(name, file(head, cell), NEW_YORK);
+      assert.deepEqual([r.isError, got[0]], [false, own], `${name} ${head} ${cell}: ${r.text.slice(0, 300)}`);
+    }
+    for (const [head, cell, read] of [["Date,Time", "20251201,0930", "0930"], ["Date,Time", "12/01/2025,093000", "093000"], ["Date", "45992", "45992"], ["Datetime", "0", "0"], ["Timestamp", "45992", "45992"]] as const) {
+      got.length = 0;
+      const r = await ask(name, file(head, cell), NEW_YORK);
+      assert.deepEqual([r.isError, got.length], [true, 0], `${name} ${head} ${cell}`);
+      assert.match(r.text, new RegExp(`: the time "${read}" can't be read\\. Write it as year, month, day, time and offset`), `${name} ${head} ${cell}`);
+    }
+  }
+  // TradingView's own column has the seconds of 1970, too.
+  assert.equal((await ask("backtest_pine", chart(86_400, 172_800), COIN)).isError, false);
+  assert.equal(got.at(-1), chart(86_400, 172_800));
+  assert.equal((await ask("check_tradingview_parity", chart(86_400, 172_800), COIN)).isError, false);
+  assert.match(got.at(-1)!, /^timestamp,.*\n86400000,.*\n172800000,/);
+});
+
+test("ten digits that are a year, a month, a day and an hour are that hour: as seconds they would lie ahead, and no market has prices of a day to come", async (t) => {
+  for (const name of TOOLS) for (const head of ["Datetime", "time", "Timestamp"]) {
+    got.length = 0;
+    const r = await ask(name, `${head},Open,High,Low,Close,Volume\n2025120109,1,2,0.5,1.5,10\n2025120110,1,2,0.5,1.5,10\n`, NEW_YORK);
+    assert.deepEqual([r.isError, got[0]], [false, "timestamp,open,high,low,close,volume\n1764597600000,1,2,0.5,1.5,10\n1764601200000,1,2,0.5,1.5,10\n"], `${name} ${head}: ${r.text.slice(0, 300)}`);
+  }
+  assert.match(await refused({}, "2025120109"), /^2: the time "2025120109" has no offset, so it doesn't say which moment is meant\. .* 2025-12-01T09:00:00Z if it is UTC, /);
+  // In 2030 TradingView's own seconds begin to have that form. By then they lie behind, so they stay seconds.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2031, 0, 1) });
+  got.length = 0;
+  assert.equal((await ask("backtest_pine", chart(1_900_011_600, 1_900_015_200), COIN)).isError, false);
+  assert.equal((await ask("check_tradingview_parity", chart(1_900_011_600, 1_900_015_200), COIN)).isError, false);
+  assert.deepEqual(got, [chart(1_900_011_600, 1_900_015_200), "timestamp,open,high,low,close,volume\n1900011600000,1,2,0.5,1.5,10\n1900015200000,1,2,0.5,1.5,10\n"]);
+});
+
+test("ten digits in that form with a day or an hour that no calendar has are refused, in the first row and in a later one", async () => {
+  for (const cell of ["2025023109", "2025120124"]) {
+    assert.match(await refused(NEW_YORK, cell), new RegExp(`^2: the time "${cell}" can't be read\\.`));
+    assert.match(await refused(NEW_YORK, "2025020309", cell), new RegExp(`^3: the time "${cell}" can't be read\\.`));
+  }
 });

@@ -10,6 +10,8 @@ import { reportXlsx, SAMPLE_PROPERTIES } from "./fixtures/parity/xlsx.js";
 
 const CSV = readFileSync(new URL("./fixtures/parity/tv_trades.csv", import.meta.url), "utf8");
 const PINE = '//@version=6\nstrategy("x")\n';
+/** A list that ends half an hour behind `base`'s range start; its times are Taipei's. */
+const SHORT = "Trade #,Type,Date and time,Signal,Price USDT,Size (qty),Net P&L USDT\n1,Exit long,2025-03-31 08:30,X,1,1,0\n1,Entry long,2025-03-31 08:15,L,1,1,0\n";
 
 // A runner that records the grading core's request instead of running it.
 function fakeRunner(): EngineRunner & { calls: ParityCall[]; bars: string[]; magnifiers: Array<string | undefined> } {
@@ -67,7 +69,8 @@ test("CSV + explicit settings + your bars: the core gets the request", async () 
   assert.equal(req.max_mismatches, 10);
   assert.equal("meta_passthrough" in req, false);
   assert.match(out.content[0]!.text, /^Tier: excellent/);
-  assert.match(out.content[0]!.text, /Range end: not given, so the export's last row \(2025-04-01 08:00 Asia\/Taipei\) ends the run\./);
+  assert.match(out.content[0]!.text, new RegExp("Range end: not given, so the export's last row \\(2025-04-01 08:00 Asia/Taipei\\) ends the run\\. " +
+    "With the last bar of your test on TradingView as `range_end` every trade up to there counts\\."));
   assert.deepEqual(JSON.parse(out.content[1]!.text), out.structuredContent);
 });
 
@@ -203,7 +206,7 @@ test("Binance magnifier fetch uses actual chart opens within the harness bounds,
   const head = "timestamp,open,high,low,close,volume\n";
   const out = await parityToolResult(r, {
     ...base, pine: 'strategy("x", use_bar_magnifier=((true)))', symbol: "BINANCE:ETHUSDT.P",
-    range_end: "2025-03-31T00:30:00Z",
+    range_end: "2025-03-31T00:30:00Z", tradingview_trades: SHORT,
   }, {
     ...deps,
     async fetchBinanceCsv(...a) {
@@ -218,6 +221,40 @@ test("Binance magnifier fetch uses actual chart opens within the harness bounds,
   assert.match(r.magnifiers[0]!, /^timestamp,/);
   assert.match(String(out.structuredContent.magnifier_bars_source), /Binance.*1m/);
   assert.equal(existsSync(r.calls[0]!.magnifierBarsPath!), false, "temporary magnifier feed removed after the run");
+});
+
+test("a range end before the list's last row: the bars go on to that row, for the list shows that the test did", async () => {
+  const until = async (range_end?: string) => {
+    fetched.length = 0;
+    const out = await parityToolResult(fakeRunner(), { ...base, symbol: "BINANCE:ETHUSDT.P", range_end }, deps);
+    assert.equal(out.isError, false, out.content[0]!.text);
+    return new Date(Number(fetched[0]![4])).toISOString();
+  };
+  const last = "2025-04-01T00:15:00.000Z"; // the list's last row, and a bar more, as ever
+  assert.deepEqual([await until(), await until("2025-03-31T12:00:00Z"), await until("2025-04-02")], [last, last, "2025-04-02T16:14:59.999Z"]); // the last one is a day of Taipei's, to its end
+});
+
+test("a time typed without an offset counts by the chart's clock, and the answer says how it read each one, in the text and in the JSON", async () => {
+  const r = fakeRunner(), out = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", range_start: "2025-03-31 08:00", range_end: "2025-04-02", compare_from: "2025-03-31T00:15:00Z" }, deps);
+  assert.equal(out.isError, false, out.content[0]!.text);
+  const { range_start_ms, range_end_ms, compare_from_ms } = r.calls[0]!.request;
+  assert.deepEqual([range_start_ms, range_end_ms, compare_from_ms], [Date.UTC(2025, 2, 31), Date.UTC(2025, 3, 2, 16) - 1, Date.UTC(2025, 2, 31, 0, 15)]);
+  assert.deepEqual(out.structuredContent.times_read, { range_start: "2025-03-31T08:00:00+08:00 (Asia/Taipei)", range_end: "2025-04-02 = the end of that day in Asia/Taipei", compare_from: "2025-03-31T08:15:00+08:00 (Asia/Taipei)" });
+  assert.match(out.content[0]!.text, /\nTimes: range_start read as 2025-03-31T08:00:00\+08:00 \(Asia\/Taipei\); range_end 2025-04-02 = the end of that day in Asia\/Taipei; compare_from read as 2025-03-31T08:15:00\+08:00 \(Asia\/Taipei\)\.\n/);
+  // A refusal that hangs on one of them has the line, too.
+  const late = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", range_start: "2025-03-31 09:00" }, deps);
+  assert.equal(late.structuredContent.error, "trades_before_range_start");
+  assert.match(late.content[0]!.text, /\nTimes: range_start read as 2025-03-31T09:00:00\+08:00 \(Asia\/Taipei\)\.\n/);
+});
+
+test("`compare_from` goes to the core as it is given, and has to lie in the range", async () => {
+  const call = async (compare_from?: string) => {
+    const r = fakeRunner(), out = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", range_end: "2025-04-02", compare_from }, deps);
+    return out.isError ? [out.structuredContent.error, out.structuredContent.message] : r.calls[0]!.request.compare_from_ms;
+  };
+  assert.deepEqual([await call(), await call("2025-03-31T08:15:00+08:00")], [undefined, Date.UTC(2025, 2, 31, 0, 15)]);
+  for (const outside of ["2025-03-30", "2025-04-03"]) assert.deepEqual(await call(outside), ["bad_range", "compare_from must lie between range_start and range_end: range_start read as 2025-03-31T08:00:00+08:00 (Asia/Taipei); " +
+    `range_end 2025-04-02 = the end of that day in Asia/Taipei; compare_from read as ${outside}T00:00:00+08:00 (Asia/Taipei).`]);
 });
 
 test("the Binance limit counts both feeds and refuses before fetching too many minute bars", async () => {
@@ -255,7 +292,7 @@ test("the magnifier's minute bars come however the script sets it: the compiled 
         ? "magnifier: declared: run on the 1m feed" : "magnifier: declared-not-run: no magnifier feed"] },
     });
     const fetched: unknown[][] = [];
-    const out = await parityToolResult(r, { ...base, pine, symbol: "BINANCE:ETHUSDT.P", range_end: end }, {
+    const out = await parityToolResult(r, { ...base, pine, symbol: "BINANCE:ETHUSDT.P", range_end: end, tradingview_trades: SHORT }, {
       ...deps,
       async fetchBinanceCsv(...a) {
         fetched.push(a);

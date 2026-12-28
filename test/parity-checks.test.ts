@@ -38,12 +38,12 @@ with tempfile.TemporaryDirectory() as folder:
     r = pf.vc.analyze_strategy(jail)
     thresh = pf.vc.parity_for_profile(r.profile)
     money_tick = case["units"]["mintick"] * case["units"]["pointvalue"] if case["units"] else None
-    items, counts, _ = pf.build_mismatches(r, pf.replay(jail, meta, timezone.utc), thresh, timezone.utc, {}, None, None, money_tick)
+    items, counts, _ = pf.build_mismatches(r, pf.replay(jail, meta, timezone.utc), thresh, timezone.utc, case["edges"], None, None, money_tick)
     print(json.dumps({"tier": r.label, "checks": {c["name"]: c for c in pf.build_checks(r, thresh)}, "items": items, "counts": counts}))
 `;
 
-/** The grade of the list against itself with `change` made to every row of the other side. */
-function grade(change: (row: Record<string, number>) => Record<string, number>, units: Record<string, number> = UNITS) {
+/** The grade of the list against itself with `change` made to every row of the other side; `edges`: where the prices of the run begin and end. */
+function grade(change: (row: Record<string, number>) => Record<string, number>, units: Record<string, number> = UNITS, edges: object = {}) {
   const rows = parseCsv(TV);
   const at = (name: string) => rows[0]!.indexOf(name);
   const columns = { price: at("Price USDT"), qty: at("Size (qty)"), pnl: at("Net PnL USDT") };
@@ -54,7 +54,7 @@ function grade(change: (row: Record<string, number>) => Record<string, number>, 
     for (const [k, c] of Object.entries(columns)) out[c] = String(Number(values[k]!.toFixed(6)));
     return out;
   });
-  const r = spawnSync("python3", ["-c", GRADE], { cwd: root, input: JSON.stringify({ tv: TV, engine: toCsv(engine), units }), encoding: "utf8" });
+  const r = spawnSync("python3", ["-c", GRADE], { cwd: root, input: JSON.stringify({ tv: TV, engine: toCsv(engine), units, edges }), encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout) as { tier: string; checks: Record<string, any>; items: any[]; counts: Record<string, number> };
 }
@@ -85,6 +85,18 @@ test("entries one tick off: the check says one tick against half a tick, and the
   assert.ok(Math.abs(ticks - 1) < 1e-9, `${ticks} ticks`);
   assert.deepEqual([excellent, pass_excellent, pass_strong], ["<= 0.5 ticks", false, true]);
   assert.equal(g.counts.deviating_pairs, 5);
+});
+
+test("a pair with another exit because the prices or the minute bars end before TradingView's: each hint says so", () => {
+  const at = (time: string) => Date.parse(`${time}:00Z`), hints = (edges: object, share = 1) =>
+    [...new Set(grade((row) => ({ ...row, qty: row.qty! * share, price: row.entry ? row.price! : EXIT - 20, pnl: row.pnl! - 20 }), UNITS, edges).items.map((m) => m.hint))];
+  const minutes = { last_ms: at("2025-04-01 08:00"), minutes_end: "2025-04-01 08:04" }, interval_ms = 900_000;
+  for (const last of ["2025-03-31 18:00", "2025-04-01 07:45"]) assert.deepEqual(hints({ last_ms: at(last), interval_ms }), ["TradingView's exit is after PineForge's last bar. Give prices up to there."]);
+  assert.deepEqual(hints({ last_ms: at("2025-04-01 07:45"), interval_ms, lacks: "minute bars" }), ["TradingView's exit is after PineForge's last bar. Give minute bars up to there."], "the prices go on there");
+  assert.deepEqual(hints({ ...minutes, interval_ms }), ["Your minute bars end at 2025-04-01 08:04, in a bar of this trade."]);
+  // Prices that go on up to the exit explain nothing, and neither do minutes that end in a later bar.
+  for (const edges of [{}, { last_ms: at("2025-04-01 08:00"), interval_ms }, { last_ms: at("2025-04-01 07:50"), interval_ms }, { ...minutes, last_ms: at("2025-04-01 12:00"), interval_ms }]) assert.deepEqual(hints(edges), [null]);
+  assert.match(hints(minutes, 0.99).join(), /^Position size differs by 1%: /, "another size has its own reason");
 });
 
 test("without the instrument's units the checks are shares, as the grader judged them", () => {

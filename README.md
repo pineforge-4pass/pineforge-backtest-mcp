@@ -47,22 +47,22 @@ backtests do when you pass a `symbol`) or an image registry.
 
 ## Install
 
-Runs as a self-contained container over stdio — engine bundled, in-process, no
-host Docker daemon, no API key. Mount the folder that holds your CSVs at `/work`:
+Runs over stdio as one container that has the engine in it; no API key is needed.
+Mount the folder that holds your CSVs at `/work`:
 
 ```bash
 docker run --rm -i -v "$PWD:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
 ```
 
-Only requirement: Docker, and outbound network for the Binance fetch tools.
-Wire it into your MCP client below.
+Only requirement: Docker. The server uses the network for one thing, what it asks
+Binance for you: prices, and what its list says of a symbol. Where your own files are
+all you need, add `--network=none`. Wire it into your MCP client below.
 
-- **Use absolute `/work/...` paths** in tool arguments (`ohlcv_csv_path`,
-  `output_path`, `report_path`). The server's working directory inside the
-  container is `/app`, not the mount, so a relative path such as `./btc.csv`
-  points into the container and is lost when it exits (`--rm`).
-- On Linux, add `--user "$(id -u):$(id -g)"` so the files the server writes to
-  `/work` carry your ownership.
+- The server works in the mounted folder: `btc.csv` and `/work/btc.csv` are the
+  same file, and a report that is too long for an answer lies there. Without a
+  mounted folder such a report goes with the container, and the answer says so.
+- On Linux, add `--user "$(id -u):$(id -g)"`, or the server may not write into your
+  folder. An answer whose file could not be written still has the summary, and says why.
 - `-i` is required; never add `-t` — a TTY corrupts the stdio JSON-RPC stream.
 
 The image's `:latest` and npm's `latest` always carry a stable release. A
@@ -109,9 +109,8 @@ service's source is private.
 
 ## Client configuration
 
-Mount a directory at `/work`; point `fetch_binance_ohlcv` / `backtest_pine` at
-absolute paths under it (`/work/btc.csv`). (`-i` is required; never add `-t` — a TTY
-corrupts the stdio JSON-RPC stream.)
+Mount a directory at `/work`, and name the files in it (`btc.csv` or `/work/btc.csv`).
+(`-i` is required; never add `-t` — a TTY corrupts the stdio JSON-RPC stream.)
 
 ### Claude Desktop
 
@@ -244,8 +243,8 @@ the engine accepts before composing a `backtest_pine` request.
   },
 
   // Optional: where to write the full JSON report if it is too large to
-  // return inline (see below). In Docker use an absolute path under /work.
-  "report_path": "/work/report.json"
+  // return inline (see below). In Docker it lies in the folder that you mounted.
+  "report_path": "report.json"
 }
 ```
 
@@ -263,21 +262,22 @@ gap between the first two CSV rows.
 - `timestamp,open,high,low,close,volume`, with the open time of each bar in UNIX milliseconds;
 - `time,open,high,low,close,Volume`, as TradingView writes it when you export a chart's data.
 
-Other columns do no harm, and the volume may be missing. The oldest bar comes first. The column `time` can hold:
+Capital letters make no difference, and the column of the times may also be called `Date` or `Datetime`, as in Yahoo's
+files. Other columns do no harm, and the volume may be missing. The oldest bar comes first. The column `time` can hold:
 
 | `time` | how it is read |
 |---|---|
 | `1764599400`, `1764599400000` | seconds or milliseconds since 1970 |
 | `2025-12-01T09:30:00-05:00`, `2025-12-01 14:30Z` | a date and time with its offset |
-| `2025-12-01 09:30`, `12/01/2025 09:30` | a date and time by the market's own clock: state its `timezone` in [`syminfo`](#trading-hours). A coin's is UTC |
+| `2025-12-01 09:30`, `202512010930`, `2025120109`, `12/01/2025 9:30 AM` | a date and time by the market's own clock: state its `timezone` in [`syminfo`](#trading-hours). A coin's is UTC |
 | `2025-12-01`, `20251201` | a trading day, from the market's opening: state its `timezone` and `session`. A market with a night (`1700-1600`) opens on the evening before. A coin's day begins at midnight UTC |
 
 The result's `warnings` say how a time without an offset and a day alone were read. Where the file doesn't show which
 moment is meant, it is refused: a time without an offset while no market is named, or `01/12/2025` in a file in which no
 other date shows whether the day or the month comes first. An hour that the clocks show twice in autumn is taken in the
-order of the rows. In a market with a night, Sundays in a file of days show how the days were made: beside Fridays they
-were cut at midnight, and each counts from midnight UTC; without Fridays each stands for the trading day behind its date.
-Everything else goes to the engine as it comes, and the engine says what is wrong with a file that it can't read.
+order of the rows. A futures or currency market opens on Sunday evening. If a file of days has Sundays and Fridays, its
+days were cut at midnight, and each is read from midnight UTC. If it has Sundays and no Fridays, each row has the date of
+the evening on which its trading day opened: Sunday's row is Monday. Everything else goes to the engine as it comes, and the engine says what is wrong with a file that it can't read.
 
 **Coming from an earlier version.** Up to 0.9.55 `backtest_pine` and `backtest_pine_grid` read the first form alone, and
 a sweep on a file that the engine can't read came back as a list of failed combinations. Now it ends with the engine's
@@ -334,7 +334,7 @@ it is yours to state. If a script of yours relied on that, add the `syminfo` tha
 The result's `instrument` shows what the engine was handed, and `instrument_text` says the same in one line
 (`BTCUSDT spot: lot size 0.001 (your syminfo), price step 0.01 (your syminfo), point value 1.`). **Unresolved**
 (`"resolved": false`, with the `reason`) means that you stated no lot size: the run still goes ahead without a lot
-grid, and the result starts with a `warnings` entry (`instrument grid unavailable for ... : order
+grid, and `warnings` says so (`instrument grid unavailable for ... : order
 quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from
 TradingView's`). If you stated nothing at all, nothing is handed over: the run
 is the image's own, and `warnings` says `no instrument was applied: the engine ran with its defaults`.
@@ -368,12 +368,13 @@ plot(syminfo.mincontract)
 For a share, a future or a currency pair state its trading hours as well: `type`, `timezone` and `session`, for a
 US share `"type": "stock", "timezone": "America/New_York", "session": "0930-1600"`. Without them the market counts as
 one that trades round the clock, in UTC: its days, weeks and months are cut in the wrong place, `hour` and `dayofweek`
-are UTC's, and the result says so. The close of a US share's day, for example, would reach a script with the first bar of
-the next trading day in place of the day's own last bar.
+are UTC's, and the result says so. A script that asks for a US share's daily close, for example, would get it one bar
+late: with the next day's first bar, not with the day's own last one. All of it for a US share, with its lot size and
+price step: `"syminfo": {"type": "stock", "timezone": "America/New_York", "session": "0930-1600", "mintick": 0.01, "qty_step": 1}`.
 
 | `syminfo` | what it is |
 |---|---|
-| `type` | the kind of market, as `syminfo.type` has it: `stock`, `fund`, `futures`, `forex`, `cfd`, `index`, `crypto`, ... It belongs to the hours: a share's day ends with its last bar, also when it ends early, and a coin's doesn't |
+| `type` | the kind of market, as `syminfo.type` has it: `stock`, `fund`, `futures`, `forex`, `cfd`, `index`, `crypto`, ... Name it together with the hours: only then does a share's short day end with its last bar |
 | `timezone` | the exchange's time zone (`syminfo.timezone`), such as `America/New_York` |
 | `session` | the hours in that zone: `0930-1600` (Monday to Friday), `1700-1600` (the day begins on the evening before), `1700-1600:1234567` (with its days, 1 is Sunday) or `24x7` |
 | `session_kind`, `regular_hours` | for a file with early and late trade: `extended`, and the hours without it, `0930-1600`; `session` is then what the bars cover, `0400-2000` |
@@ -421,10 +422,17 @@ in the server's working directory — and the tool returns a compact result inst
   "instrument": { ... }, "summary": { ... },
   "applied_inputs": { ... }, "applied_overrides": { ... }, "applied_runtime": { ... },
   "elapsed_seconds": 0.0008, "total_trades": 73,
-  "report_path": "...", "report_path_in_container": "/work/report.json",
+  "report_path": "report.json", "report_path_in_container": "/work/report.json",
   "truncated": true, "note": "...", "_meta": { ... }
 }
 ```
+
+`report_path` is the file as you open it: its whole path with npm, its path in the mounted folder with Docker, and there
+the whole path, too, if you name that folder: `-e PINEFORGE_HOST_WORKDIR="$PWD"`. It is `null` where the file could not be
+written; the first entry of `warnings` says why. The inline limit is `PINEFORGE_MAX_INLINE_BYTES`.
+
+If no commission was paid, `warnings` says that the profit is before commission. A sweep says there, too, which of its
+combinations gave the very same result.
 
 A price file of a million bars or of ten million goes in the same way, by its path: the
 server reads it piece by piece. Two lists of so long a run no longer pass through its memory:
@@ -439,25 +447,9 @@ Summary, metrics and what was applied are in the result as always. On a computer
 processors, ten million one-minute bars (500 MB) took 26 seconds and 121 MB of the server's
 memory, a million took 8 seconds.
 
-In the Docker image, always pass an absolute `report_path` under `/work`: the file
-then lands in your mounted folder. Without it the report is written under `/app`,
-inside the container, and disappears with it. (`report_path` and the `note` text are
-computed relative to the container's working directory, so trust the file you find in
-your mounted folder, not those strings.) The inline limit is `PINEFORGE_MAX_INLINE_BYTES`.
-
-To get a correct absolute host path back in `report_path`, run the server with `/work`
-as its working directory and give it the host side of the mount in
-`PINEFORGE_HOST_WORKDIR`. The image's entrypoint is a path relative to `/app`, so this
-takes an explicit `--entrypoint`; relative tool paths then resolve inside the mount too:
-
-```bash
-docker run --rm -i -v "$PWD:/work" -w /work -e PINEFORGE_HOST_WORKDIR="$PWD" \
-  --entrypoint node ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest /app/dist/index.local.js
-```
-
-With the plain `docker run` of [Install](#install) (working directory `/app`),
-`PINEFORGE_HOST_WORKDIR` still makes `report_path` absolute, but wrong: it is joined
-with the report's path relative to `/app`.
+**Coming from an earlier version.** Up to 0.9.55 the Docker image worked in a folder of its own, `/app`: a file without
+`/work/` in front of it was looked for there, and a report without a `report_path` was lost with the container, though the
+answer said that it lay in your folder. Paths that begin with `/work/` mean what they meant.
 
 ## `backtest_pine_grid` — parameter sweep
 
@@ -529,12 +521,12 @@ stratified sample of 30.
   "tradingview_trades": "Trade number,Type,Date and time,Signal,Price USDT,...",
   "symbol": "BINANCE:ETHUSDT.P",          // TradingView ticker
   "timeframe": "15",                      // TradingView resolution: 1, 5, 15, 60, 240, 1D, ...
-  "range_start": "2025-04-01T00:00:00Z",  // first bar TradingView computed (UTC unless an offset is given)
+  "range_start": "2025-04-01T00:00:00Z",  // first bar TradingView computed (by the chart's clock unless an offset is given)
   "chart_timezone": "Asia/Taipei",        // the timezone TradingView printed the trade times in
   "syminfo": { "qty_step": 0.001 },       // the symbol's lot size (here only an example); the tool asks when it is missing
 
   // Optional:
-  "range_end": "2025-10-01T00:00:00Z",    // default: the export's last row
+  "range_end": "2025-10-01T00:00:00Z",    // the last bar of your test on TradingView; default: the export's last row
   "inputs": { "Fast Length": 8 },         // TradingView's Inputs tab, as in backtest_pine
   "strategy_overrides": { "commission_value": 0.04 },  // TradingView's Properties tab (list_engine_params)
   "runtime": { "bar_magnifier": true },   // list_engine_params runtime args
@@ -549,20 +541,31 @@ stratified sample of 30.
 | `tradingview_trades` | "List of trades" CSV text (columns `Trade number`, `Type`, `Date and time`, a `Price` column), or the XLSX report as base64 |
 | `symbol` | TradingView ticker; required unless the XLSX states it or you pass bars |
 | `timeframe` | TradingView resolution; required unless the XLSX states it |
-| `range_start` | ISO 8601 date or datetime of the first bar of the backtest; required unless the XLSX states it |
-| `range_end` | optional; default: the export's last row (the result says so) |
+| `range_start` | ISO 8601 date or datetime of the first bar of the backtest, by the chart's clock (`chart_timezone`) unless it has an offset; required unless the XLSX states it. The result says how it read each time (`times_read`) |
+| `range_end` | the last bar of your test on TradingView, by the chart's clock (`chart_timezone`) unless it has an offset; a day alone is the whole of that day (today: until now); optional, but only with it is every trade of the range compared. Without it only the trades of your list are, and the result says how many the strategy makes before and after them (`compared.trades_before`, `compared.trades_after`), each compared with nothing. Prices that the server fetched itself end with your list, so what comes after it is `null` then |
+| `compare_from` | only for a list that has lost its older trades (TradingView's chart page keeps the newest 9,000): its first entry, ISO 8601, by the chart's clock (`chart_timezone`) unless it has an offset. With `range_end` every trade from there on is compared, and the run still begins at `range_start`. Where a list may have been cut, `warnings` says so and names the value |
 | `chart_timezone` | IANA name of the timezone the trade times are printed in (`UTC+8` style offsets are accepted); required unless the export states it; TradingView's "Exchange" setting is not guessed |
 | `inputs`, `strategy_overrides`, `runtime` | optional, the same keys as `backtest_pine` |
 | `max_mismatches` | optional, default 10, at most 50 |
 | `syminfo` | what you state of the instrument (`qty_step`, `mintick`, ..., and the [trading hours](#trading-hours) of a market that closes), as in `backtest_pine`: beside what your XLSX report states, all that the run uses. The tool asks for the lot size and the price step where they are missing |
 | `ohlcv_csv` / `ohlcv_csv_path` | your bars, so any market works: `timestamp,open,high,low,close,volume` (epoch ms) or TradingView's chart export `time,open,high,low,close,Volume`, with its times as in [the price file](#the-price-file); paths follow the [`backtest_pine` rules](#filesystem-scope) |
-| `magnifier_ohlcv_csv` / `magnifier_ohlcv_csv_path` | optional 1-minute bars for a declared bar magnifier, covering the first chart bar's open through the last chart bar's close; same formats, limits and path rules as `ohlcv_csv` / `ohlcv_csv_path` |
+| `magnifier_ohlcv_csv` / `magnifier_ohlcv_csv_path` | optional 1-minute bars for a declared bar magnifier, covering the first chart bar's open through the last chart bar's close: on a chart below a day the check goes only as far as they do, and says so; same formats, limits and path rules as `ohlcv_csv` / `ohlcv_csv_path` |
 
 **Coming from an earlier version.** Up to 0.9.53 a time without an offset in your price file (`2025-12-01T13:15:00`)
 was read by the clock of the computer that the server ran on, so on another computer the same file got another grade.
 Now it counts by the `timezone` that you state in `syminfo`, a coin's by UTC. Where you state none it is refused, on a
 computer whose clock is UTC, too, and the refusal shows the time as it has to be written: with its offset (`+08:00`, or
 `Z` for UTC). TradingView's own chart export has always had one, or seconds since 1970.
+
+Up to 0.9.55 a check left out every trade that the strategy makes before the first or after the last entry of your list, with
+`range_end`, too, and said nothing of it: a list of three trades could be "excellent" for a year with 17. Now a stated range
+is graded whole, so the same call can give a lower tier. Without one the first and the last trade of your list count like every
+other; a list whose last trade had no partner could be "excellent".
+
+Up to 0.9.55 `range_start` and `range_end` without an offset were UTC. Times without an offset are the chart's now, like the
+times in your list, and the result says how it read each one. A day alone as `range_end` was its beginning, so the last day was
+left out; it is the whole of that day now, and today is taken until now. To keep the old reading, name the time and write `Z`
+behind it (`2025-04-01T00:00:00Z`), or write `2025-04-01Z` for the beginning of that day.
 
 **Limits** (refused with a plain error above them):
 
@@ -623,14 +626,13 @@ not document this layout, so sheet and key names are matched loosely and unknown
 are ignored.
 
 **Result.** A plain-text block and the same data as JSON (`structuredContent`): the
-tier and what it means, every check with its value and thresholds, how many trades
-matched and how many are TradingView-only or PineForge-only, the first mismatches side
+tier, what it means and which trades it covers (`compared`), every check with its value and thresholds, how many trades
+matched and how many are TradingView-only or PineForge-only, the warnings, the first mismatches side
 by side with a hint where the data shows one (window edge, a position open at the range
 end, size, commission or slippage, timezone), a timezone check, the window, and the
 engine, codegen and grader versions. Trades pair when they have the same direction, an
-entry within one hour and an entry price within 0.15 %. If most matched trades sit at the
-same non-zero offset, or another timezone matches clearly more trades, the result says
-so; the tier stays the one under the timezone you gave.
+entry at the same minute and an entry price within 0.15 %. If another timezone matches
+clearly more trades, the result says so; the tier stays the one under the timezone you gave.
 
 **Tiers**, as `verify_corpus.py` of v2.0.0 grades them. Count Δ is the trades that only one
 side has, over the longer list; the p90 values are 90th percentiles over matched trades;
@@ -664,7 +666,7 @@ Writes a backtest-ready CSV (header `timestamp,open,high,low,close,volume`,
 timestamp = open time in UNIX ms UTC) from Binance's public endpoints. No
 auth required. Requests > 1000 bars are paginated
 automatically. `output_path` follows the same rules as `ohlcv_csv_path`: in Docker
-use an absolute path under `/work`; with npx it must stay inside the working
+it counts from the folder mounted at `/work`; with npx it must stay inside the working
 directory unless `PINEFORGE_ALLOW_ANYWHERE=1`.
 
 ```jsonc
@@ -752,7 +754,7 @@ export PINEFORGE_ALLOW_ANYWHERE=1
 ```
 
 The Docker image sets `PINEFORGE_ALLOW_ANYWHERE=1` itself (the container is the
-sandbox), so any path is accepted there — use absolute `/work/...` paths.
+sandbox), so any path is accepted there; only what lies under `/work` is yours and stays.
 
 ## Other env vars
 
@@ -765,7 +767,7 @@ sandbox), so any path is accepted there — use absolute `/work/...` paths.
 | `PINEFORGE_PARITY_TIMEOUT_MS`   | `600000` | Time limit of one `check_tradingview_parity` run (transpile, compile, backtest, grading) |
 | `PINEFORGE_BINANCE_TIMEOUT_MS`  | `20000` | Time limit of each request to Binance (klines page, exchangeInfo); a backtest with a `symbol` that cannot reach Binance still runs, on what you state, and says that nothing can be told |
 | `PINEFORGE_BINANCE_SPOT_URL` / `PINEFORGE_BINANCE_FAPI_URL` | `https://api.binance.com` / `https://fapi.binance.com` | Base URLs of Binance's spot and USD-M public APIs (klines, exchangeInfo): a mirror or proxy where api.binance.com is not reachable |
-| `PINEFORGE_HOST_WORKDIR`        | unset | Docker: the host dir mounted at `/work`; when set, `report_path` is an absolute host path — correct only when the server runs with `/work` as its working directory (see the end of [`backtest_pine` example](#backtest_pine-example)) |
+| `PINEFORGE_HOST_WORKDIR`        | unset | Docker: the folder on your computer that is mounted at `/work`; with it `report_path` in an answer is the file's whole path there |
 
 With Docker, pass these as `-e NAME=value`.
 

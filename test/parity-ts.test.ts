@@ -11,7 +11,7 @@ import {
   canonicalTimezone,
   wallToUtcMs,
   formatWall,
-  parseIsoUtc,
+  typedTimeMs,
   exportSpan,
   excelSerialToWall,
   settingsFromProperties,
@@ -239,12 +239,14 @@ test("wall clock and instants across DST", () => {
   assert.equal(formatWall(Date.UTC(2025, 2, 31, 0, 15), "Asia/Taipei"), "2025-03-31 08:15");
 });
 
+const onUtc = (raw: string) => typedTimeMs(raw, "range_start", "UTC");
+
 test("ISO range inputs", () => {
-  assert.equal(parseIsoUtc("2025-04-01", "range_start"), Date.UTC(2025, 3, 1));
-  assert.equal(parseIsoUtc("2025-04-01T08:00", "range_start"), Date.UTC(2025, 3, 1, 8));
-  assert.equal(parseIsoUtc("2025-04-01T08:00:00+08:00", "range_start"), Date.UTC(2025, 3, 1, 0));
-  assert.equal(parseIsoUtc("2025-04-01 08:00:00Z", "range_start"), Date.UTC(2025, 3, 1, 8));
-  assert.throws(() => parseIsoUtc("April 1", "range_start"), /range_start 'April 1' is not an ISO 8601/);
+  assert.equal(onUtc("2025-04-01"), Date.UTC(2025, 3, 1));
+  assert.equal(onUtc("2025-04-01T08:00"), Date.UTC(2025, 3, 1, 8));
+  assert.equal(onUtc("2025-04-01T08:00:00+08:00"), Date.UTC(2025, 3, 1, 0));
+  assert.equal(onUtc("2025-04-01 08:00:00Z"), Date.UTC(2025, 3, 1, 8));
+  assert.throws(() => onUtc("April 1"), /range_start 'April 1' is not an ISO 8601/);
 });
 
 test("export span: first entry and last row in the chart timezone", () => {
@@ -309,7 +311,8 @@ test("result text: tier, checks, counts, mismatches, timezone, versions, methodo
   assert.match(text, /Timezone: Every matched trade sits 8 h later/);
   assert.match(text, /Timezone: read in Asia\/Taipei, 5 trades match instead of 0 under UTC; the tier above uses UTC\./);
   assert.match(text, /Window: first bar 2020-01-01 00:00 UTC, range end 2025-04-01 00:00 UTC, set by tape\./);
-  assert.match(text, /Warnings:\n- Something else\.\nBars: your file\./);
+  assert.match(text, /0 PineForge-only\.\n\nWarnings:\n- Something else\.\n\nMismatches \(first 1, /); // what explains the differences goes before them
+  assert.match(text, /set by tape\.\nBars: your file\./);
   assert.equal(text.match(/sits 8 h later/g)?.length, 1);
   assert.match(text, /Engine 1\.3\.0, codegen 1\.3\.0, grader pineforge-engine v1\.2\.0 scripts\/verify_corpus\.py \(sha256 431452ec\)/);
   assert.match(text, /Methodology: https:\/\/pineforge\.dev\/en\/methodology\//);
@@ -397,14 +400,74 @@ test("XLSX Properties in a DST fold merge with the matching explicit instant", (
   assert.equal(syd.rangeStartMs, 1743867000000);
 });
 
+/** What becomes of the three times that a caller types, on a chart with this clock. */
+const typed = (chart_timezone: string, times: { range_start: string; range_end?: string; compare_from?: string }, exp = {}, now?: number) => {
+  const s = resolveSettings({ timeframe: "15", chart_timezone, ...times }, exp, { symbolRequired: false, now });
+  return { ms: [s.rangeStartMs, s.rangeEndMs, s.compareFromMs], read: s.timesRead };
+};
+
+test("a time typed without an offset is the one that the chart's clock shows; an offset always wins; each has its reading", () => {
+  assert.deepEqual(typed("America/New_York", { range_start: "2025-01-06", range_end: "2025-12-31 15:30", compare_from: "2025-07-01T09:30" }), {
+    ms: [Date.UTC(2025, 0, 6, 5), Date.UTC(2025, 11, 31, 20, 30), Date.UTC(2025, 6, 1, 13, 30)],
+    read: { range_start: "2025-01-06T00:00:00-05:00 (America/New_York)", range_end: "2025-12-31T15:30:00-05:00 (America/New_York)", compare_from: "2025-07-01T09:30:00-04:00 (America/New_York)" } });
+  assert.deepEqual(typed("Asia/Taipei", { range_start: "2025-01-06Z", range_end: "2025-12-31T20:30:00Z", compare_from: "2025-07-01T15:30+02:00" }), {
+    ms: [Date.UTC(2025, 0, 6), Date.UTC(2025, 11, 31, 20, 30), Date.UTC(2025, 6, 1, 13, 30)],
+    read: { range_start: "2025-01-06T08:00:00+08:00 (Asia/Taipei)", range_end: "2026-01-01T04:30:00+08:00 (Asia/Taipei)", compare_from: "2025-07-01T21:30:00+08:00 (Asia/Taipei)" } });
+  assert.deepEqual(typed("UTC", { range_start: "2025-01-06 08:15" }), { ms: [Date.UTC(2025, 0, 6, 8, 15), null, null], read: { range_start: "2025-01-06T08:15:00Z (UTC)" } });
+  // The range of an XLSX report is written by the same clock.
+  const exp = { range_start_wall: "2025-01-06 09:30", range_end_wall: "2025-12-31 15:30" };
+  assert.deepEqual(typed("America/New_York", { range_start: "2025-01-06 09:30", range_end: "2025-12-31T15:30" }, exp).ms, [Date.UTC(2025, 0, 6, 14, 30), Date.UTC(2025, 11, 31, 20, 30), null]);
+  assert.throws(() => typed("America/New_York", { range_start: "2025-01-06" }, exp), { kind: "conflicting_setting", message: "range_start: you passed \"2025-01-06T00:00:00-05:00 (America/New_York)\", " +
+    "the export's Properties say \"2025-01-06 09:30 (America/New_York)\". Pass the value TradingView ran with, or leave it out." });
+});
+
+test("a typed hour that the clocks skip is refused, one that they show twice is the first of the two and says so; a day alone begins with its first moment", () => {
+  for (const [zone, time, utc] of [["America/New_York", "2025-03-09 02:30", "2025-03-09T02:30:00Z"], ["Europe/Berlin", "2025-03-30T02:00:00", "2025-03-30T02:00:00Z"], ["America/Santiago", "2025-09-07T00:30", "2025-09-07T00:30:00Z"]] as const) {
+    assert.throws(() => typed(zone, { range_start: "2025-01-01", range_end: time }), { kind: "bad_range",
+      message: `range_end '${time}' is a time that the clocks of ${zone} never show: they are put forward in that night. Write it with its offset, such as ${utc} if it is UTC.` });
+  }
+  const twice = (range_start: string, zone = "America/New_York") => { const { ms, read } = typed(zone, { range_start }); return [ms[0], read.range_start]; };
+  assert.deepEqual(twice("2025-11-02 01:30"), [Date.UTC(2025, 10, 2, 5, 30), "2025-11-02T01:30:00-04:00 (America/New_York), the first of the two times that the clocks show it"]);
+  assert.deepEqual(twice("2025-11-02T01:30-05:00"), [Date.UTC(2025, 10, 2, 6, 30), "2025-11-02T01:30:00-05:00 (America/New_York), the second of the two times that the clocks show it"]);
+  assert.deepEqual(twice("2025-11-02 02:00"), [Date.UTC(2025, 10, 2, 7), "2025-11-02T02:00:00-05:00 (America/New_York)"]);
+  // Midnight is skipped in Santiago on the first day of its summer time, so the day begins at one.
+  assert.deepEqual(twice("2025-09-07", "America/Santiago"), [Date.UTC(2025, 8, 7, 4), "2025-09-07T01:00:00-03:00 (America/Santiago)"]);
+});
+
+test("a day alone as the end is the whole of that day by the chart's clock, also where the clocks change on it or behind it; a time beside it is that time", () => {
+  const end = (zone: string, range_end: string) => { const { ms, read } = typed(zone, { range_start: "2025-01-01", range_end }); return [ms[1], read.range_end]; };
+  for (const [zone, day, behind] of [
+    ["Asia/Taipei", "2025-01-31", Date.UTC(2025, 0, 31, 16)], ["UTC", "2025-02-28", Date.UTC(2025, 2, 1)], ["America/New_York", "2025-12-31", Date.UTC(2026, 0, 1, 5)],
+    ["America/New_York", "2025-03-09", Date.UTC(2025, 2, 10, 4)], ["America/New_York", "2025-11-02", Date.UTC(2025, 10, 3, 5)], // 23 hours, and 25
+    ["America/Santiago", "2025-09-06", Date.UTC(2025, 8, 7, 4)], ["America/Santiago", "2025-04-05", Date.UTC(2025, 3, 6, 4)], // the next day begins at one; the day's last hour comes twice
+  ] as const) assert.deepEqual(end(zone, day), [behind - 1, `${day} = the end of that day in ${zone}`]);
+  assert.deepEqual(end("Asia/Taipei", "2025-01-31T00:00"), [Date.UTC(2025, 0, 30, 16), "2025-01-31T00:00:00+08:00 (Asia/Taipei)"]);
+  assert.deepEqual(end("Asia/Taipei", "2025-01-31Z"), [Date.UTC(2025, 0, 31), "2025-01-31T08:00:00+08:00 (Asia/Taipei)"]);
+  assert.deepEqual(typed("Asia/Taipei", { range_start: "2025-01-31", range_end: "2025-01-31", compare_from: "2025-01-31" }).ms, [Date.UTC(2025, 0, 30, 16), Date.UTC(2025, 0, 31, 16) - 1, Date.UTC(2025, 0, 30, 16)]);
+  assert.throws(() => end("Asia/Taipei", "2025-02-30"), { kind: "bad_range", message: "range_end '2025-02-30' is not a valid date and time." });
+});
+
+test("today alone as the end goes as far as now, by the chart's clock; a day that is over or still to come has its whole length", () => {
+  const at = (now: number) => { const { ms, read } = typed("Asia/Taipei", { range_start: "2025-01-01", range_end: "2025-01-31" }, {}, now); return [ms[1], read.range_end]; };
+  const whole = [Date.UTC(2025, 0, 31, 16) - 1, "2025-01-31 = the end of that day in Asia/Taipei"], noon = Date.UTC(2025, 0, 31, 4);
+  assert.deepEqual([at(noon), at(Date.UTC(2025, 0, 30, 16))], [[noon, "2025-01-31 = that day until now, 2025-01-31T12:00:00+08:00 (Asia/Taipei)"],
+    [Date.UTC(2025, 0, 30, 16), "2025-01-31 = that day until now, 2025-01-31T00:00:00+08:00 (Asia/Taipei)"]]);
+  assert.deepEqual([at(Date.UTC(2025, 0, 30, 16) - 1), at(Date.UTC(2025, 0, 31, 16) - 1), at(Date.UTC(2025, 1, 3))], [whole, whole, whole]);
+});
+
+test("times in the wrong order: the refusal shows how each was read", () => {
+  assert.throws(() => typed("Asia/Taipei", { range_start: "2025-04-01T00:00:00Z", range_end: "2025-03-31" }), { kind: "bad_range",
+    message: "range_end must be after range_start: range_start read as 2025-04-01T08:00:00+08:00 (Asia/Taipei); range_end 2025-03-31 = the end of that day in Asia/Taipei." });
+});
+
 test("ISO ranges: calendar, clock and offset fields are checked, never rolled over", () => {
   for (const bad of ["2025-02-30", "2025-13-01", "2025-00-10", "2025-04-31T00:00", "2025-04-01T24:00",
                      "2025-04-01T23:60", "2025-04-01T23:59:60", "2025-04-01T08:00+25:99", "2025-04-01T08:00+14:30",
                      "2023-02-29", "1899-12-31"]) {
-    assert.throws(() => parseIsoUtc(bad, "range_start"), (e: unknown) => e instanceof ParityInputError && e.kind === "bad_range", bad);
+    assert.throws(() => onUtc(bad), (e: unknown) => e instanceof ParityInputError && e.kind === "bad_range", bad);
   }
-  assert.equal(parseIsoUtc("2024-02-29", "range_start"), Date.UTC(2024, 1, 29));
-  assert.equal(parseIsoUtc("2025-04-01T23:59:59-14:00", "range_start"), Date.UTC(2025, 3, 2, 13, 59, 59));
+  assert.equal(onUtc("2024-02-29"), Date.UTC(2024, 1, 29));
+  assert.equal(onUtc("2025-04-01T23:59:59-14:00"), Date.UTC(2025, 3, 2, 13, 59, 59));
 });
 
 test("XLSX cell references outside the grid, over-wide rows and the expanded-cell budget are refused before allocation", async () => {

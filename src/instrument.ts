@@ -336,12 +336,20 @@ export function toldWarning(told: Told, user: UserSyminfo = {}, fileStep?: numbe
   return `${toldText(open)}. You have not stated that, so this run did not use it` +
     (step === undefined ? "" : `; for the price step it used ${DEFAULT_PRICE_STEP}, the engine's own default`) +
     (other ? ", and rounded every fill to that" : "") +
-    (other && step < DEFAULT_PRICE_STEP ? ` (a price below ${DEFAULT_PRICE_STEP} fills at 0)` : "") +
+    (other && step < DEFAULT_PRICE_STEP ? ` ${FILLS_AT_ZERO}` : "") +
     (step !== undefined && fileStep !== undefined && fileStep !== step ? `. The prices in your file are multiples of ${fileStep}` : "") +
     `. If it holds for your bars, pass \`"syminfo": ${JSON.stringify({ ...user, ...open.facts })}\`.`;
 }
 
 // ─── Warnings ─────────────────────────────────────────────────────────────
+
+const FILLS_AT_ZERO = "(far lower prices fill at 0)";
+
+/** Beside no trades at all, where the run used the engine's own price step and the prices go so low that they fill at 0. */
+export function noTradesByStep({ belowStep }: Pick<Resolution, "belowStep">): string[] {
+  return belowStep
+    ? [`This run has no trades, and the price step can be the reason: it was ${DEFAULT_PRICE_STEP}, and far lower prices count as 0. The step to state stands below.`] : [];
+}
 
 /** The warning for an instrument whose lot grid is unknown (docs: "what unresolved means"). */
 export function unresolvedWarning(label: string, reason: string): string {
@@ -624,6 +632,8 @@ export interface Resolution {
   noHours?: string;
   /** The step in which the file's prices move; measured only where no tick size is stated. */
   fileStep?: number;
+  /** The run rounds to the engine's own price step, and some price in the file is nearer to 0 than to that. */
+  belowStep?: boolean;
 }
 
 /** `syminfo: {}` says nothing. */
@@ -657,40 +667,46 @@ export async function settleInstrument(input: {
       `${dropped.join(", ")}; the engine's default applies to them`,
     );
   }
-  const fileStep = instrument.mintick !== undefined || input.pricesPath === undefined ? undefined : await csvPriceStep(input.pricesPath);
+  const { step: fileStep, lowest = Infinity } = instrument.mintick !== undefined || input.pricesPath === undefined ? {} : await csvPrices(input.pricesPath);
   const told = input.told && toldWarning(input.told, user, fileStep);
   if (told !== undefined) warnings.push(told);
   if (instrument.mintick === undefined && input.told?.facts.mintick === undefined &&
       (fileStep === undefined ? instrument.resolved : fileStep !== DEFAULT_PRICE_STEP)) {
     warnings.push(
       `the instrument has no mintick, so the engine's default tick of ${DEFAULT_PRICE_STEP} applies and rounds every fill to it ` +
-      "(a price below 0.01 fills at 0): pass `syminfo.mintick`" +
+      `${FILLS_AT_ZERO}: pass \`syminfo.mintick\`` +
       (fileStep === undefined ? "" : `. The prices in the file are multiples of ${fileStep}; if that is the symbol's price step: ` +
         `\`"syminfo": ${JSON.stringify({ ...user, mintick: fileStep })}\``),
     );
   }
   const noHours = hoursWarning(instrument, input.named !== undefined || input.told?.facts.type === "crypto");
-  if (noHours !== undefined) warnings.push(noHours);
+  if (noHours !== undefined) warnings.unshift(noHours); // it moves the most trades
   return {
     instrument, warnings,
     ...(input.told ? { told: input.told } : {}), ...(noHours === undefined ? {} : { noHours }), ...(fileStep === undefined ? {} : { fileStep }),
+    ...(lowest < DEFAULT_PRICE_STEP / 2 ? { belowStep: true } : {}),
   };
 }
 
-/** The step in which the opens, highs, lows and closes of a CSV move (src/parity/price-step.ts). */
-async function csvPriceStep(csvPath: string): Promise<number | undefined> {
+/** The step in which the opens, highs, lows and closes of a CSV move (src/parity/price-step.ts), and the lowest of them. */
+async function csvPrices(csvPath: string): Promise<{ step?: number; lowest?: number }> {
   const step = priceStep();
+  let lowest = Infinity;
   let places: number[] | undefined;
   for await (const lines of linesOf(csvPath)) for (const line of lines) {
     if (places === undefined) {
       places = ["open", "high", "low", "close"].map((name) => placeOf(line, name)).filter((at) => at >= 0);
-      if (places.length === 0) return undefined;
+      if (places.length === 0) return {};
       continue;
     }
     const cells = cellsOf(line);
-    for (const at of places) if (cells[at] !== undefined) step.add(cells[at].trim());
+    for (const at of places) if (cells[at] !== undefined) {
+      const price = cells[at].trim();
+      step.add(price);
+      if (price !== "" && Number(price) < lowest) lowest = Number(price);
+    }
   }
-  return step.value();
+  return { step: step.value(), lowest };
 }
 
 /** What Binance's public list can tell of a symbol. Whoever has stated all of it needs no look. */

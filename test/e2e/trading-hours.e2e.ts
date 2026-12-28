@@ -41,6 +41,8 @@ interface Market {
   evening?: "yesterday" | "last";
   /** The length of a bar, 60 where it isn't given. */
   minutes?: number;
+  /** The length of a day's first bar, where it is another one. */
+  begins?: number;
   bars: number;
   closed?: number[];
   /** Days that end early, with their bars. */
@@ -72,7 +74,7 @@ const EARLY_AND_LATE: Market = {
 const NAMED_DAYS = { session_holidays: US_SHARE.closed!, session_corrections: Object.keys(US_SHARE.short!).map((date) => [Number(date), "0930-1300"]) };
 
 /** The bars of a market from 1 October to 30 December 2025, and the openings at which its days' values have to show. */
-function made(name: string, { syminfo, opens: [hour, minute], evening, minutes = 60, bars, closed = [], short = {} }: Market) {
+function made(name: string, { syminfo, opens: [hour, minute], evening, minutes = 60, begins = minutes, bars, closed = [], short = {} }: Market) {
   const days: number[][] = [], dates = new Map<number, string>();
   let last = Date.UTC(2025, 8, 30);
   for (let day = Date.UTC(2025, 9, 1); day <= Date.UTC(2025, 11, 30); day += 86_400_000) {
@@ -82,7 +84,7 @@ function made(name: string, { syminfo, opens: [hour, minute], evening, minutes =
     const first = wallToUtcMs(eve.getUTCFullYear(), eve.getUTCMonth() + 1, eve.getUTCDate(), hour, minute, syminfo.timezone);
     last = day;
     dates.set(first, date.toISOString().slice(0, 10));
-    days.push(Array.from({ length: short[number] ?? bars }, (_, i) => first + i * minutes * 60_000));
+    days.push(Array.from({ length: short[number] ?? bars }, (_, i) => first + (i && begins + (i - 1) * minutes) * 60_000));
   }
   if (days.length % 2) days.pop(); // an even number of fills leaves nothing open at the end
   const price = (i: number) => (100 + 7 * Math.sin(i / 11) + i * 0.7).toFixed(2); // rises with every bar, so no two days close alike
@@ -119,10 +121,13 @@ async function call(name: string, args: Record<string, unknown>) {
   const r = await client.callTool({ name, arguments: { source: PINE, ...args } }, undefined, { timeout: 600_000 });
   return { isError: r.isError === true, text: (r.content as Array<{ text?: string }>).map((c) => c.text ?? "").join("\n") };
 }
-async function backtest(bars: { path: string }, syminfo: object) {
-  const r = await call("backtest_pine", { ohlcv_csv_path: map(bars.path), syminfo });
+/** One run. These scripts pay no commission, so its last warning says that the profit is before costs; `warnings` are the others, if there are any. */
+async function backtest(bars: { path: string }, syminfo: object, source = PINE) {
+  const r = await call("backtest_pine", { source, ohlcv_csv_path: map(bars.path), syminfo });
   assert.equal(r.isError, false, r.text.slice(0, 600));
-  return JSON.parse(r.text) as Record<string, any>;
+  const answer = JSON.parse(r.text) as Record<string, any>;
+  assert.match(answer.warnings.pop(), /^The profit is before commission: /);
+  return { ...answer, warnings: answer.warnings.length ? answer.warnings : undefined } as Record<string, any>;
 }
 /** When the closed trades were filled, in order. */
 const filled = (trades: Array<{ entry_time: number; exit_time: number }>) => trades.flatMap((t) => [t.entry_time, t.exit_time]).sort((a, b) => a - b);
@@ -235,20 +240,15 @@ if session.ispostmarket and not session.ispostmarket[1]
 `;
   // The bars of 09:30 and 16:00 give the signals, so the fills are at 10:00 and at 16:30.
   const fills = bars.days.flatMap((day) => [day[12]!, day[25]!]);
-  const run = async (syminfo: object) => {
-    const r = await call("backtest_pine", { source: pine, ohlcv_csv_path: map(bars.path), syminfo });
-    assert.equal(r.isError, false, r.text.slice(0, 600));
-    return JSON.parse(r.text) as Record<string, any>;
-  };
-  const r = await run(EARLY_AND_LATE.syminfo);
+  const r = await backtest(bars, EARLY_AND_LATE.syminfo, pine);
   assert.deepEqual([filled(r.trades), r.warnings], [fills, undefined]);
   const graded = await check(EARLY_AND_LATE.syminfo, bars, { pine, fills, timeframe: "30" });
   assert.deepEqual([graded.data?.tier, graded.data?.matched, graded.data?.warnings], ["excellent", fills.length / 2, []], graded.text.slice(0, 900));
   // Whoever names the regular hours alone gets the engine's note, which names both fields.
-  assert.match((await run(US_SHARE.syminfo)).warnings.join("\n"), /^The engine's note bars_outside_named_hours: .*session_kind/);
+  assert.match((await backtest(bars, US_SHARE.syminfo, pine)).warnings.join("\n"), /^The engine's note bars_outside_named_hours: .*session_kind/);
 });
 
-test(`${TOOL}: a US share is graded with its hours, with and without named days; without its hours it misses trades, and the result says why`, async () => {
+test(`${TOOL}: a US share is graded with its hours, with and without named days; without its hours it misses trades, and the result says why; its last bar lasts an hour, also where the days begin with half of one`, async () => {
   for (const syminfo of [US_SHARE.syminfo, { ...US_SHARE.syminfo, ...NAMED_DAYS }]) {
     const { data, text } = await check(syminfo);
     assert.deepEqual([data?.tier, data?.matched, data?.unmatched_tradingview, data?.unmatched_pineforge], ["excellent", share.fills.length / 2, 0, 0], text.slice(0, 900));
@@ -258,6 +258,15 @@ test(`${TOOL}: a US share is graded with its hours, with and without named days;
   assert.equal(data?.ok, true, text.slice(0, 900));
   assert.notEqual(data!.tier, "excellent");
   assert.ok((data!.warnings as string[]).includes(NO_HOURS), text.slice(0, 900));
+
+  // Bars at 9:30, 10:00, 11:00 up to 15:00, and one trade more in TradingView's list, half an hour or an hour behind the last opening: inside the last bar, or behind the prices.
+  const halves = made("half-an-hour-first", { ...US_SHARE, begins: 30 }), behind = "Entered after PineForge's last bar.";
+  for (const [minutes, hint, said] of [[30, null, 0], [60, behind, 1]] as const) {
+    const entry = halves.last + minutes * 60_000, last = entry + 86_400_000, price = (ms: number) => halves.price(Math.min(ms, halves.last));
+    const more = await check(US_SHARE.syminfo, { ...halves, last, price }, { fills: [...halves.fills, entry, last] });
+    assert.deepEqual([more.data?.matched, (more.data?.mismatches as any[])?.map((m) => [m.kind, m.hint]), (more.data?.warnings as string[])?.filter((w) => w.includes("can't match")).length],
+      [halves.fills.length / 2, [["unmatched_tradingview", hint]], said], `${minutes}: ${more.text.slice(0, 1200)}`);
+  }
 });
 
 /** What an answer says of the hours that it was given: its refusal, or the warnings of a run that went on. */

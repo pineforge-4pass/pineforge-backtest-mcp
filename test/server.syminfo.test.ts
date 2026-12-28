@@ -77,7 +77,7 @@ const runner = {
       applied_runtime: { input_tf: "", ...(record ? { syminfo: record } : {}) },
       ...(engineOwnWarnings !== undefined ? { warnings: engineOwnWarnings } : {}),
       elapsed_seconds: 0.1,
-      summary: { total_trades: 1, net_pnl: 1 },
+      summary: { total_trades: 1, net_pnl: 1 - Number(call.overrides?.commission_value ?? 0) },
       trades: tradeQuantities ?? (bigReport ? Array.from({ length: 4000 }, (_, i) => ({ n: i, side: "long", entry_price: 1, exit_price: 2 })) : [{ n: 1 }]),
       ...leftOut, ...(leftOut.trades_left_out ? { trades: undefined } : {}),
     };
@@ -312,8 +312,8 @@ test("nothing given and no sidecar: nothing is passed to the runner (the run is 
   assert.equal("syminfo" in r.data.applied_runtime, false);
   assert.deepEqual(r.data.instrument, { schema: INSTRUMENT_SCHEMA, resolved: false, reason: NO_LOT });
   assert.equal(r.data.warnings.length, 3);
-  assert.match(r.data.warnings[0], /^instrument grid unavailable for bars-\d+\.csv \(TradingView's lot size for this symbol was not given\): order quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from TradingView's/);
-  assert.equal(r.data.warnings[1], NOBODY_SAID);
+  assert.equal(r.data.warnings[0], NOBODY_SAID);
+  assert.match(r.data.warnings[1], /^instrument grid unavailable for bars-\d+\.csv \(TradingView's lot size for this symbol was not given\): order quantity is not floored to a lot size but cut down to six significant digits, so trades can differ from TradingView's/);
   assert.equal(r.data.warnings[2], NOT_APPLIED);
   assert.equal(Object.keys(r.data)[0], "warnings");
   assert.deepEqual(hits, []);
@@ -359,7 +359,7 @@ test("a report too large to return inline still states the instrument and the wa
   assert.equal(none.data.truncated, true);
   assert.equal(none.data.instrument.resolved, false);
   assert.equal(none.data.warnings.length, 3, "the unresolved warning, the market's hours and the plain statement that nothing was applied");
-  assert.equal(none.data.warnings[1], NOBODY_SAID);
+  assert.equal(none.data.warnings[0], NOBODY_SAID);
   assert.match(none.data.warnings[2], /^no instrument was applied/);
 });
 
@@ -384,8 +384,8 @@ test("a tick and a point value alone: the engine keeps no record of them, and th
   assert.deepEqual(handed, [{ mintick: 0.5, pointvalue: 2 }]);
   assert.equal("syminfo" in r.data.applied_runtime, false);
   assert.equal(r.data.warnings.length, 2);
-  assert.match(r.data.warnings[0], /^instrument grid unavailable/);
-  assert.equal(r.data.warnings[1], NOBODY_SAID);
+  assert.equal(r.data.warnings[0], NOBODY_SAID);
+  assert.match(r.data.warnings[1], /^instrument grid unavailable/);
 });
 
 const FLOORED = [0.08166, 0.08032, 0.5, 0.00002].map((qty) => ({ qty }));
@@ -493,7 +493,8 @@ test("a sidecar the CSV no longer matches is not told, and the result says why",
   const r = await call("backtest_pine", { source: PINE, ohlcv_csv_path: out });
   assert.equal(r.isError, false, r.text);
   assert.equal(calls[0]!.syminfoPath, undefined);
-  assert.deepEqual(r.data.warnings.slice(0, 2), [
+  assert.deepEqual(r.data.warnings.slice(0, 3), [
+    NOBODY_SAID,
     NO_LOT_WARNING("stale-4h.csv"),
     "the note beside your CSV was not read: stale-4h.csv.instrument.json was written for bars 1000..3000 and the CSV now holds 5000..6000",
   ]);
@@ -595,6 +596,6 @@ test("backtest_pine_grid warns when the grid is unknown", async () => {
   assert.equal(r.data.instrument.resolved, false);
   assert.equal(calls[0]!.syminfoPath, undefined);
   assert.equal(r.data.warnings.length, 3);
-  assert.equal(r.data.warnings[1], NOBODY_SAID);
+  assert.equal(r.data.warnings[0], NOBODY_SAID);
   assert.match(r.data.warnings[2], /^no instrument was applied/);
 });

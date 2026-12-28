@@ -152,7 +152,7 @@ test("no instrument given: the run is the image's own, without a lot size, and t
   assert.deepEqual(r.instrument, { schema: "pineforge-instrument/v1", resolved: false, reason: NO_LOT });
   assert.equal("syminfo" in r.applied_runtime, false, JSON.stringify(r.applied_runtime));
   assert.equal("syminfo" in r.fingerprint.provenance.runtime, false);
-  assert.deepEqual(r.warnings, [gridWarning("made-4h.csv", NO_LOT), NOBODY_SAID, NOT_APPLIED]);
+  assert.deepEqual(r.warnings, [NOBODY_SAID, gridWarning("made-4h.csv", NO_LOT), NOT_APPLIED]);
 });
 
 test("syminfo given: every order is floored to the lot size, and the result shows what was handed over and what was applied", async () => {
@@ -312,7 +312,7 @@ test("700,000 bars: the equity curve goes into the file that the call names, and
 
   const path = join(WORKDIR, "long.json");
   const named = await tool("backtest_pine", { ...ask, report_path: map(path) });
-  assert.equal(named.warnings, undefined);
+  assert.match(named.warnings.join("\n"), /^The profit is before commission: .*$/); // nothing of the curve
   assert.match(named.report_path, /long\.json$/);
   assert.deepEqual([named.summary, named.metrics, named.trades], [plain.summary, plain.metrics, plain.trades]);
   const whole = JSON.parse(readFileSync(path, "utf8"));

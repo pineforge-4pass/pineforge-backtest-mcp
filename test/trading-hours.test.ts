@@ -47,7 +47,8 @@ const runner = {
     // The engine's own record: no price step, no point value, no time zone and no hours (docker/README.md of the engine).
     const { mintick, pointvalue, timezone, session, ...record } = file ?? {};
     return {
-      engine: "pineforge", applied_inputs: {}, applied_overrides: {}, elapsed_seconds: 0.1, summary: { total_trades: 1, net_pnl: 1 },
+      engine: "pineforge", applied_inputs: {}, applied_overrides: {}, elapsed_seconds: 0.1,
+      summary: { total_trades: 1, net_pnl: 1 - Number(call.overrides?.commission_value ?? 0) },
       applied_runtime: { input_tf: "", ...(file ? { syminfo: records(record) } : {}) },
       ...(notes === undefined ? {} : { diagnostics: { input_bars_processed: 3, warnings: notes } }),
       trades: bigReport ? Array.from({ length: 6000 }, (_, i) => ({ n: i, side: "long", entry_price: 1, exit_price: 2 })) : [{ n: 1, qty: 1 }],

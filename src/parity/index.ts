@@ -31,7 +31,9 @@ export {
   wallToUtcMs,
   formatWall,
   parseWall,
-  parseIsoUtc,
+  momentsOf,
+  writtenTime,
+  typedTimeMs,
   exportSpan,
   type Ticker,
   type ExportSpan,
@@ -43,4 +45,4 @@ export {
   RETENTION_HOSTED,
   type FormatOptions,
 } from "./format.js";
-export { resolveSettings, type ParityArgs, type ResolvedSettings, type Scalar } from "./settings.js";
+export { resolveSettings, howRead, type ParityArgs, type ResolvedSettings, type Scalar } from "./settings.js";
