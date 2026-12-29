@@ -13,14 +13,21 @@ const SIZE_COLUMNS: readonly string[] = ["Position size (qty)", "Size (qty)", "Q
 /** A lot size is within 1e-12..1e12, given by hand or read here. */
 const POWERS = 12;
 
+function sizesIn(csv: string): number[] {
+  const [header = [], ...rows] = parseCsv(csv);
+  const at = header.findIndex((name) => SIZE_COLUMNS.includes(name));
+  return [...new Set(rows.map((row) => Number(row[at] || NaN)))];
+}
+
 const isMultiple = (size: number, power: number): boolean =>
   power > 0 ? size % 10 ** power === 0 : Number(size.toFixed(-power)) === size;
 
+/** How many different sizes the list has. One alone says of the lot size only what it is a multiple of. */
+export const sizesOfList = (csv: string): number => sizesIn(csv).length;
+
 /** Undefined where the list has no column of sizes, or a size in it is no number above zero. */
 export function lotOfList(csv: string): number | undefined {
-  const [header = [], ...rows] = parseCsv(csv);
-  const at = header.findIndex((name) => SIZE_COLUMNS.includes(name));
-  const sizes = [...new Set(rows.map((row) => Number(row[at] || NaN)))];
+  const sizes = sizesIn(csv);
   if (sizes.length === 0 || !sizes.every((size) => size > 0)) return undefined;
   for (let power = POWERS; power >= -POWERS; power--) {
     if (sizes.every((size) => isMultiple(size, power))) return Number(`1e${power}`);

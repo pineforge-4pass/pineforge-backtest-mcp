@@ -432,7 +432,7 @@ test("no trade lines up: minimal, with the trade counts the grader measured", as
   const checks = out.data?.checks as Array<Record<string, any>>;
   assert.deepEqual([checks[0]!.tradingview, checks[0]!.pineforge], [trades.length, trades.length]);
   assert.ok(checks.slice(1).every((c) => c.value === null), JSON.stringify(checks));
-  assert.ok(out.formatted.includes(`| trade count | TradingView ${trades.length}, PineForge ${trades.length} Δ ${2 * trades.length} (200.00%) |`), out.formatted);
+  assert.ok(out.formatted.includes(`| trade count | TradingView ${trades.length}, PineForge ${trades.length}, ${2 * trades.length} on one side only (200.00%) |`), out.formatted);
 });
 
 test("a non-finite P&L is refused before any run, as a plain error", async () => {

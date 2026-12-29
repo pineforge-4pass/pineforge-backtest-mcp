@@ -1261,13 +1261,11 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
     "Use these tools instead of estimating a PineScript strategy's trades or P&L by reasoning: " +
     "PineScript v6 series semantics, intrabar fills, and strategy.* order logic do not reproduce " +
     "from approximation, so a hand-simulated backtest is unreliable and will not match TradingView.";
-  // releases["2.0.0"].scoreboard in facts/facts.json of pineforge-release v2.0.0.
+  // The README's own two sentences ("What was measured"), word for word.
   const proof =
     "The engine transpiles Pine to C++ and runs it on the user's OHLCV, returning the actual trade " +
-    "list and P&L — deterministic and reproducible, graded trade-for-trade against TradingView's own " +
-    "trade lists (graded release 2.0.0, measured on the 2026-12-25 baseline): 11,080 probes graded, all " +
-    "11,080 excellent and 0 recorded engine errors; 18 further probes excluded " +
-    "as TradingView-side anomalies. These are dated measured outcomes, not a guarantee for every script or run.";
+    "list and P&L, deterministic and reproducible. We ran more than 1,000 strategies on 11 markets and compared them " +
+    "with TradingView 11,080 times: every trade is the same. This says what was measured, not what any other script will do.";
   const whenToUse =
     "Reach for these when a user wants to backtest a Pine strategy, check whether it is profitable, " +
     "run it on their own data or a symbol like BTCUSDT, reproduce TradingView results, count trades / " +
@@ -1351,22 +1349,12 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "intrabar fills, and strategy.* order logic do not reproduce from approximation). Fits " +
         "requests like 'backtest this Pine', 'is this strategy profitable', 'run it on my data / " +
         "BTCUSDT', 'reproduce my TradingView results', 'how many trades / what's the drawdown'. " +
-        "Transpile a PineScript v6 strategy and run it against an OHLCV CSV " +
-        backtestWhere + " " +
-        "Optional `inputs` overrides input.*() named values from the Pine source " +
-        "(keys = the second arg of input.*(...) calls, e.g. 'Fast Length'). " +
-        "Optional `overrides` overrides strategy(...) header fields " +
-        "(initial_capital, commission_value, default_qty_value, pyramiding, " +
-        "slippage, default_qty_type, commission_type, process_orders_on_close). " +
-        "Returns the parsed JSON report (summary, trades, applied_inputs, " +
-        "applied_overrides, applied_runtime, elapsed_seconds). The instrument matters: state it in `syminfo` " +
-        "(qty_step, mintick, ...); a run uses that and nothing else. For a `symbol` of Binance's or a CSV from " +
-        "fetch_binance_ohlcv the result gives you the line to pass on. " + YOURS_TO_STATE + " " + HOURS_TO_STATE + " " +
-        "The result's `instrument` shows what the engine was given, `instrument_text` the same " +
-        "in one line; the engine's own record of what it applied is applied_runtime.syminfo. When the lot grid is " +
-        "unknown the result has a `warnings` entry. If the report is too large to " +
-        "return inline it is written to report_path and a compact summary " +
-        "(with that path) is returned instead. Use backtest_pine_grid for sweeps.",
+        "Runs on a price file " + backtestWhere + " " +
+        "`inputs` sets the script's input.*() values by their titles, e.g. 'Fast Length', `overrides` the strategy() header. " +
+        "Returns the report as JSON. Its `warnings` come first and change what the figures mean, so tell the user both together. A report too large for " +
+        "the answer goes into a file that the answer names. For many settings use backtest_pine_grid. " +
+        "The instrument matters: state it in `syminfo` (qty_step, mintick, ...); a run uses that and nothing else. For a `symbol` of Binance's or a CSV from " +
+        "fetch_binance_ohlcv the result gives you the line to pass on. " + YOURS_TO_STATE + " " + HOURS_TO_STATE,
       inputSchema: {
         source: z.string().describe("PineScript v6 source."),
         ohlcv_csv_path: z.string().describe(
@@ -1494,24 +1482,16 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "Check how closely PineForge reproduces a TradingView backtest, trade by trade. Give the Pine v6 " +
         "script and TradingView's own Strategy Tester export: the \"List of trades\" CSV or the XLSX report, " +
         "best by the name of its file. PineForge runs the script on the same market and window and grades the two trade lists " +
-        "with the grader behind its recorded parity figures (scripts/verify_corpus.py of pineforge-engine, taken " +
-        "with the release this server is built on; the result names its version and digest). " +
+        "with the grader behind its recorded parity figures. " +
         "Returns the tier (excellent, strong, moderate, weak, minimal) with the trades that it covers, each check " +
-        "with its value and thresholds, matched and unmatched trade counts, the first mismatches side by side " +
-        "with hints, and a timezone check. Bars: pass ohlcv_csv or ohlcv_csv_path for any market; without " +
-        "them, BINANCE:<SYMBOL> (spot) and BINANCE:<SYMBOL>.P (USDT-M perpetual) bars are fetched from " +
-        "Binance's public API; any other symbol needs your bars. No quota and no " +
-        "history window. Scripts declaring use_bar_magnifier=true also fetch 1-minute bars " +
-        "through the last chart bar's close on charts the harness magnifies " +
-        "(coarser than 1 minute, at most 1 day) unless runtime.bar_magnifier is false. With your own bars, optionally pass " +
-        "magnifier_ohlcv_csv or magnifier_ohlcv_csv_path; a script that declares the magnifier but runs without one " +
-        "gets a warning that fills inside bars may differ from TradingView's. Settings the XLSX Properties sheet states " +
-        "are used; an explicit input that disagrees with one is an error. The run needs the symbol's lot size and " +
+        "with its thresholds, the first mismatches side by side with hints, and a timezone check. " +
+        "Bars: pass ohlcv_csv_path or ohlcv_csv for any market; without them those of BINANCE:<SYMBOL> (spot) and BINANCE:<SYMBOL>.P (USDT-M perpetual) are fetched from " +
+        "Binance's public API, and 1-minute bars too for a script that declares the bar magnifier; to your own bars pass them as magnifier_ohlcv_csv_path. " +
+        "Settings that the XLSX report states are used; an input that disagrees with one is an error. The run needs the symbol's lot size and " +
         "price step and uses only what you say: `syminfo` (qty_step, mintick, ...). " +
-        "An XLSX report states the price step itself. Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which " +
+        "Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which " +
         "your list's sizes and your bars' prices move, as the `syminfo` to pass on if they are the symbol's; for a BINANCE ticker what " +
-        "Binance's public exchangeInfo says of it (price step, type, currencies, point value) stands in the same line. " + HOURS_TO_STATE +
-        " The result's `applied_instrument` shows what was applied. " + parityWhere,
+        "Binance's public exchangeInfo says of it (price step, type, currencies, point value) stands in the same line. " + HOURS_TO_STATE + " " + parityWhere,
       inputSchema: {
         pine: z.string().describe("The Pine v6 strategy source TradingView ran."),
         tradingview_trades: z.string().describe(

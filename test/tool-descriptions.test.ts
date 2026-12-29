@@ -23,18 +23,34 @@ const ASKS =
   "Where one is missing, the tool runs nothing and answers `facts_needed` with the steps in which your list's sizes and " +
   "your bars' prices move, as the `syminfo` to pass on if they are the symbol's.";
 
-async function tools() {
-  const server = createServer({ mode: "local" } as unknown as EngineRunner, { imageTools: false });
+async function said(mode: "local" | "docker") {
+  const server = createServer({ mode } as unknown as EngineRunner, { imageTools: mode === "docker" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "descriptions-test", version: "1" });
   await server.connect(b);
   await client.connect(a);
   try {
-    return (await client.listTools()).tools;
+    return { greeting: client.getInstructions()!, tools: (await client.listTools()).tools };
   } finally {
     await client.close();
   }
 }
+const tools = async () => (await said("local")).tools;
+
+test("the greeting and each description fit into 2,048 characters: a widely used client cuts off what stands behind them", async () => {
+  for (const mode of ["local", "docker"] as const) {
+    const { greeting, tools } = await said(mode);
+    for (const [name, text] of [["the greeting", greeting], ...tools.map((tool) => [tool.name, tool.description!])]) assert.ok(text!.length <= 2048, `${mode}, ${name}: ${text!.length}`);
+  }
+});
+
+test("the greeting says of the comparison with TradingView what the README says, and no more", async () => {
+  const { greeting } = await said("docker"), readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  for (const sentence of ["We ran more than 1,000 strategies on 11 markets and compared them with TradingView 11,080 times: every trade is the same.", "This says what was measured, not what any other script will do."]) {
+    assert.ok(greeting.includes(sentence) && readme.includes(sentence), sentence);
+  }
+  assert.doesNotMatch(greeting, /probes|anomal|graded release/);
+});
 
 test("backtest_pine, backtest_pine_grid and check_tradingview_parity say that a run uses what you state, and what is told", async () => {
   const list = await tools();

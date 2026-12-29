@@ -43,6 +43,7 @@ import {
   formatWall,
   howRead,
   lotOfList,
+  sizesOfList,
   parseTicker,
   readTradingViewExport,
   resolveSettings,
@@ -384,7 +385,7 @@ export async function checkParity(
     };
     const instrument = await parityInstrument({ ...args, syminfo: s.syminfo }, s.symbol, bars, deps);
     if (instrument) {
-      const seen = { qty_step: lotOfList(exp.csv), mintick: instrument.fileStep };
+      const seen = { qty_step: lotOfList(exp.csv), sizes: sizesOfList(exp.csv), mintick: instrument.fileStep };
       // What is told of the symbol and stated by nobody goes into the same line, so that one word of the user's is enough:
       // its price step too, which then goes before the step that the bars show. The lot size is the one of the user's list.
       const told = unstated(instrument.told, s.syminfo);
