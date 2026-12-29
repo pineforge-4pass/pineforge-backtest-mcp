@@ -134,13 +134,17 @@ test("a run that traded before TradingView did says that the range starts too ea
   ]);
 });
 
-test("a Pine input cannot carry a name the grader reads for itself", () => {
-  const py = ["import json, sys", "sys.path.insert(0, 'parity')", "import pf_parity as pf",
-    "out = []", "for name in json.load(sys.stdin):",
-    "    try: pf.build_meta({'inputs': {name: 5}, 'timeframe': '15', 'range_start_ms': 1}, 'utc'); out.append('taken')",
-    "    except pf.UserError as e: out.append(e.kind)", "print(json.dumps(out))"].join("\n");
-  const names = ["mintick", "point_value", "qty_step", "tv_history_tick_reference", "tv_served_range_ms", "aux_security_finer_input_tf", "Fast Length"];
+test("a Pine input may have any name: one that the grader reads for itself never reaches the grader's file, and the strategy gets the inputs of the call alone", () => {
+  const names = ["mintick", "point_value", "qty_step", "tv_history_tick_reference", "tv_served_range_ms", "aux_security_finer_input_tf", "ohlcv_csv", "Fast Length"];
+  const py = ["import json, sys, tempfile, types", "from pathlib import Path", "sys.path[:0] = ['parity', 'parity/vendor']", "import pf_parity as pf, run_strategy as rs",
+    "inputs = {name: 5 for name in json.load(sys.stdin)}", "req = {'inputs': inputs, 'timeframe': '15', 'range_start_ms': 1}",
+    "meta = {**pf.build_meta(req, 'utc'), 'ohlcv_csv': '/in/ohlcv.csv'}",
+    // The harness as the core starts it: its main() alone is another one here, which shows what a strategy would get.
+    "jail = tempfile.mkdtemp()", "(Path(jail) / 'given_inputs.json').write_text(json.dumps(pf.given_inputs(req)))", "got = []",
+    "rs.main = lambda: got.append([sys.argv[1:], rs.Strategy.corpus_inputs(None, meta)])", "sys.argv = ['-c', 'parity/vendor/run_strategy.py', jail, '--so-name', 'x.so']",
+    "try: exec(pf.RUN, {})", "except SystemExit: pass",
+    "print(json.dumps([[name for name in inputs if meta.get(name) == 5], got[0][0][1:], got[0][1]]))"].join("\n");
   const r = spawnSync("python3", ["-c", py], { cwd: root, input: JSON.stringify(names), encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(JSON.parse(r.stdout), [...Array(6).fill("reserved_input_name"), "taken"]);
+  assert.deepEqual(JSON.parse(r.stdout), [["Fast Length"], ["--so-name", "x.so"], Object.fromEntries(names.map((name) => [name, "5"]))]);
 });

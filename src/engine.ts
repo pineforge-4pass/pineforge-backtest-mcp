@@ -6,50 +6,91 @@
  * second backend can live alongside it. No behavior change.
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn as begin, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { copyFile, mkdtemp, mkdir, writeFile, rename, rm, readFile, readdir, readlink, realpath } from "node:fs/promises";
-import { readFileSync, statSync } from "node:fs";
+import { copyFile, mkdtemp, mkdir, writeFile, rm, readFile, readdir, readlink, realpath } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeBindInput } from "./bind-input.js";
 import { HUB_IMAGE } from "./release.generated.js";
-import { isInFile, readReport, type ReportFile } from "./report-stream.js";
+import { readReport, type ReportFile } from "./report-stream.js";
 
 // ─── Config ───────────────────────────────────────────────────────────────
 
 export const DEFAULT_IMAGE = process.env.PINEFORGE_IMAGE ?? HUB_IMAGE;
-export const DOCKER_TIMEOUT_MS = Number(process.env.PINEFORGE_DOCKER_TIMEOUT_MS ?? 120_000);
-/** What a backtest gets beyond that for the size of its price file: a minute for each 60 MB, about a million bars. */
-const TIMED_BYTES_PER_MS = 1_000;
-// One parity check (transpile + compile + run + grade) inside the grading core.
+/** A time limit that the user has set; without one a run takes as long as it takes. */
+const ownLimit = (name: string): number | undefined => Number(process.env[name]) || undefined;
+/** Of one engine run, and of `docker pull`. */
+export const DOCKER_TIMEOUT_MS = ownLimit("PINEFORGE_DOCKER_TIMEOUT_MS");
+/** Of a question to docker that runs nothing. */
+const ASK_TIMEOUT_MS = 120_000;
+// Of one parity check (transpile + compile + run + grade) inside the grading core.
 // The core's own deadline is PARITY_TIMEOUT_MS; the runner stops the driver only
 // PARITY_GRACE_MS later (SIGTERM, then SIGKILL after PARITY_KILL_GRACE_MS), so
 // the core reports its own timeout first and, when stopped, kills its children.
-export const PARITY_TIMEOUT_MS = Number(process.env.PINEFORGE_PARITY_TIMEOUT_MS ?? 600_000);
+export const PARITY_TIMEOUT_MS = ownLimit("PINEFORGE_PARITY_TIMEOUT_MS");
 const PARITY_GRACE_MS = 30_000;
 const PARITY_KILL_GRACE_MS = 5_000;
 const PARITY_STDOUT_CAP = 64 * 1024 * 1024;
+
+// ─── What is under way ────────────────────────────────────────────────────
+
+const underWay = new Set<() => Promise<void>>();
+let isEnding = false;
+
+/** Starts a program as long as the server isn't ending: a sweep would go on with its next run while those under way are being ended. */
+const spawn = ((...call: Parameters<typeof begin>) => {
+  if (isEnding) throw new Error("The server is ending.");
+  return begin(...call);
+}) as typeof begin;
+
+/** Ends all that still runs, and nothing new begins: the server is told to go, and nobody will hear the answers. */
+export async function endAll(): Promise<void> {
+  isEnding = true;
+  while (underWay.size > 0) {
+    await Promise.all([...underWay].map((end) => end()));
+    await new Promise((done) => { setTimeout(done, 20); }); // what has ended goes off the list by itself
+  }
+}
+
+/** A container's name, by which it can be ended: killing the docker client alone leaves it at work. */
+const containerName = (kind: string) => `pineforge-${kind}-${randomBytes(6).toString("hex")}`;
+const endContainer = (name: string, client: ReturnType<typeof spawn>) => async () => {
+  // The client can have been called and its container not be there yet.
+  for (let tries = 0; tries < 40 && client.exitCode === null && client.signalCode === null; tries++) {
+    const code = await new Promise((done) => { begin("docker", ["kill", name], { stdio: "ignore" }).on("error", done).on("close", done); });
+    if (code === 0) return;
+    await new Promise((done) => { setTimeout(done, 250); });
+  }
+  client.kill("SIGKILL");
+};
+
+/** Ends a process that leads a group of its own, with all that it has started. */
+const endGroup = (child: ReturnType<typeof spawn>) => async () => {
+  try { process.kill(-child.pid!, "SIGKILL"); } catch { /* gone already, or it never began */ }
+};
 
 // ─── Local transpile (Pine → C++ via the engine container) ──────────────────
 
 // Runs the engine image in transpile-only mode: writes the Pine source to a
 // temp file, mounts it read-only, and returns the generated C++ on stdout.
 // No network (`--network=none`), no API key — codegen is bundled in the image.
-export async function dockerTranspile(source: string, image: string): Promise<string> {
+export async function dockerTranspile(source: string, image: string, signal?: AbortSignal): Promise<string> {
   const tmp = await mkdtemp(join(tmpdir(), "pineforge-tr-"));
   const pinePath = join(tmp, "strategy.pine");
   try {
     await writeBindInput(pinePath, source);
-    const dockerArgs = [
-      "run", "--rm", "--network=none",
+    const name = containerName("transpile"), dockerArgs = [
+      "run", "--rm", "--name", name, "--network=none",
       "-e", "PINEFORGE_TRANSPILE_ONLY=1",
       "-v", `${pinePath}:/in/strategy.pine:ro`,
       image,
     ];
+    signal?.throwIfAborted();
     const child = spawn("docker", dockerArgs, { stdio: ["ignore", "pipe", "pipe"] });
-    const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
+    const { stdout, stderr, code } = await collectChild(child, { end: endContainer(name, child), signal, limitMs: DOCKER_TIMEOUT_MS });
     if (code !== 0) {
       throw new Error(
         `transpile failed (docker exit ${code}):\n${stderr.slice(-2048)}`
@@ -76,7 +117,7 @@ export interface RuntimeArgsLike {
 
 export async function pullImage(image: string): Promise<{ image: string; pulled: boolean; output: string }> {
   const child = spawn("docker", ["pull", image], { stdio: ["ignore", "pipe", "pipe"] });
-  const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
+  const { stdout, stderr, code } = await collectChild(child, { limitMs: DOCKER_TIMEOUT_MS });
   if (code !== 0) throw new Error(`docker pull failed (${code}): ${stderr.slice(-1024)}`);
   return { image, pulled: true, output: (stdout + stderr).trim().slice(-2048) };
 }
@@ -115,7 +156,7 @@ export async function checkEngineImage(image: string, autoPull: boolean): Promis
       ["image", "inspect", "--format", "{{json .RepoDigests}}", image],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
-    const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
+    const { stdout, stderr, code } = await collectChild(child, { limitMs: ASK_TIMEOUT_MS });
     if (code === 0) {
       try {
         const arr = JSON.parse(stdout.trim()) as string[];
@@ -148,7 +189,7 @@ export async function checkEngineImage(image: string, autoPull: boolean): Promis
       ["manifest", "inspect", "--verbose", image],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
-    const { stdout, stderr, code } = await collectChild(child, DOCKER_TIMEOUT_MS);
+    const { stdout, stderr, code } = await collectChild(child, { limitMs: ASK_TIMEOUT_MS });
     if (code === 0) {
       try {
         const parsed = JSON.parse(stdout.trim());
@@ -230,6 +271,7 @@ export interface DockerBacktestArgs {
   runtime?: RuntimeArgsLike;
   syminfoPath?: string;
   reportFile?: ReportFile;
+  signal?: AbortSignal;
 }
 
 function sha256(bytes: Uint8Array): string {
@@ -242,17 +284,17 @@ function strategyCppSha256(cppPath: string): string {
 
 /**
  * What the engine says of a run it stopped or refused: one JSON line on stdout, {"engine":"pineforge","error":…,"code":…}.
- * `said` is empty when there is none; a compile or transpile failure speaks on stderr.
+ * `said` is undefined when there is none; a compile or transpile failure speaks on stderr.
  */
-function engineError(stdout: string): { said: string; code?: string } {
+function engineError(stdout: string): { said?: string; code?: string } {
   for (const line of stdout.split("\n").reverse()) {
     if (!line.startsWith("{")) continue;
     try {
-      const { engine, error, code } = JSON.parse(line);
-      if (engine === "pineforge" && typeof error === "string") return { said: `: ${error}${code ? ` (${code})` : ""}`, code };
+      const { engine, error, code, args } = JSON.parse(line), input = args?.input === undefined ? "" : ` for the input "${args.input}"`;
+      if (engine === "pineforge" && typeof error === "string") return { said: `The engine ended the run: ${error}${input}${code ? ` (${code})` : ""}`, code };
     } catch { /* not a line of the engine's */ }
   }
-  return { said: "" };
+  return {};
 }
 
 /** A backtest that ended without a report. `code` is the engine's own word for the reason, where it gave one. */
@@ -304,59 +346,69 @@ export function dockerBacktestArgs(args: DockerBacktestArgs): string[] {
 
 /** One backtest in a container. */
 export async function dockerBacktest(args: DockerBacktestArgs): Promise<unknown> {
-  const child = spawn("docker", dockerBacktestArgs(args), { stdio: ["ignore", "pipe", "pipe"] });
-  return collectReport(child, args, "/in/ohlcv.csv", (code, stdout, stderr) =>
-    `docker exited ${code}${engineError(stdout).said}\n` +
-    `stderr (last 2KB):\n${stderr.slice(-2048)}`);
+  const name = containerName("run"), [run, ...rest] = dockerBacktestArgs(args);
+  args.signal?.throwIfAborted();
+  const child = spawn("docker", [run!, "--name", name, ...rest], { stdio: ["ignore", "pipe", "pipe"] });
+  return collectReport(child, endContainer(name, child), args, "/in/ohlcv.csv", (code, stdout, stderr) =>
+    engineError(stdout).said ?? `docker exited ${code}\nstderr (last 2KB):\n${stderr.slice(-2048)}`);
 }
 
 /**
- * The report of one backtest's process, read as it comes (src/report-stream.ts). Its file, if it needs one, gets its name when the
- * run is through. A large price file gets more time than DOCKER_TIMEOUT_MS. `place` is where the engine found the price file; what it
- * says of the file names it so, and the user knows it by another name.
+ * The report of one backtest's process, read as it comes (src/report-stream.ts). Of a run that fails no file is left. `place` is where
+ * the engine found the price file; what it says of the file names it so, and the user knows it by another name.
  */
 async function collectReport(
-  child: ReturnType<typeof spawn>, { csvPath, csvName, reportFile }: Pick<BacktestCall, "csvPath" | "csvName" | "reportFile">, place: string,
+  child: ReturnType<typeof spawn>, end: () => Promise<void>, { csvPath, csvName, reportFile, signal }: Pick<BacktestCall, "csvPath" | "csvName" | "reportFile" | "signal">, place: string,
   failed: (code: number, stdout: string, stderr: string) => string,
 ): Promise<unknown> {
-  const part = reportFile && { ...reportFile, path: `${reportFile.path}.${randomBytes(4).toString("hex")}.part` };
+  const reading = readReport(child.stdout!, reportFile);
+  reading.catch(() => end()); // nobody reads the rest
   try {
-    const reading = readReport(child.stdout!, part);
-    reading.catch(() => child.kill("SIGKILL")); // nobody reads the rest
-    const timeoutMs = DOCKER_TIMEOUT_MS + Math.ceil(statSync(csvPath).size / TIMED_BYTES_PER_MS);
-    const [text, { stderr, code }] = await Promise.all([reading, collectChild(child, timeoutMs, false)]);
+    const [text, { stderr, code }] = await Promise.all([reading, collectChild(child, { end, signal, limitMs: DOCKER_TIMEOUT_MS }, false)]);
     if (code !== 0) throw new BacktestFailed(failed(code, text, stderr).replaceAll(place, () => csvName ?? csvPath), engineError(text).code);
-    let report: Record<string, unknown>;
     try {
-      report = JSON.parse(text);
+      return JSON.parse(text);
     } catch {
       throw new Error(`backtest produced non-JSON output (first 500B):\n${text.slice(0, 500)}`);
     }
-    if (part && isInFile(report, part)) await rename(part.path, reportFile!.path);
-    return report;
   } catch (error) {
-    if (part) await rm(part.path, { force: true }).catch(() => undefined);
+    if (reportFile) {
+      await Promise.race([reading.catch(() => undefined), new Promise((done) => { setTimeout(done, 10_000).unref(); })]); // it can still be writing
+      await rm(reportFile.path, { force: true }).catch(() => undefined);
+    }
     throw error;
   }
 }
 
-/** With `withStdout` false somebody else reads the output. */
-export function collectChild(child: ReturnType<typeof spawn>, timeoutMs: number, withStdout = true): Promise<DockerResult> {
+interface Bounds {
+  /** Ends the process and all that belongs to it; else the process alone is killed. */
+  end?: () => Promise<void>;
+  /** The caller's: it fires when they give the call up. */
+  signal?: AbortSignal;
+  /** Somebody's own time limit. */
+  limitMs?: number;
+}
+
+/** What a process says, when it has ended. With `withStdout` false somebody else reads the output. */
+export function collectChild(child: ReturnType<typeof spawn>, { end = async () => { child.kill("SIGKILL"); }, signal, limitMs }: Bounds, withStdout = true): Promise<DockerResult> {
   return new Promise<DockerResult>((resolveP, rejectP) => {
     let stdout = "", stderr = "";
     if (withStdout) child.stdout?.on("data", (d) => { stdout += d.toString(); });
     child.stderr?.on("data", (d) => { stderr += d.toString(); });
 
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      rejectP(new Error(`docker timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    child.on("error", (e) => { clearTimeout(timer); rejectP(e); });
-    child.on("close", (code) => {
+    const stop = (why: string) => { void end(); rejectP(new Error(why)); };
+    const giveUp = () => stop("The call was given up, so its run was ended.");
+    const timer = limitMs === undefined ? undefined : setTimeout(() => stop(`The run was ended: it took longer than the limit of ${limitMs} ms.`), limitMs);
+    underWay.add(end);
+    if (signal?.aborted) giveUp();
+    signal?.addEventListener("abort", giveUp, { once: true });
+    const over = () => {
       clearTimeout(timer);
-      resolveP({ stdout, stderr, code: code ?? 1 });
-    });
+      underWay.delete(end);
+      signal?.removeEventListener("abort", giveUp);
+    };
+    child.on("error", (e) => { over(); rejectP(e); });
+    child.on("close", (code) => { over(); resolveP({ stdout, stderr, code: code ?? 1 }); });
   });
 }
 
@@ -384,6 +436,8 @@ export interface BacktestCall {
   runtime?: RuntimeArgsLike;
   /** The instrument as the engine reads it (syminfoFile in src/instrument.ts); omitted: the engine's own defaults. */
   syminfoPath?: string;
+  /** Fires when the caller gives the run up; it is ended then. */
+  signal?: AbortSignal;
 }
 
 export interface ParityCall {
@@ -393,11 +447,12 @@ export interface ParityCall {
   barsPath: string;
   /** Optional 1-minute magnifier feed, staged for Docker. */
   magnifierBarsPath?: string;
+  signal?: AbortSignal;
 }
 
 export interface EngineRunner {
   readonly mode: "docker" | "local";
-  transpile(source: string, image?: string): Promise<string>;
+  transpile(source: string, image?: string, signal?: AbortSignal): Promise<string>;
   backtest(call: BacktestCall): Promise<unknown>;
   /** Run the grading core once; resolves to its JSON response. */
   parity(call: ParityCall): Promise<Record<string, unknown>>;
@@ -411,8 +466,8 @@ export class DockerRunner implements EngineRunner {
   readonly mode = "docker" as const;
   constructor(private image: string = DEFAULT_IMAGE) {}
 
-  transpile(source: string, image?: string): Promise<string> {
-    return dockerTranspile(source, image ?? this.image);
+  transpile(source: string, image?: string, signal?: AbortSignal): Promise<string> {
+    return dockerTranspile(source, image ?? this.image, signal);
   }
   backtest(call: BacktestCall): Promise<unknown> {
     return dockerBacktest({ ...call, image: call.image ?? this.image });
@@ -421,13 +476,13 @@ export class DockerRunner implements EngineRunner {
   // the bars read-only, a per-call jail for the core's work, the request on stdin.
   async parity(call: ParityCall): Promise<Record<string, unknown>> {
     const jail = await mkdtemp(join(tmpdir(), "pineforge-parity-"));
-    const name = `pineforge-parity-${randomBytes(6).toString("hex")}`;
+    const name = containerName("parity");
     try {
       await mkdir(join(jail, "work"));
       const args = [
         "run", "--rm", "-i", "--network=none", "--name", name,
         "--entrypoint", "python3",
-        "-e", `PF_PARITY_TIMEOUT_MS=${PARITY_TIMEOUT_MS}`,
+        ...(PARITY_TIMEOUT_MS === undefined ? [] : ["-e", `PF_PARITY_TIMEOUT_MS=${PARITY_TIMEOUT_MS}`]),
         "-e", "PYTHONDONTWRITEBYTECODE=1",
         "-v", `${parityCoreDir()}:/opt/pf-parity:ro`,
         "-v", `${jail}:/jail`,
@@ -441,11 +496,8 @@ export class DockerRunner implements EngineRunner {
       args.push(this.image, "/opt/pf-parity/pf_parity.py");
       const request = { ...call.request, ohlcv_csv_path: "/in/ohlcv.csv", workdir: "/jail/work",
         magnifier_ohlcv_csv_path: call.magnifierBarsPath ? "/in/magnifier.csv" : null };
-      return await runParityCore("docker", args, request, {
-        onTimeout: () => {
-          spawn("docker", ["kill", name], { stdio: "ignore" }).on("error", () => undefined);
-        },
-      });
+      call.signal?.throwIfAborted();
+      return await runParityCore("docker", args, request, { end: (client) => endContainer(name, client)(), signal: call.signal });
     } finally {
       await rm(jail, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -491,26 +543,27 @@ export class LocalRunner implements EngineRunner {
   private start(inDir: string, extraEnv: Record<string, string>) {
     return spawn("bash", [this.entrypoint()], {
       stdio: ["ignore", "pipe", "pipe"],
+      detached: true, // a group of its own, so that it can be ended with the compiler and the strategy that it starts
       env: { ...process.env, PINEFORGE_PREFIX: this.prefix, PINEFORGE_IN_DIR: inDir, ...extraEnv },
     });
   }
 
   private failure(code: number, stdout: string, stderr: string): string {
     const map: Record<number, string> = { 2: "missing input", 3: "compile failure", 4: "backtest failure", 5: "transpile failure" };
-    return `engine ${map[code] ?? "error"} (exit ${code})${engineError(stdout).said}\n${stderr.slice(-2048)}`;
+    return engineError(stdout).said ?? `engine ${map[code] ?? "error"} (exit ${code})\n${stderr.slice(-2048)}`;
   }
 
-  private async run(inDir: string, extraEnv: Record<string, string>): Promise<string> {
-    const { stdout, stderr, code } = await collectChild(this.start(inDir, extraEnv), DOCKER_TIMEOUT_MS);
+  private async run(inDir: string, extraEnv: Record<string, string>, signal?: AbortSignal): Promise<string> {
+    const child = this.start(inDir, extraEnv), { stdout, stderr, code } = await collectChild(child, { end: endGroup(child), signal, limitMs: DOCKER_TIMEOUT_MS });
     if (code !== 0) throw new Error(this.failure(code, stdout, stderr));
     return stdout;
   }
 
-  async transpile(source: string, _image?: string): Promise<string> {
+  async transpile(source: string, _image?: string, signal?: AbortSignal): Promise<string> {
     const dir = await mkdtemp(join(tmpdir(), "pineforge-lr-tr-"));
     try {
       await writeFile(join(dir, "strategy.pine"), source, "utf8");
-      return await this.run(dir, { PINEFORGE_TRANSPILE_ONLY: "1" });
+      return await this.run(dir, { PINEFORGE_TRANSPILE_ONLY: "1" }, signal);
     } finally {
       rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -528,7 +581,8 @@ export class LocalRunner implements EngineRunner {
       const env = engineEnv(call);
       env.PINEFORGE_STRATEGY_CPP_SHA256 = cppSha256;
       if (call.syminfoPath) env.PINEFORGE_SYMINFO = call.syminfoPath;
-      return await collectReport(this.start(dir, env), call, prices, this.failure);
+      const child = this.start(dir, env);
+      return await collectReport(child, endGroup(child), call, prices, this.failure);
     } finally {
       rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -550,11 +604,12 @@ export class LocalRunner implements EngineRunner {
         env: {
           ...process.env,
           PINEFORGE_PREFIX: this.prefix,
-          PF_PARITY_TIMEOUT_MS: String(PARITY_TIMEOUT_MS),
+          ...(PARITY_TIMEOUT_MS === undefined ? {} : { PF_PARITY_TIMEOUT_MS: String(PARITY_TIMEOUT_MS) }),
           PYTHONDONTWRITEBYTECODE: "1",
           PF_PARITY_REQUEST: id,
         },
         detached: true,
+        signal: call.signal,
         sweep: (driverPid) => sweepRequest(marker, jailReal, driverPid),
       });
     } finally {
@@ -587,9 +642,9 @@ export function parityCoreDir(): string {
 
 /**
  * Run the grading core with `request` on stdin. Exit 0 = a JSON answer (also
- * for user errors); anything else is an internal failure. Past the timeout
- * (plus grace) the process, or its whole group when detached, is killed and
- * the answer is a plain timeout error.
+ * for user errors); anything else is an internal failure. Past the user's own
+ * time limit (plus grace), or when the caller gives the check up, the process,
+ * or its whole group when detached, is killed; the answer is a plain timeout error.
  */
 export function runParityCore(
   cmd: string,
@@ -598,7 +653,9 @@ export function runParityCore(
   opts: {
     env?: NodeJS.ProcessEnv;
     detached?: boolean;
-    onTimeout?: () => void;
+    /** Ends the container in which the core runs; `client` is the docker client that has started it. */
+    end?: (client: ReturnType<typeof spawn>) => Promise<void>;
+    signal?: AbortSignal;
     /** Kills what is left of the request; run once the driver exits and awaited before settling. */
     sweep?: (driverPid: number | undefined) => Promise<unknown>;
   } = {},
@@ -632,24 +689,33 @@ export function runParityCore(
     // SIGTERM lets the driver kill and reap its children (they run in their own
     // sessions); SIGKILL follows if it has not exited after the kill grace.
     let hardKill: NodeJS.Timeout | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      opts.onTimeout?.();
+    const stop = async () => {
       signal("SIGTERM");
-      hardKill = setTimeout(() => {
+      hardKill ??= setTimeout(() => {
         signal("SIGKILL");
         sweep();
       }, PARITY_KILL_GRACE_MS);
-    }, PARITY_TIMEOUT_MS + PARITY_GRACE_MS);
-    child.on("error", (e) => { clearTimeout(timer); clearTimeout(hardKill); rejectP(e); });
-    child.on("close", (code) => {
+      await opts.end?.(child);
+    };
+    const giveUp = () => { void stop(); rejectP(new Error("The call was given up, so its check was ended.")); };
+    const timer = PARITY_TIMEOUT_MS === undefined ? undefined : setTimeout(() => { timedOut = true; void stop(); }, PARITY_TIMEOUT_MS + PARITY_GRACE_MS);
+    underWay.add(stop);
+    if (opts.signal?.aborted) giveUp();
+    opts.signal?.addEventListener("abort", giveUp, { once: true });
+    const over = () => {
       clearTimeout(timer);
       clearTimeout(hardKill);
+      underWay.delete(stop);
+      opts.signal?.removeEventListener("abort", giveUp);
+    };
+    child.on("error", (e) => { over(); rejectP(e); });
+    child.on("close", (code) => {
+      over();
       if (timedOut) {
         resolveP({
           ok: false,
           error: "timeout",
-          message: `The parity check did not finish within ${Math.round(PARITY_TIMEOUT_MS / 1000)} s ` +
+          message: `The parity check did not finish within ${Math.round(PARITY_TIMEOUT_MS! / 1000)} s ` +
             "(PINEFORGE_PARITY_TIMEOUT_MS) and was stopped.",
         });
         return;

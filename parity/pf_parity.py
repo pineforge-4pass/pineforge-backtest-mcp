@@ -44,15 +44,14 @@ GRADER_SHA256 = "f10f4f3cb0015313c19459e6e05be7c85cedb00bdba81c830cce888d26e9f27
 GRADER_SOURCE = "pineforge-engine v2.0.2 commit 99e74e6d9817e548975174a387fae9cc9068efe8 scripts/verify_corpus.py"
 
 PREFIX = Path(os.environ.get("PINEFORGE_PREFIX", "/opt/pineforge"))
-DEFAULT_TIMEOUT_MS = 600_000
 OUTPUT_CAP = 64 * 1024
-MAX_PINE_BYTES = 256 * 1024
 MAX_TRADES_CSV_BYTES = 32 * 1024 * 1024
 MAX_MISMATCHES = 50
 TV_TIME_FORMAT = "%Y-%m-%d %H:%M"
 
 # Keys of inputs.json that the harness or the grader reads. A Pine input with
-# one of these titles would set a tier, a trim, a profile, a feed or a window.
+# one of these titles would set a tier, a trim, a profile, a feed or a window
+# there, so it stays out of that file (RUN hands it to the strategy).
 RESERVED_INPUTS = frozenset(_VALIDATION_META_KEYS) | {
     "expected_tier", "validation_overrides", "parity_profile", "trim_bars",
     "warmup_bars", "notes", "tv_metrics_json", "ohlcv_end_ms",
@@ -572,16 +571,18 @@ def harness_env(meta: dict) -> dict:
     return {"PINEFORGE_PARITY_HARNESS_DIR": str(PREFIX / "bin")} if any(key in named for key in INSTRUMENT_DAYS) else {}
 
 
-def build_meta(req: dict, grader_tz: str) -> dict:
+def given_inputs(req: dict) -> dict:
     inputs = req.get("inputs") or {}
     if not isinstance(inputs, dict):
         raise UserError("bad_request", "inputs must be an object of Pine input title -> value.")
     for key, value in inputs.items():
-        if key.startswith("tv_") or key in RESERVED_INPUTS:
-            raise UserError("reserved_input_name", f"An input named '{key}' cannot be set here: "
-                            "the grading harness reads that name itself.")
         if isinstance(value, (dict, list)) or value is None:
             raise UserError("bad_request", f"Input '{key}' must be a string, number or boolean.")
+    return inputs
+
+
+def build_meta(req: dict, grader_tz: str) -> dict:
+    inputs = given_inputs(req)
     overrides = req.get("strategy_overrides") or {}
     if not isinstance(overrides, dict):
         raise UserError("bad_request", "strategy_overrides must be an object.")
@@ -594,7 +595,7 @@ def build_meta(req: dict, grader_tz: str) -> dict:
     timeframe = req.get("timeframe")
     if not isinstance(timeframe, str) or not TIMEFRAME.match(timeframe.strip()):
         raise UserError("bad_request", "timeframe must be a TradingView resolution such as 15, 60 or 1D.")
-    meta = dict(inputs)
+    meta = {key: value for key, value in inputs.items() if not key.startswith("tv_") and key not in RESERVED_INPUTS}
     meta["tv_trades_csv"] = "tv_trades.csv"
     meta["tv_trades_csv_tz"] = grader_tz
     meta["input_tf"] = str(runtime.get("input_tf") or timeframe.strip())
@@ -735,6 +736,21 @@ else:
 """
 
 
+# The harness, with the inputs of the request and no others: from inputs.json alone it would take one of its own keys, such as
+# ohlcv_csv, for the script's input of that name.
+RUN = """\
+import json, os, sys
+
+sys.path.insert(0, os.path.dirname(sys.argv.pop(1)))
+import run_strategy as rs
+
+with open(os.path.join(sys.argv[1], "given_inputs.json"), encoding="utf-8") as file:
+    given = json.load(file)
+rs.Strategy.corpus_inputs = lambda self, params, state=None: rs.corpus_input_values(given, declared_input_names=given)
+sys.exit(rs.main())
+"""
+
+
 def compile_command(src: Path, so: Path) -> list[str]:
     """The compile line of the release image's entrypoint.sh."""
     return ["g++", "-std=c++17", "-O2", "-ffp-contract=off", "-fPIC", "-shared",
@@ -745,6 +761,21 @@ def compile_command(src: Path, so: Path) -> list[str]:
 
 def last_lines(text: str, n: int = 12) -> str:
     return "\n".join(text.strip().splitlines()[-n:])
+
+
+def refuse_unknown_inputs(given: dict, cpp: str) -> None:
+    """The harness leaves out an input that the script doesn't have, and says nothing: the grade would be that of another run.
+    The converter's C++ lists those that there are."""
+    found = re.search(r"_pf_settings_inputs\(\) const \{\s*return \{(.*?)\n? *\};", cpp, re.S)
+    try:
+        own = [json.loads(title) for title in re.findall(r'^ *\{("(?:[^"\\]|\\.)*"), "', found[1], re.M)] if found else None
+    except ValueError:
+        own = None  # an escape that only C++ knows
+    unknown = [name for name in given if own is not None and name not in own]
+    if unknown:
+        named = lambda names: ", ".join(f'"{name}"' for name in names)
+        raise UserError("bad_request", f"The script has no input named {named(unknown)}, so nothing was compared. "
+                        + (f"Its inputs are {named(own)}." if own else "It has no inputs."))
 
 
 # --- mismatches -----------------------------------------------------------
@@ -1105,12 +1136,11 @@ def grade(req: dict) -> dict:
     if not isinstance(req, dict):
         raise UserError("bad_request", "The request must be a JSON object.")
     called = time.monotonic()
-    deadline = called + int(os.environ.get("PF_PARITY_TIMEOUT_MS") or DEFAULT_TIMEOUT_MS) / 1000
+    # Only a limit that somebody has set ends a check.
+    deadline = called + (int(os.environ.get("PF_PARITY_TIMEOUT_MS") or 0) / 1000 or math.inf)
     pine = req.get("pine")
     if not isinstance(pine, str) or not pine.strip():
         raise UserError("bad_request", "pine is required: the Pine v6 source.")
-    if len(pine.encode("utf-8")) > MAX_PINE_BYTES:
-        raise UserError("bad_request", "The Pine source is larger than 256 KiB.")
     tv_text = req.get("tradingview_trades_csv")
     rows = read_trades_csv(tv_text)
     given_name, zone = resolve_timezone(req.get("chart_timezone"))
@@ -1196,6 +1226,8 @@ def grade(req: dict) -> dict:
             raise UserError("timeout", "Transpiling the script ran out of time.")
         if code != 0:
             raise UserError("transpile", last_lines(out).replace("[pineforge] ", "") or "Transpile failed.")
+        if passthrough is None:
+            refuse_unknown_inputs(given_inputs(req), (jail / "generated.cpp").read_text(encoding="utf-8"))
         code, out = run_capped(compile_command(jail / "generated.cpp", jail / "strategy.so"),
                                timeout_s=deadline - time.monotonic(), cwd=jail, env=env)
         if code is None:
@@ -1205,7 +1237,9 @@ def grade(req: dict) -> dict:
         if magnifier is not None:
             env["PINEFORGE_RUN_MAGNIFIER_FEED"] = str(Path(magnifier).resolve())
         env.update(harness_env(meta))
-        command = [sys.executable, str(VENDOR / "run_strategy.py"), str(jail),
+        if passthrough is None:
+            (jail / "given_inputs.json").write_text(json.dumps(given_inputs(req)), encoding="utf-8")
+        command = [sys.executable, *(["-c", RUN] if passthrough is None else []), str(VENDOR / "run_strategy.py"), str(jail),
                    "--so-name", "strategy.so", "--ohlcv", meta["ohlcv_csv"]]
         begun = time.monotonic()
         code, run_log = run_capped(command, timeout_s=deadline - begun, cwd=jail, env=env)

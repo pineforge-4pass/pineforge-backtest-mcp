@@ -71,7 +71,8 @@ def main() -> int:
             "no_closed_trades")
     for name in ("expected_tier", "tv_trades_csv_tz", "trim_bars", "parity_profile", "ohlcv_start_ms",
                  "validation_overrides", "runtime_overrides", "tv_anything"):
-        refused(f"input named {name}", {**base, "inputs": {name: "1"}}, "reserved_input_name")
+        meta = pf.build_meta({**base, "inputs": {name: "own", "Fast Length": 8}, "timeframe": "15", "range_start_ms": 1}, "utc")
+        check(f"input named {name}: stays out of the harness's own file", meta.get(name) != "own" and meta["Fast Length"] == 8, meta)
     refused("unknown runtime key", {**base, "runtime": {"syminfo_metadata": {}}}, "bad_request")
     refused("bad timeframe", {**base, "timeframe": "15 minutes"}, "bad_request")
 
@@ -176,11 +177,11 @@ def main() -> int:
     check("non-JSON request -> ok:false, exit 0", proc.returncode == 0 and out == {
         "ok": False, "error": "bad_request", "message": out.get("message")} and not out["ok"])
     proc = subprocess.run([sys.executable, str(HERE / "pf_parity.py")],
-                          input=json.dumps({**base, "inputs": {"expected_tier": "excellent"}}),
+                          input=json.dumps({**base, "timeframe": "15 minutes"}),
                           capture_output=True, text=True)
     out = json.loads(proc.stdout)
-    check("reserved input over stdin -> ok:false, exit 0",
-          proc.returncode == 0 and out.get("error") == "reserved_input_name", proc.stdout)
+    check("a refused request over stdin -> ok:false, exit 0",
+          proc.returncode == 0 and out.get("error") == "bad_request", proc.stdout)
     print(f"     {proc.stdout.strip()}")
     leftovers = [p for p in Path(tempfile.gettempdir()).glob("pf-parity-*") if p.name != tmp.name
                  and p.stat().st_mtime > os.path.getmtime(bars) - 1]

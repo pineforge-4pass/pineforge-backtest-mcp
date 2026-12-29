@@ -490,6 +490,25 @@ export async function removeSidecar(csvPath: string): Promise<void> {
   await rm(sidecarPath(csvPath), { force: true });
 }
 
+/** The checksum of the CSV beside which this server has written the sidecar; undefined where another file or none stands there. */
+async function writtenFor(csvPath: string): Promise<string | undefined> {
+  try {
+    const raw = JSON.parse((await readSmallFile(sidecarPath(csvPath))).text ?? "") as { schema?: unknown; csv?: { sha256?: unknown } } | null;
+    return raw?.schema === INSTRUMENT_SCHEMA && typeof raw.csv?.sha256 === "string" ? raw.csv.sha256 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the file at the sidecar's name is one that this server has written. */
+export const isOwnNote = async (csvPath: string): Promise<boolean> => (await writtenFor(csvPath)) !== undefined;
+
+/** Whether this server has written the CSV, and it is still the same to the byte. */
+export async function madeWithNote(csvPath: string): Promise<boolean> {
+  const sha256 = await writtenFor(csvPath);
+  return sha256 !== undefined && sha256 === await sha256Of(csvPath);
+}
+
 /** The reasons this module itself writes for an unresolved instrument: all a sidecar may carry; anything else is "unspecified". */
 const KNOWN_REASONS: ReadonlySet<string> = new Set([
   "no symbol, syminfo or sidecar was given",

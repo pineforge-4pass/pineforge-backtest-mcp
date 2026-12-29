@@ -9,9 +9,11 @@
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { DockerRunner, DEFAULT_IMAGE } from "./engine.js";
+import { endWithTheServer } from "./leave.js";
 import { createServer } from "./server.js";
 
 const server = createServer(new DockerRunner(), { imageTools: true });
 const transport = new StdioServerTransport();
 await server.connect(transport);
+endWithTheServer();
 console.error("[pineforge-mcp] ready (stdio) — docker transpile + backtest, image:", DEFAULT_IMAGE);
