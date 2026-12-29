@@ -186,7 +186,7 @@ test("a run the engine stops tells the engine's own reason, not only that it fai
     failing({ source: '//@version=6\nstrategy("Stops itself")\nif bar_index == 50\n    runtime.error("the script stops here on purpose")\n' }),
     failing({ runtime: { input_tf: "240", script_tf: "60" } }),
   ]);
-  assert.match(own, /exit(?:ed)? 4\)?: the script stops here on purpose \(strategy_runtime_error\)/);
+  assert.equal(own, "The engine ended the run: the script stops here on purpose (strategy_runtime_error)");
   assert.match(timeframe, /script timeframe must be coarser than or equal to input timeframe.* \(run_options_rejected\)/);
 });
 
