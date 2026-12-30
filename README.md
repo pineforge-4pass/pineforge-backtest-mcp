@@ -48,10 +48,18 @@ backtests do when you pass a `symbol`) or an image registry.
 ## Install
 
 Runs over stdio as one container that has the engine in it; no API key is needed.
-Mount the folder that holds your CSVs at `/work`:
+Load the image first, about 230 MB. The same line brings a newer one later; Docker
+doesn't do that by itself:
 
 ```bash
-docker run --rm -i -v "$PWD:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
+docker pull ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
+```
+
+Your MCP client starts the server with this line, which mounts the folder that holds
+your CSVs at `/work`:
+
+```bash
+docker run --rm -i -v "${PWD}:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
 ```
 
 Only requirement: Docker. The server uses the network for one thing, what it asks
@@ -154,10 +162,15 @@ Cursor expands `${workspaceFolder}`:
 
 ### Claude Code CLI
 
+In the folder with your files, with the image loaded:
+
 ```bash
-claude mcp add pineforge-backtest \
-  -- docker run --rm -i -v "$PWD:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
+claude mcp add pineforge-backtest -- docker run --rm -i -v "${PWD}:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
 ```
+
+This client has the server in that folder alone. It waits 30 seconds for a server to
+start, so without the image the first start can fail. If it says that the server
+"already exists", type `claude mcp remove pineforge-backtest` first.
 
 ## For AI agents — use via MCP
 

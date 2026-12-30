@@ -142,7 +142,7 @@ test("a file under another name is named: other capitals, the slashes of Windows
 test("in the image without a folder of the user's, \"file not found\" says how to mount one", () => {
   const code = `import { nothingMounted, OWN_FOLDER } from ${JSON.stringify(join(process.cwd(), "src/workdir.ts"))}; console.log(OWN_FOLDER + "|" + nothingMounted());`;
   const r = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code], { cwd: process.cwd(), encoding: "utf8" });
-  assert.equal(r.stdout.trim(), `${process.cwd()}|${process.cwd().startsWith("/app") ? ". No folder of yours is mounted: start the server with `-v \"$PWD:/work\"`, and name a file as it is called in that folder." : ""}`, r.stderr);
+  assert.equal(r.stdout.trim(), `${process.cwd()}|${process.cwd().startsWith("/app") ? ". No folder of yours is mounted: start the server with `-v \"${PWD}:/work\"`, and name a file as it is called in that folder." : ""}`, r.stderr);
 });
 
 test("the trade list can be the name of its file", async () => {

@@ -459,7 +459,7 @@ test("fetch_binance_ohlcv records the instrument next to the CSV and says so, an
   assert.equal(r.data.instrument_path, `${out}.instrument.json`);
   // This server says that it runs in a container, and no folder is mounted there.
   assert.deepEqual(r.data.warnings, [
-    `The prices are in ${out}, inside this server's container, and are lost when the server ends. To keep such a file, mount a folder of yours: \`-v "$PWD:/work"\` in the command that starts the server.`,
+    `The prices are in ${out}, inside this server's container, and are lost when the server ends. To keep such a file, mount a folder of yours: \`-v "\${PWD}:/work"\` in the command that starts the server.`,
     `Recorded from Binance's public list, for you to state; no run uses it by itself: \`"syminfo": ${JSON.stringify(LISTED)}\`. ` +
     `The lot size isn't in it (${NO_LOT}). ${LOT_HINT}`,
   ]);

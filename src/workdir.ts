@@ -28,9 +28,12 @@ export function workInMountedFolder(mounted = MOUNTED): void {
 export const closedFolder = (): string => closed === undefined ? "" :
   `. This server may not open the folder that you mounted at ${closed}: on Linux start it with \`--user "$(id -u):$(id -g)"\`, so that it reads and writes as you do.`;
 
+/** With the braces it is right in PowerShell, too, which refuses "$PWD:/work". */
+export const MOUNT = "-v \"${PWD}:/work\"";
+
 /** Behind "file not found": that the server runs in the image, and no folder of the user's is there. */
 export const nothingMounted = (): string => process.cwd() !== OWN_FOLDER || !OWN_FOLDER.startsWith("/app") ? "" :
-  ". No folder of yours is mounted: start the server with `-v \"$PWD:/work\"`, and name a file as it is called in that folder.";
+  `. No folder of yours is mounted: start the server with \`${MOUNT}\`, and name a file as it is called in that folder.`;
 
 /**
  * The file in the server's folder that somebody can have meant by a name under which there is none: with the slashes of Windows, in other

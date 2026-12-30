@@ -58,7 +58,7 @@ import { faultWarnings } from "./known-faults.js";
 import { withInputNames } from "./script-inputs.js";
 import { plainForm } from "./spreadsheet.js";
 import { toolMeta } from "./tool-meta.js";
-import { MOUNTED, closedFolder, fileMeantBy, mountOf, nothingMounted } from "./workdir.js";
+import { MOUNT, MOUNTED, closedFolder, fileMeantBy, mountOf, nothingMounted } from "./workdir.js";
 
 // ─── Config ───────────────────────────────────────────────────────────────
 
@@ -166,7 +166,7 @@ function wayOut(e: unknown, mode: EngineRunner["mode"], path: string): string {
   return mountOf(path) === undefined ? ` Or ${MOUNT_ONE}` : " Where the server runs on Linux, start it with `--user \"$(id -u):$(id -g)\"`, so that it writes as you.";
 }
 
-const MOUNT_ONE = "mount a folder of yours: `-v \"$PWD:/work\"` in the command that starts the server.";
+const MOUNT_ONE = `mount a folder of yours: \`${MOUNT}\` in the command that starts the server.`;
 
 /** Where a file that the server has written lies, for whoever wants to open it. `what` and `verb`: "The full report", "is". */
 function placeOf(mode: EngineRunner["mode"], path: string, what: string, verb: string): Place {
@@ -1275,14 +1275,18 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
     "check_tradingview_parity grades the user's own TradingView Strategy Tester export (List of trades " +
     "CSV or XLSX report) against a PineForge run of the same script, trade by trade, with the same grader.";
   const localClause = runner.mode === "docker"
-    ? "Transpile and backtest run locally via the pineforge-release Docker image; nothing leaves the box, no API key."
+    ? "Transpile and backtest run locally via the pineforge-release Docker image; nothing leaves the computer, no API key."
     : "Everything runs in-process in this one container — no API key, no host Docker daemon; the user's code and data never leave the machine.";
+  // Word for word what pineforge.dev says. Nowhere else does this server call itself free.
+  const price =
+    "What it costs, in the words for the user: \"Free if you trade your own money in your own account. " +
+    "A company, a product or a prop-firm account needs a license (https://license.pineforge.dev).\"";
 
   const server = new McpServer(
     { name: "pineforge-backtest-mcp", version: VERSION },
     {
       capabilities: { tools: {} },
-      instructions: `PineForge backtests PineScript v6 strategies offline and deterministically. ${capabilityGap} ${proof} ${whenToUse} ${parityClause} ${localClause}`,
+      instructions: `PineForge backtests PineScript v6 strategies offline and deterministically. ${capabilityGap} ${proof} ${whenToUse} ${parityClause} ${localClause} ${price}`,
     }
   );
   // Left out without a word, `input` in place of `inputs` would run the script as it stands. A tool without fields takes any: some clients send it one of their own.
@@ -1304,9 +1308,9 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
     : "using the pineforge-codegen transpiler bundled in this image (in-process, no host Docker)";
   const backtestWhere = runner.mode === "docker"
     ? "via the pineforge-release Docker image on the user's local machine. Fully local — " +
-      "transpile + backtest run in-container; nothing leaves the box, no API key."
+      "transpile + backtest run in-container; nothing leaves the computer, no API key."
     : "via the bundled pineforge-release (in-process, no host Docker daemon). Fully local — " +
-      "transpile + backtest run in this image; nothing leaves the box, no API key.";
+      "transpile + backtest run in this image; nothing leaves the computer, no API key.";
   const gridWhere = runner.mode === "docker"
     ? "transpile the Pine source ONCE (locally, in-container)"
     : "transpile the Pine source ONCE (in-process, no host Docker)";
@@ -1441,9 +1445,8 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         runtime: RuntimeArgsSchema.optional().describe(
           "Engine runtime args applied to every combo in the sweep. Same " +
           "shape as backtest_pine.runtime — input_tf / script_tf / " +
-          "bar_magnifier / magnifier_samples / magnifier_dist. Currently " +
-          "fixed across the grid (not swept); add to the grid axes through " +
-          "future versions if you need to vary them."
+          "bar_magnifier / magnifier_samples / magnifier_dist. " +
+          "The same for every combination: for another timeframe start another sweep."
         ),
         max_combinations: z.number().int().min(1).optional()
           .describe("A bound of your own: a larger grid is refused before anything runs. Without it every combination runs, however many they are."),
@@ -1482,7 +1485,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "Check how closely PineForge reproduces a TradingView backtest, trade by trade. Give the Pine v6 " +
         "script and TradingView's own Strategy Tester export: the \"List of trades\" CSV or the XLSX report, " +
         "best by the name of its file. PineForge runs the script on the same market and window and grades the two trade lists " +
-        "with the grader behind its recorded parity figures. " +
+        "with the grader behind its published figures. " +
         "Returns the tier (excellent, strong, moderate, weak, minimal) with the trades that it covers, each check " +
         "with its thresholds, the first mismatches side by side with hints, and a timezone check. " +
         "Bars: pass ohlcv_csv_path or ohlcv_csv for any market; without them those of BINANCE:<SYMBOL> (spot) and BINANCE:<SYMBOL>.P (USDT-M perpetual) are fetched from " +
@@ -1609,7 +1612,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "fetching. Filters: `query` (substring of the symbol), `quote_asset` " +
         "(e.g. 'USDT'), `base_asset` (e.g. 'BTC'), `status` (e.g. 'TRADING'), " +
         "`contract_type` (futures only, e.g. 'PERPETUAL'). Results are " +
-        "cached 5 min in process. Free.",
+        "kept for five minutes.",
       inputSchema: {
         market: MarketSchema.describe("'spot' or 'usdt_perp'."),
         query: z.string().optional().describe("Case-insensitive substring of the symbol."),
@@ -1674,8 +1677,8 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "legend (note: via_transpiler still works end-to-end; unsupported means " +
         "refused, not compiling, stopping the run where its value is read, or " +
         "accepted with no effect) and the coverage " +
-        "version. Statuses describe what a backtest on THIS server can do. Cheap, " +
-        "free, local — no engine run, no I/O. Then drill in with get_coverage_topic " +
+        "version. Statuses describe what a backtest on THIS server can do. Quick and " +
+        "local: no engine run, and no file is read or written. Then drill in with get_coverage_topic " +
         "for one area's per-feature lists, or check_pine_feature to look up a " +
         "single identifier.",
       inputSchema: {},
@@ -1696,7 +1699,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "area and need to know precisely which functions there are implemented vs " +
         "skipped — e.g. before using request.security, the ta.* library, or " +
         "strategy risk knobs. Unknown ids return an error marker listing the valid " +
-        "ids. Local, free, no engine run.",
+        "ids. Local, no engine run.",
       inputSchema: {
         topic: z.string().describe(
           "Coverage topic id from list_coverage_topics (e.g. 'ta', " +
@@ -1725,7 +1728,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "(via_transpiler = works end-to-end; unsupported = refused, not compiling, " +
         "stopping the run, or no effect) and the note quotes the catalog entry, which says what THIS " +
         "server can and cannot do (e.g. request.security on another symbol). " +
-        "Local, free, no engine run.",
+        "Local, no engine run.",
       inputSchema: {
         feature: z.string().describe(
           "Pine identifier or namespace to look up, e.g. 'ta.supertrend', " +

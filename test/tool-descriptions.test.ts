@@ -52,6 +52,18 @@ test("the greeting says of the comparison with TradingView what the README says,
   assert.doesNotMatch(greeting, /probes|anomal|graded release/);
 });
 
+test("the greeting says once what the use costs, word for word as pineforge.dev does; nothing else that a tool says calls itself free or promises a coming version", async () => {
+  const PRICE = "Free if you trade your own money in your own account. A company, a product or a prop-firm account needs a license (https://license.pineforge.dev).";
+  for (const mode of ["local", "docker"] as const) {
+    const { greeting, tools } = await said(mode);
+    assert.equal(greeting.split(`What it costs, in the words for the user: "${PRICE}"`).length, 2, greeting);
+    const rest = greeting.replace(PRICE, "") + JSON.stringify(tools);
+    // "a free name" is one that no file has yet.
+    assert.deepEqual(rest.match(/.{0,40}\bfree\b(?! name).{0,40}/gi), null);
+    assert.doesNotMatch(rest, /future versions|\bthe box\b|recorded parity figures/);
+  }
+});
+
 test("backtest_pine, backtest_pine_grid and check_tradingview_parity say that a run uses what you state, and what is told", async () => {
   const list = await tools();
   for (const [name, sentence] of [["backtest_pine", `${TOLD} ${LOT}`], ["backtest_pine_grid", `${TOLD} ${LOT}`], ["check_tradingview_parity", ASKS.slice(0, -1)]] as const) {
