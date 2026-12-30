@@ -86,8 +86,14 @@ The first, 0.9.32-rc.1 on `pineforge-release`
 ### npm / npx
 
 ```bash
-npx -y @pineforge/backtest-mcp
+npx -y @pineforge/backtest-mcp@latest
 ```
+
+With `@latest` each start takes the newest version. Without it an older npm, such as the
+9.6.4 of Node 20.0, stays with the version that it loaded first. When your computer has no
+network, npm tries for more than a minute before it starts the version that is there, and
+your client may give up by then. For that time write
+`npx -y --prefer-offline @pineforge/backtest-mcp@latest`: it starts at once.
 
 Needs Node ≥ 20 and a running Docker daemon: each transpile and backtest is a
 `docker run --rm --network=none` of the engine image (`PINEFORGE_IMAGE`, defaulting
