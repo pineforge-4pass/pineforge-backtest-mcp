@@ -174,6 +174,8 @@ In the folder with your files, with the image loaded:
 claude mcp add pineforge-backtest "--" docker run --rm -i -v "${PWD}:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
 ```
 
+On Windows type it in PowerShell; the older window, cmd, doesn't know `${PWD}`.
+
 This client has the server in that folder alone. It waits 30 seconds for a server to
 start, so without the image the first start can fail. If it says that the server
 "already exists", type `claude mcp remove pineforge-backtest -s local` first.
