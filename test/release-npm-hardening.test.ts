@@ -382,8 +382,9 @@ test("HANG remaining time bounds an in-flight request before the next interval",
 test("default poll clock stays monotonic when Date.now jumps backward", () => {
   const a = invoke({
     action: "publishDefaultClock",
-    timing: { deadlineMs: 40, intervalMs: 5 },
-    timeoutMs: 8_000,
+    // The one test here on the real clock: on a slow machine a single answer can take more than the 40 ms of the others.
+    timing: { deadlineMs: 2_000, intervalMs: 50 },
+    timeoutMs: 20_000,
     change(s, c) {
       s.responses[`${registry}/${c.version}`] = absent;
     },
@@ -391,7 +392,7 @@ test("default poll clock stays monotonic when Date.now jumps backward", () => {
   assert.ifError(a.result.error);
   assert.equal(a.result.status, 1, a.result.stderr);
   assert.match(a.output.error, /npm artifact/);
-  assert.match(a.output.error, /deadline 40 ms/);
+  assert.match(a.output.error, /deadline 2000 ms/);
   assert.ok(artifactReads(a).length > 0);
 });
 

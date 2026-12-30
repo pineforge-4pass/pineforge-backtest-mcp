@@ -170,7 +170,7 @@ claude mcp add pineforge-backtest -- docker run --rm -i -v "${PWD}:/work" ghcr.i
 
 This client has the server in that folder alone. It waits 30 seconds for a server to
 start, so without the image the first start can fail. If it says that the server
-"already exists", type `claude mcp remove pineforge-backtest` first.
+"already exists", type `claude mcp remove pineforge-backtest -s local` first.
 
 ## For AI agents — use via MCP
 
