@@ -161,10 +161,12 @@ function clockOf(zone: string): (day: number, time: number) => number | undefine
  * The hours of a market: groups of parts, each group with the weekdays on which it holds (1 is Sunday), as in 0930-1600:2|1000-1600:3456.
  * A part goes from `start` to `end`, in minutes behind midnight. `night`: it begins on an evening before the date, for it runs over midnight, or it ends before that
  * and stands in front of the day. TradingView's long form says itself how many days `before`: 1500F3-0500F2. No part at all: round the clock.
+ * Behind a part can stand the time of its auction and the same part with its early and late hours, as in 0930-1200A0900E0920-1211: neither opens the day.
  */
 function hoursOf(text: string) {
   // 9:30 is 0930; the weekdays behind the hours have a colon, too: 9:30-16:00:23456.
-  return text.replace(/(?<!\d)(\d{1,2}):(\d{2})(?!\d)/g, (_, hours: string, minutes: string) => hours.padStart(2, "0") + minutes).split("|").map((group) => {
+  return text.replace(/(?<!\d)(\d{1,2}):(\d{2})(?!\d)/g, (_, hours: string, minutes: string) => hours.padStart(2, "0") + minutes)
+    .replace(/A\d{4}|E\d{4} *- *\d{4}/g, "").split("|").map((group) => {
     const parts = [...group.matchAll(/(\d{2})(\d{2})(?:F(\d*))? *- *(\d{2})(\d{2})/g)].map(([, h1, m1, before, h2, m2]) =>
       ({ start: Number(h1) * 60 + Number(m1), end: Number(h2) * 60 + Number(m2), before: before === undefined ? undefined : Number(before || 1) }));
     return {

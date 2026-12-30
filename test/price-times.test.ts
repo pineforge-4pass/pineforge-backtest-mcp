@@ -167,6 +167,38 @@ test("a day alone counts from the opening of the market that the caller names, a
   assert.deepEqual(await at({ type: "index", timezone: "Africa/Cairo", session: "24x7" }, "2024-04-26"), ["2024-04-25T22:00"], "a midnight that the clocks skip: the day's first moment");
 });
 
+/**
+ * The hours of our own market files (pineforge.dev/markets) that say more than their parts: behind a part the time of its auction (A) and the same part with its
+ * early and late hours (E), parts joined by U or S, other hours from a date on (#). Beside each the same hours written plainly, and when Monday, 5 January 2026 opens
+ * and Thursday, 8 January behind a day that the file leaves out.
+ */
+const SPELT = [
+  ["Asia/Hong_Kong", "0930-1200A0900E0920-1211U1300-1600E1300-1611", "0930-1200,1300-1600", "2026-01-05T01:30", "2026-01-08T01:30"],
+  ["Asia/Shanghai", "0930-1130E0925-1131S1300-1500E1300-1501", "0930-1130,1300-1500", "2026-01-05T01:30", "2026-01-08T01:30"],
+  ["Asia/Tokyo", "0900-1130E0900-1137U1230-1531", "0900-1130,1230-1531", "2026-01-05T00:00", "2026-01-08T00:00"],
+  ["Asia/Taipei", "1500-0500,0845-1345E0845-1346:23456", "1500-0500,0845-1345:23456", "2026-01-02T07:00", "2026-01-06T07:00"],
+  ["Asia/Taipei", "1725-0500,0845-1345E0845-1346:23456", "1725-0500,0845-1345:23456", "2026-01-02T09:25", "2026-01-06T09:25"],
+  ["Asia/Kolkata", "0915-1530#20260803/0915-1515#20261207/0915-1530", "0915-1530", "2026-01-05T03:45", "2026-01-08T03:45"],
+] as const;
+
+test("the hours of our own market files open a day as the same hours do without their auction and their early and late windows", async () => {
+  const days = ["2026-01-02", "2026-01-05", "2026-01-06", "2026-01-08"];
+  for (const [timezone, spelt, plain, monday, behind] of SPELT) {
+    const market = { type: "stock", timezone }, read = await moments({ ...market, session: spelt }, ...days);
+    assert.deepEqual([read.at[1], read.at[3]], [monday, behind], spelt);
+    assert.deepEqual(read, await moments({ ...market, session: plain }, ...days), spelt);
+    assert.deepEqual(await at({ ...market, session: "0400-2000", session_kind: "extended", regular_hours: spelt }, ...days), read.at, `${spelt} beside early and late trade`);
+  }
+});
+
+test("rows that stand at the close of such hours are days as well: at the end of the last part, and not of its late window", async () => {
+  for (const [timezone, spelt, , close, opens] of [[...SPELT[0].slice(0, 3), "16:00", "01:30"], [...SPELT[1].slice(0, 3), "15:00", "01:30"]] as string[][]) {
+    const { at: opened, warnings } = await moments({ type: "stock", timezone, session: spelt }, `2026-01-02 ${close}`, `2026-01-05 ${close}`, `2026-01-06 ${close}`);
+    assert.deepEqual(opened, ["2026-01-02", "2026-01-05", "2026-01-06"].map((day) => `${day}T${opens}`), spelt);
+    assert.match(warnings[0]!, /^Every bar in your price file stands at the close of the market, which only marks its day, so each counts from the opening of the market: 2026-01-02 from 09:30 in Asia\//);
+  }
+});
+
 test("a coin's day, and that of a market which nobody has named, begins at midnight UTC", async () => {
   assert.deepEqual(await moments(COIN, "2025-10-07", "2025-10-08"), { at: ["2025-10-07T00:00", "2025-10-08T00:00"], warnings: [] });
   assert.deepEqual(await moments({}, "2025-10-07"), { at: ["2025-10-07T00:00"], warnings: [NOBODY_SAID] });
