@@ -171,7 +171,7 @@ Cursor expands `${workspaceFolder}`:
 In the folder with your files, with the image loaded:
 
 ```bash
-claude mcp add pineforge-backtest -- docker run --rm -i -v "${PWD}:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
+claude mcp add pineforge-backtest "--" docker run --rm -i -v "${PWD}:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
 ```
 
 This client has the server in that folder alone. It waits 30 seconds for a server to
