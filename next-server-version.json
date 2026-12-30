@@ -1,4 +1,4 @@
 {
   "after": "0.9.55",
-  "reason": "No tool writes over a file of yours any more, no limit of the server ends a run, price files are read as a spreadsheet saves them, and a result says first of all if the script has a form that PineForge 2.0 gets wrong."
+  "reason": "No tool writes over a file of yours any more, no limit of the server ends a run, a CSV file is read as a spreadsheet saves it, and a result says first of all if the script has a form that PineForge 2.0 gets wrong."
 }

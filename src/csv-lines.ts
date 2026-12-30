@@ -28,15 +28,21 @@ const CELLS: Record<string, RegExp> = Object.fromEntries([",", ";", "\t"].map((s
 
 export type Encoding = "utf-8" | "utf-16le" | "utf-16be";
 
-/** How a file is written, by its byte-order mark: a spreadsheet's "Unicode text" is UTF-16. */
-export async function encodingOf(path: string): Promise<Encoding> {
+/** The first bytes of a file, in hex. */
+export async function firstBytes(path: string, count: number): Promise<string> {
   const file = await open(path, "r");
   try {
-    const { buffer } = await file.read(Buffer.alloc(2), 0, 2, 0);
-    return buffer[0] === 0xff && buffer[1] === 0xfe ? "utf-16le" : buffer[0] === 0xfe && buffer[1] === 0xff ? "utf-16be" : "utf-8";
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(count), 0, count, 0);
+    return buffer.toString("hex", 0, bytesRead);
   } finally {
     await file.close();
   }
+}
+
+/** How a file is written, by its byte-order mark: a spreadsheet's "Unicode text" is UTF-16. */
+export async function encodingOf(path: string): Promise<Encoding> {
+  const mark = await firstBytes(path, 2);
+  return mark === "fffe" ? "utf-16le" : mark === "feff" ? "utf-16be" : "utf-8";
 }
 
 /** The lines of a file, a megabyte's worth at a time. */

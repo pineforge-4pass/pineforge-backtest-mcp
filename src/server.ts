@@ -1365,7 +1365,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
           "Absolute or cwd-relative path to your price file, a CSV whose first line names the columns: timestamp,open,high,low,close,volume " +
           "(timestamp = UNIX ms UTC) or, as TradingView exports a chart, time,open,high,low,close,Volume. `time` holds UNIX seconds or milliseconds, or a date and " +
           "time with its offset. One without an offset counts by `syminfo.timezone`, and a day alone from the opening that `syminfo.session` names; the result says so. " +
-          "A file as a spreadsheet saves it is read, too (semicolons or tabs, a decimal comma, UTF-16), so pass it as it is. " +
+          "A CSV file as a spreadsheet saves it is read, too (semicolons or tabs, a decimal comma, UTF-16), so pass it as it is; a workbook (.xlsx) isn't. " +
           "Of a file that can't be read the answer says what is wrong, and in which line."
         ),
         image: z.string().optional().describe(

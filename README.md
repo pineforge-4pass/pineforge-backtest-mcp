@@ -287,8 +287,8 @@ gap between the first two CSV rows.
 
 - `timestamp,open,high,low,close,volume`, with the open time of each bar in UNIX milliseconds;
 - `time,open,high,low,close,Volume`, as TradingView writes it when you export a chart's data;
-- either of them as a spreadsheet saves it: semicolons or tabs between the columns, a comma before the decimals, marks
-  between the thousands, UTF-16.
+- either of them as a spreadsheet saves it as CSV: semicolons or tabs between the columns, a comma before the decimals,
+  marks between the thousands, UTF-16. The workbook itself (`.xlsx`, `.xls`, `.ods`) is refused.
 
 Capital letters make no difference, and the names may stand in angle brackets (`<CLOSE>`). The column of the times may also
 be called `Date` or `Datetime`, as in Yahoo's files, or `Unix`, and `Date` and `Time` may be two columns. Other columns do no
@@ -312,7 +312,7 @@ the evening on which its trading day opened: Sunday's row is Monday. Everything 
 
 **Coming from an earlier version.** Up to 0.9.55 `backtest_pine` and `backtest_pine_grid` read the first form alone, and
 a sweep on a file that the engine can't read came back as a list of failed combinations. Now it ends with the engine's
-answer. No tool read a spreadsheet's file. `check_tradingview_parity` refused milliseconds in `time` and times without an offset, and took every day for one
+answer. No tool read a CSV file as a spreadsheet saves it. `check_tradingview_parity` refused milliseconds in `time` and times without an offset, and took every day for one
 that begins at midnight UTC and a missing volume for 0 (it is `na` now). It read two kinds of row that it refuses now: one
 whose volume is a word, and one with more or fewer cells than the first line names, for a comma within a number
 (`1,541,000`) moves every cell behind it.

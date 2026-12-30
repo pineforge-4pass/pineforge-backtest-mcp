@@ -4,10 +4,12 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../src/server.js";
 import type { BacktestCall, EngineRunner, ParityCall } from "../src/engine.js";
+import { zip } from "./fixtures/parity/xlsx.js";
 
 const TOOLS = ["backtest_pine", "backtest_pine_grid", "check_tradingview_parity"] as const;
 const LIST = "Trade number,Type,Date and time,Signal,Price USD,Size (qty),Net PnL USD\n1,Exit long,2026-01-02 00:30,close,102,1,0.25\n1,Entry long,2026-01-02 00:15,open,100,1,0.25\n";
@@ -115,6 +117,15 @@ test("what two readings fit, and what is no number, is refused with its line and
   const yen = same(await ask(file("157.123;157.200;157.100;157.150;10", "157.150;157.160;157.000;157.010;12")));
   assert.deepEqual(yen.bars!.slice(1).map((row) => row.split(",")[1]), ["157.123", "157.150"]);
   assert.deepEqual(yen.warnings, ["157.123 in line 2 of your price file was read as a number with three decimals, and so was every number like it. If the point stands between thousands, write the numbers without it.", LOCAL]);
+});
+
+// What a person calls "my Excel file" is the workbook, and the engine would say of it only that it has no column open.
+test("a workbook itself and a packed file are refused with the way out", async () => {
+  const old = Buffer.concat([Buffer.from("d0cf11e0a1b11ae1", "hex"), Buffer.alloc(504)]);
+  for (const content of [zip([{ name: "xl/workbook.xml", data: Buffer.from("<workbook/>") }]), old, gzipSync(BARS.join("\n"))]) {
+    const { refused } = same(await ask(content));
+    assert.equal(refused, "1: this is a packed file or a workbook, not text. Unpack it, or save it as CSV.");
+  }
 });
 
 test("a volume under another name is never lost in silence", async () => {

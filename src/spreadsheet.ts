@@ -6,7 +6,7 @@
  */
 
 import { createReadStream } from "node:fs";
-import { cellsOf, encodingOf, linesOf, rewrite, type Encoding } from "./csv-lines.js";
+import { cellsOf, encodingOf, firstBytes, linesOf, rewrite, type Encoding } from "./csv-lines.js";
 import { csvCell } from "./parity/index.js";
 import { PRICE_NAMES, PriceFileError, TIME_NAMES } from "./price-file.js";
 
@@ -111,8 +111,12 @@ export interface PlainFile {
   said: string[];
 }
 
+/** The first bytes of files that aren't text: packed ones, among them the workbooks of spreadsheets (.xlsx and .ods are zip files). */
+const PACKED = /^(504b0304|1f8b|d0cf11e0|377abcaf|52617221|28b52ffd|fd377a58|50415231)/;
+
 /** The file itself where it is plain already, or can't be told; else a copy in the plain form at `to`. */
 export async function plainForm(from: string, to: string): Promise<PlainFile> {
+  if (PACKED.test(await firstBytes(from, 4))) throw new PriceFileError("this is a packed file or a workbook, not text. Unpack it, or save it as CSV.", 1);
   const encoding = await encodingOf(from), [head, second] = await firstRows(from, encoding), layout = layoutOf(head, second);
   if (!layout) return { path: from, said: [] };
   const { separator, names, times, numbers } = layout, columns = names.length, noVolume = withoutVolume(layout);
