@@ -149,7 +149,7 @@ export function requestFaults(source: string): RequestFault[] {
             line: one.line, what: `the request.security call stands in one arm of a block and reads ${other.name}, which line ${other.line} changes in another arm: it looks like it has that arm's value`,
             instead: "write the call above the block and use its value in the arm",
             besides: "There it reads the variable as it was above the block, as on TradingView: a `var` that only lines below change keeps its first value for the whole run. " +
-              "If you want the value that goes on, write the line that changes it above the call, too.",
+              "If you want the value that goes on, write the line that changes it above the call, too, together with its `if`.",
           });
           break;
         }

@@ -78,7 +78,7 @@ test("a result says it before all else, as long as the converter is the one that
   // The way out for a request in one arm: what it reads there, and what to write for the value that goes on.
   const arm = faultWarnings(script("var float x = 1.0", "float asked = na", "if close > open", "    x := close", "else", "    asked := request.security(syminfo.tickerid, \"60\", x)"), CONVERTER, "2.0.2");
   assert.deepEqual([arm.length, arm[0]!.split("no message of its own. ")[1]], [1, "Write the call above the block and use its value in the arm, and run it again. There it reads the variable as it was above the block, " +
-    "as on TradingView: a `var` that only lines below change keeps its first value for the whole run. If you want the value that goes on, write the line that changes it above the call, too. " +
+    "as on TradingView: a `var` that only lines below change keeps its first value for the whole run. If you want the value that goes on, write the line that changes it above the call, too, together with its `if`. " +
     "The whole list: https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867"]);
 
   // Every tool that shows figures, on a server that carries this converter.
