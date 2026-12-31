@@ -11,7 +11,7 @@ export interface ConverterNote {
   code: string;
   line?: number;
   message: string;
-  /** What to do about it, where the converter says it. */
+  /** What it means or what to do about it, where the converter says it. */
   hint?: string;
 }
 

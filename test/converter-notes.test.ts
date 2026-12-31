@@ -13,13 +13,16 @@ import { LocalRunner, parityCoreDir, type EngineRunner } from "../src/engine.js"
 import { createServer } from "../src/server.js";
 
 /** What the converter of release 2.0.2 says of a script that reads `n` in a request above `n := n + 1`, and `bar_index` twice. */
-const BEFORE = { code: "PF-W2014", line: 5, message: "request.security on line 4 reads 'n' before this assignment writes it." };
+const BEFORE = {
+  code: "PF-W2014", line: 5, message: "request.security on line 4 reads 'n' before this assignment writes it.",
+  hint: "The request evaluates the variable's declaration on the requested bars. Its first later write cannot affect that read, including a read through a copy.",
+};
 const INDEX = (line: number) => ({
   code: "PF-W1067", line, message: "bar_index diverges from TradingView semantics in PineForge.",
   hint: "bar_index depends on the data window; PineForge and TradingView produce different values for the same script.",
 });
 const SAID = [
-  "The converter's note PF-W2014 on line 5: request.security on line 4 reads 'n' before this assignment writes it.",
+  "The converter's note PF-W2014 on line 5: request.security on line 4 reads 'n' before this assignment writes it. The request evaluates the variable's declaration on the requested bars. Its first later write cannot affect that read, including a read through a copy.",
   "The converter's note PF-W1067 on lines 6 and 8: bar_index diverges from TradingView semantics in PineForge. bar_index depends on the data window; PineForge and TradingView produce different values for the same script.",
 ];
 const NOT_READ = "The converter's own warnings on this script could not be read, so there may be some.";
@@ -31,12 +34,13 @@ test("each warning is said once, with its code and its lines, and what every sec
   assert.deepEqual([lines(6, 8, 9, 12), lines(6, 8, 9, 12, 15), lines(1, 2, 3, 4, 5, 6, 7)], [" on lines 6, 8, 9 and 12", " on lines 6, 8, 9 and 2 more", " on lines 1, 2, 3 and 4 more"]);
   assert.deepEqual(noteSentences([{ code: "PF-W1", message: "m" }]), ["The converter's note PF-W1: m"]);
   assert.deepEqual(noteSentences([]), []);
-  const many = noteSentences(Array.from({ length: 13 }, (_, i) => ({ ...BEFORE, line: i + 1, message: `m${i}` })));
+  const many = noteSentences(Array.from({ length: 13 }, (_, i) => ({ code: "PF-W2014", line: i + 1, message: `m${i}` })));
   assert.deepEqual([many.length, many[9], many[10]], [11, "The converter's note PF-W2014 on line 10: m9", "The converter has 3 more notes on this script."]);
 });
 
 test("a list in another form is an error, and not an empty one", () => {
-  assert.deepEqual(readNotes([{ ...BEFORE, hint: null, more: 1 }, { ...INDEX(6), line: null }]), [BEFORE, { ...INDEX(6), line: undefined }].map((one) => JSON.parse(JSON.stringify(one))));
+  const bare = { code: "PF-W1", message: "m" };
+  assert.deepEqual(readNotes([BEFORE, { ...bare, line: null, hint: null, more: 1 }]), [BEFORE, bare]);
   for (const other of [undefined, null, {}, "x", [null], [1], [{ code: "PF-W2014" }], [{ code: 1, message: "m" }]]) assert.throws(() => readNotes(other), /the converter's list/, JSON.stringify(other));
 });
 
@@ -49,19 +53,24 @@ test("the program that asks the converter: its warnings alone, of a script on st
       return spawnSync("python3", ["-I", "-B", "-c", readFileSync(join(parityCoreDir(), "converter_notes.py"), "utf8")], { input: script, encoding: "utf8", env: { ...process.env, PINEFORGE_PREFIX: prefix, LC_ALL: "C" } });
     };
     writeFileSync(join(place, "errors.py"), "class CompileError(Exception):\n    pass\n");
+    // What the converter says of the place itself goes before what it says of the code in general.
     const LISTS = `from types import SimpleNamespace as S
 from .errors import CompileError
-def one(level, code, line):
-    return S(level=S(value=level), code=code, message="of " + code, hint=None, location=line and S(line=line))
+def one(level, code, line, hint=None):
+    return S(level=S(value=level), code=code, message="of " + code, hint=hint, location=line and S(line=line))
+def diagnostics_catalog():
+    return {"codes": {code: {"explanation": "in general"} for code in ("PF-W1508", "PF-W2014", "PF-W1067")}}
 def transpile_full(source, filename):
     assert "快線" in source
-    return {"cpp": "", "diagnostics": [one("note", "PF-W1508", 3), one("warning", "PF-W2014", 5), one("warning", "PF-W1", None)]}
+    return {"cpp": "", "diagnostics": [one("note", "PF-W1508", 3), one("warning", "PF-W2014", 5), one("warning", "PF-W1067", 6, "here"), one("warning", "PF-W1", None)]}
 `;
     const { status, stdout, stderr } = ask(LISTS);
-    assert.deepEqual([status, stderr, JSON.parse(stdout)], [0, "", [{ code: "PF-W2014", line: 5, message: "of PF-W2014", hint: null }, { code: "PF-W1", line: null, message: "of PF-W1", hint: null }]]);
-    const refused = ask("from .errors import CompileError\ndef transpile_full(source, filename):\n    raise CompileError('no')\n");
+    assert.deepEqual([status, stderr, JSON.parse(stdout)], [0, "", [
+      { code: "PF-W2014", line: 5, message: "of PF-W2014", hint: "in general" }, { code: "PF-W1067", line: 6, message: "of PF-W1067", hint: "here" }, { code: "PF-W1", line: null, message: "of PF-W1", hint: null }]]);
+    const GENERAL = "def diagnostics_catalog():\n    return {'codes': {}}\n";
+    const refused = ask(`${GENERAL}from .errors import CompileError\ndef transpile_full(source, filename):\n    raise CompileError('no')\n`);
     assert.deepEqual([refused.status, refused.stdout], [0, "[]"]);
-    for (const other of ["", "def transpile_full(source, filename):\n    return {'cpp': ''}\n", "def transpile_full(source, filename):\n    raise ValueError('x')\n"]) {
+    for (const other of ["", GENERAL, `${GENERAL}def transpile_full(source, filename):\n    return {'cpp': ''}\n`, `${GENERAL}def transpile_full(source, filename):\n    raise ValueError('x')\n`]) {
       const { status: code, stdout: out } = ask(other);
       assert.deepEqual([code, out], [1, ""], other);
     }
@@ -170,7 +179,7 @@ test("in the image the server asks the converter beside it, and gives up with th
   try {
     mkdirSync(place, { recursive: true });
     writeFileSync(join(place, "errors.py"), "class CompileError(Exception):\n    pass\n");
-    writeFileSync(join(place, "__init__.py"), "import time\nfrom types import SimpleNamespace as S\ndef transpile_full(source, filename):\n    if 'slow' in source:\n        time.sleep(60)\n" +
+    writeFileSync(join(place, "__init__.py"), "import time\nfrom types import SimpleNamespace as S\ndef diagnostics_catalog():\n    return {'codes': {}}\ndef transpile_full(source, filename):\n    if 'slow' in source:\n        time.sleep(60)\n" +
       "    return {'diagnostics': [S(level=S(value='warning'), code='PF-W2014', message=source, hint=None, location=S(line=5))]}\n");
     const local = new LocalRunner(prefix), from = process.cwd();
     writeFileSync(join(prefix, "json.py"), "raise RuntimeError('a file of the user, in the folder where the server runs')\n");

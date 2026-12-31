@@ -204,7 +204,7 @@ The tiers that `check_tradingview_parity` gives your own list stand [further dow
 
 [The converter's public list](https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867) has a script for each, and the other forms that go wrong, which this server doesn't look for.
 
-**What the converter itself warns of in your script** stands in `warnings`, too, each once, with its code and its lines: `The converter's note PF-W2014 on line 6: request.security on line 5 reads 'level' before this if statement writes it.` The engine's image doesn't print these by itself, so the server asks it for them. If that fails, the run goes on, and `warnings` says that they could not be read.
+**What the converter itself warns of in your script** stands in `warnings`, too, each once, with its code, its lines and the converter's own explanation: `The converter's note PF-W2014 on line 6: request.security on line 5 reads 'level' before this if statement writes it. The request evaluates the variable's declaration on the requested bars. ...` The engine's image doesn't print these by itself, so the server asks it for them. If that fails, the run goes on, and `warnings` says that they could not be read.
 
 **What is wrong in this server itself** stands in [its own list](https://github.com/pineforge-4pass/pineforge-backtest-mcp/issues/118), each point with the versions that have it and the way round it.
 
