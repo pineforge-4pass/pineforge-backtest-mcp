@@ -132,15 +132,11 @@ echo '{"engine":"pineforge","error":"the script stops here on purpose","code":"r
 echo "[pineforge] backtest failed" >&2
 exit 4`;
 
-test("the engine's own words of a stopped run reach the user, with its code", async () => {
+test("the engine's own words of a stopped run reach the user, with its code, and nothing of how its process ended", async () => {
   fakeDocker(STOPPED);
-  await assert.rejects(new DockerRunner("img:9").backtest(inputs()), (e: Error) => {
-    assert.match(e.message, /^docker exited 4: the script stops here on purpose \(run_script_error\)\nstderr \(last 2KB\):\n/);
-    assert.match(e.message, /\[pineforge\] backtest failed/);
-    return true;
-  });
-  await assert.rejects(new LocalRunner(prefixWith(STOPPED)).backtest(inputs()),
-    /^Error: engine backtest failure \(exit 4\): the script stops here on purpose \(run_script_error\)\n\[pineforge\] running/);
+  for (const runner of [new DockerRunner("img:9"), new LocalRunner(prefixWith(STOPPED))]) {
+    await assert.rejects(runner.backtest(inputs()), /^Error: The engine ended the run: the script stops here on purpose \(run_script_error\)$/);
+  }
 });
 
 test("a failure that says nothing on stdout, or something that is not the engine's, stays its stderr", async () => {

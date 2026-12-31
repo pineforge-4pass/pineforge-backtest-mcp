@@ -167,6 +167,38 @@ test("a day alone counts from the opening of the market that the caller names, a
   assert.deepEqual(await at({ type: "index", timezone: "Africa/Cairo", session: "24x7" }, "2024-04-26"), ["2024-04-25T22:00"], "a midnight that the clocks skip: the day's first moment");
 });
 
+/**
+ * The hours of our own market files (pineforge.dev/markets) that say more than their parts: behind a part the time of its auction (A) and the same part with its
+ * early and late hours (E), parts joined by U or S, other hours from a date on (#). Beside each the same hours written plainly, and when Monday, 5 January 2026 opens
+ * and Thursday, 8 January behind a day that the file leaves out.
+ */
+const SPELT = [
+  ["Asia/Hong_Kong", "0930-1200A0900E0920-1211U1300-1600E1300-1611", "0930-1200,1300-1600", "2026-01-05T01:30", "2026-01-08T01:30"],
+  ["Asia/Shanghai", "0930-1130E0925-1131S1300-1500E1300-1501", "0930-1130,1300-1500", "2026-01-05T01:30", "2026-01-08T01:30"],
+  ["Asia/Tokyo", "0900-1130E0900-1137U1230-1531", "0900-1130,1230-1531", "2026-01-05T00:00", "2026-01-08T00:00"],
+  ["Asia/Taipei", "1500-0500,0845-1345E0845-1346:23456", "1500-0500,0845-1345:23456", "2026-01-02T07:00", "2026-01-06T07:00"],
+  ["Asia/Taipei", "1725-0500,0845-1345E0845-1346:23456", "1725-0500,0845-1345:23456", "2026-01-02T09:25", "2026-01-06T09:25"],
+  ["Asia/Kolkata", "0915-1530#20260803/0915-1515#20261207/0915-1530", "0915-1530", "2026-01-05T03:45", "2026-01-08T03:45"],
+] as const;
+
+test("the hours of our own market files open a day as the same hours do without their auction and their early and late windows", async () => {
+  const days = ["2026-01-02", "2026-01-05", "2026-01-06", "2026-01-08"];
+  for (const [timezone, spelt, plain, monday, behind] of SPELT) {
+    const market = { type: "stock", timezone }, read = await moments({ ...market, session: spelt }, ...days);
+    assert.deepEqual([read.at[1], read.at[3]], [monday, behind], spelt);
+    assert.deepEqual(read, await moments({ ...market, session: plain }, ...days), spelt);
+    assert.deepEqual(await at({ ...market, session: "0400-2000", session_kind: "extended", regular_hours: spelt }, ...days), read.at, `${spelt} beside early and late trade`);
+  }
+});
+
+test("rows that stand at the close of such hours are days as well: at the end of the last part, and not of its late window", async () => {
+  for (const [timezone, spelt, , close, opens] of [[...SPELT[0].slice(0, 3), "16:00", "01:30"], [...SPELT[1].slice(0, 3), "15:00", "01:30"]] as string[][]) {
+    const { at: opened, warnings } = await moments({ type: "stock", timezone, session: spelt }, `2026-01-02 ${close}`, `2026-01-05 ${close}`, `2026-01-06 ${close}`);
+    assert.deepEqual(opened, ["2026-01-02", "2026-01-05", "2026-01-06"].map((day) => `${day}T${opens}`), spelt);
+    assert.match(warnings[0]!, /^Every bar in your price file stands at the close of the market, which only marks its day, so each counts from the opening of the market: 2026-01-02 from 09:30 in Asia\//);
+  }
+});
+
 test("a coin's day, and that of a market which nobody has named, begins at midnight UTC", async () => {
   assert.deepEqual(await moments(COIN, "2025-10-07", "2025-10-08"), { at: ["2025-10-07T00:00", "2025-10-08T00:00"], warnings: [] });
   assert.deepEqual(await moments({}, "2025-10-07"), { at: ["2025-10-07T00:00"], warnings: [NOBODY_SAID] });
@@ -240,23 +272,19 @@ test("Sundays in a file of days: beside Fridays the days are cut at midnight, wi
 test("without a market a time without an offset is refused, and the message says how it can be read", async () => {
   for (const cell of ["2025-12-01T13:15:00", "2025-12-01 13:15", "12/31/2025 13:15"]) {
     assert.ok((await refused({}, cell)).startsWith(`2: the time "${cell}" has no offset, so it doesn't say which moment is meant. Name the market's time zone in \`syminfo\`, ` +
-      "such as `\"timezone\": \"America/New_York\"`, and the times of the file count by its clock. Or write each with its offset: "));
+      "such as `\"timezone\": \"America/New_York\"`, for a coin `\"timezone\": \"UTC\"`, and the times of the file count by its clock. Or write each with its offset: "));
   }
   assert.match(await refused({ timezone: "America/New_Yorkk" }, "2025-12-01 13:15"), /^2: `syminfo\.timezone` "America\/New_Yorkk" is no time zone that is known, so its clock can't be read\. Give its IANA name, such as America\/New_York\.$/);
 });
 
-test("a form that nobody here knows goes to the engine as it came, and only the check, whose grading core can't read it either, says so by itself", async () => {
+test("a form that nobody here knows is refused by every tool in the same words, in the first row as in a later one", async () => {
   const UNREADABLE = /: the time ".+" can't be read\. Write it as year, month, day, time and offset, such as 2025-12-01T13:15:00\+08:00, or in seconds since 1970\.$/;
   // The last one is a day as Excel counts it.
   for (const cell of ["yesterday", "2025-02-30", "2025-12-01 25:00", "2025-12-01 13:30 PM", "2025-12-01 0:30 AM", "2025-12-01T13:15:00+14:30", "2025-12-01T13:15:00-12:01", "2025-12-01T13:15:00+08:75",
     "13/13/2025", "17645661000000000", "45992.5"]) {
-    for (const name of ["backtest_pine", "backtest_pine_grid"]) {
-      assert.equal((await ask(name, chart(cell), NEW_YORK)).isError, false, cell);
-      assert.equal(got.pop(), chart(cell));
-    }
-    assert.match((await ask("check_tradingview_parity", chart(cell), NEW_YORK)).text, UNREADABLE, cell);
+    assert.match(await refused(NEW_YORK, cell), UNREADABLE, cell);
   }
-  // Behind a row that is read here, every tool says it; also of a date with its year behind, for then the file doesn't say what comes first.
+  // Of a date with its year behind too: here the file doesn't say what comes first.
   for (const cell of ["soon", "12/02/2025 09:30"]) assert.match(await refused(NEW_YORK, "2025-12-01 09:30", cell), UNREADABLE);
 });
 
@@ -281,18 +309,20 @@ test("a row with more cells than names, or with fewer, is refused: a comma withi
   assert.equal(fewer, "no_bars: Bars row 3: it has 5 cells, and the first line names 6 columns. The file ends in the middle of a row, or a comma is missing.");
 });
 
-test("nothing but the times changes: other columns go, a line stays in its place, and a number with commas stays one cell", async () => {
+test("nothing but the times and the marks in a number changes: other columns go, and a line stays in its place", async () => {
   const text = '\uFEFF"time",symbol,"close","open","high","low","Volume"\n"2025-12-01 13:15:00","A, B","1.5","1","2","0.5","10"\n\n"2025-12-01 13:30:00","A, B","1,500","1","2","0.5",""\n';
   const r = await ask("backtest_pine", text, TAIPEI);
   assert.equal(r.isError, false, r.text);
-  assert.equal(got[0], 'timestamp,open,high,low,close,volume\n1764566100000,1,2,0.5,1.5,10\n\n1764567000000,1,2,0.5,"1,500",\n', "the engine judges the numbers");
+  assert.equal(got[0], "timestamp,open,high,low,close,volume\n1764566100000,1,2,0.5,1.5,10\n\n1764567000000,1,2,0.5,1500,\n");
   assert.equal(readFileSync(r.path, "utf8"), text, "the user's file is never written");
   // A blank beside a quotation mark belongs to neither side.
   assert.equal((await ask("backtest_pine", text.replaceAll('",', '" ,').replaceAll(',"', ', "'), TAIPEI)).isError, false);
   assert.equal(got[1], got[0]);
   // The check's grading core gets plain numbers; one that isn't is refused with its row, a volume as well.
-  assert.match((await ask("check_tradingview_parity", text, TAIPEI)).text, /^Bars row 4 has a missing or non-numeric price\./);
-  assert.match((await ask("check_tradingview_parity", chart("2025-12-01 13:15").replace(",10\n", ',"1,000"\n'), TAIPEI)).text, /^Bars row 2 has a volume that is no number\./);
+  assert.equal((await ask("check_tradingview_parity", text, TAIPEI)).isError, false);
+  assert.equal(got[2], got[0]!.replace("\n\n", "\n"));
+  assert.match((await ask("check_tradingview_parity", chart("2025-12-01 13:15").replace(",1.5,", ",dear,"), TAIPEI)).text, /^Bars row 2 has a missing or non-numeric price\./);
+  assert.match((await ask("check_tradingview_parity", chart("2025-12-01 13:15").replace(",10\n", ",many\n"), TAIPEI)).text, /^Bars row 2 has a volume that is no number\./);
 });
 
 test("the first line in other capitals, and `Date` or `Datetime` in place of `time`, as Yahoo has it, are read by every tool", async () => {
@@ -317,12 +347,13 @@ test("digits without a mark between them: a date with its time, seconds or milli
   const file = (head: string, ...cells: string[]) => [`${head},Open,High,Low,Close,Volume`, ...cells.map((cell) => `${cell},1,2,0.5,1.5,10`)].join("\n") + "\n";
   const own = "timestamp,open,high,low,close,volume\n1764599400000,1,2,0.5,1.5,10\n";
   for (const name of TOOLS) {
-    for (const [head, cell] of [["Datetime", "202512010930"], ["Datetime", "20251201093000"], ["time", "202512010930"], ["Timestamp", "1764599400"], ["Timestamp", "1764599400000"], ["Date", "1764599400"]] as const) {
+    for (const [head, cell] of [["Datetime", "202512010930"], ["Datetime", "20251201093000"], ["time", "202512010930"], ["Timestamp", "1764599400"], ["Timestamp", "1764599400000"], ["Date", "1764599400"],
+      ["Date,Time", "20251201,0930"], ["Date,Time", "2025-12-01,093000"], ["Date,Time", "01.12.2025,9:30 AM"]] as const) {
       got.length = 0;
       const r = await ask(name, file(head, cell), NEW_YORK);
       assert.deepEqual([r.isError, got[0]], [false, own], `${name} ${head} ${cell}: ${r.text.slice(0, 300)}`);
     }
-    for (const [head, cell, read] of [["Date,Time", "20251201,0930", "0930"], ["Date,Time", "12/01/2025,093000", "093000"], ["Date", "45992", "45992"], ["Datetime", "0", "0"], ["Timestamp", "45992", "45992"]] as const) {
+    for (const [head, cell, read] of [["Date,Time", "20251201,930", "930"], ["Date", "45992", "45992"], ["Datetime", "0", "0"], ["Timestamp", "45992", "45992"]] as const) {
       got.length = 0;
       const r = await ask(name, file(head, cell), NEW_YORK);
       assert.deepEqual([r.isError, got.length], [true, 0], `${name} ${head} ${cell}`);

@@ -125,16 +125,13 @@ test("a report that can't be written costs nobody the summary", async () => {
   chmodSync(join(dir, "locked"), 0o555);
   long = true; paid = 1;
   for (const name of ["backtest_pine", "backtest_pine_grid"]) {
-    const place = join(dir, "locked", `${name}.json`), { warnings, report_path, ...data } = await ask(name, { report_path: place, include_trades: true });
+    const place = join(dir, "locked", `${name}.json`), { warnings, report_path, ...data } = await ask(name, { report_path: place, ...(name === "backtest_pine_grid" ? { include_trades: true } : {}) });
     assert.equal(existsSync(place), false);
     assert.equal(report_path, null, name);
     assert.ok(warnings.includes(`The full report could not be written to ${place}: this server may not write there (EACCES). Name another file in \`report_path\`.`), JSON.stringify(warnings));
     assert.equal((name === "backtest_pine" ? data : data.best).summary.net_pnl, 12.5);
   }
-  // A folder in place of a file, and a folder that isn't there and isn't needed.
-  const folder = await ask("backtest_pine", { report_path: dir });
-  assert.match(folder.warnings[0], /^The full report could not be written to .*: EISDIR/);
-  assert.equal(folder.summary.net_pnl, 12.5);
+  // A folder that isn't there and isn't needed.
   long = false;
   await ask("backtest_pine", { report_path: join(dir, "not", "needed", "r.json") });
   assert.equal(existsSync(join(dir, "not")), false);

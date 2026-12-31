@@ -4,7 +4,7 @@
  * mounted at /work, so the server works in that.
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 /** The folder of this package itself. */
@@ -27,6 +27,33 @@ export function workInMountedFolder(mounted = MOUNTED): void {
 /** Behind "file not found": that the server may not open the mounted folder, if that is so. */
 export const closedFolder = (): string => closed === undefined ? "" :
   `. This server may not open the folder that you mounted at ${closed}: on Linux start it with \`--user "$(id -u):$(id -g)"\`, so that it reads and writes as you do.`;
+
+/** With the braces it is right in PowerShell, too, which refuses "$PWD:/work". */
+export const MOUNT = "-v \"${PWD}:/work\"";
+
+/** Behind "file not found": that the server runs in the image, and no folder of the user's is there. */
+export const nothingMounted = (): string => process.cwd() !== OWN_FOLDER || !OWN_FOLDER.startsWith("/app") ? "" :
+  `. No folder of yours is mounted: start the server with \`${MOUNT}\`, and name a file as it is called in that folder.`;
+
+/**
+ * The file in the server's folder that somebody can have meant by a name under which there is none: with the slashes of Windows, in other
+ * capitals, with a blank behind it, or by its place on their own computer, of which the server sees the mounted folder alone.
+ */
+export function fileMeantBy(name: string): string | undefined {
+  const parts = name.trim().replaceAll("\\", "/").replace(/^[A-Za-z]:/, "").split("/").filter((part) => part !== "" && part !== ".");
+  if (parts.includes("..")) return undefined;
+  for (let from = 0; from < parts.length; from++) {
+    const found: string[] = [];
+    for (const part of parts.slice(from)) {
+      const there = namesIn(found.join("/") || "."), one = there.includes(part) ? [part] : there.filter((other) => other.toLowerCase() === part.toLowerCase());
+      if (one.length !== 1) break;
+      found.push(one[0]!);
+    }
+    if (found.length === parts.length - from && statSync(found.join("/"), { throwIfNoEntry: false })?.isFile()) return found.join("/");
+  }
+  return undefined;
+}
+const namesIn = (folder: string): string[] => { try { return readdirSync(folder); } catch { return []; } };
 
 /** File systems that live in memory or in the container. */
 const OF_THE_CONTAINER = new Set(["overlay", "tmpfs", "proc", "sysfs", "devpts", "mqueue", "cgroup", "cgroup2"]);

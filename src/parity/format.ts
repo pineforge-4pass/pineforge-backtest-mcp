@@ -54,9 +54,9 @@ function checkValue(c: Json): string {
   if (v === null || v === undefined) return c.note ? str(c.note) : "not measured";
   if ("tradingview" in c || "pineforge" in c) {
     const parts = [`TradingView ${str(c.tradingview)}, PineForge ${str(c.pineforge)}`];
-    if (c.abs !== undefined) parts.push(`Δ ${str(c.abs)}`);
-    if (typeof v === "number" && v !== 0) parts.push(`(${pct(v, 2)})`);
-    return parts.join(" ");
+    // The grader counts the trades that only one side has, and not by how many one side has more.
+    if (c.abs !== undefined) parts.push(`${str(c.abs)} on one side only${typeof v === "number" && v !== 0 ? ` (${pct(v, 2)})` : ""}`);
+    return parts.join(", ");
   }
   if (/coverage/i.test(name)) {
     const of = typeof c.of === "number" ? ` (${str(c.unmatched)} of ${c.of} unmatched)` : "";
@@ -205,7 +205,7 @@ export function formatParityResult(response: unknown, opts: FormatOptions): stri
     const parts: string[] = [];
     if (win.range_start) parts.push(`first bar ${str(win.range_start)}${utc}`);
     if (win.range_end) {
-      parts.push(`range end ${str(win.range_end)}${utc}${win.range_end_source ? `, set by ${str(win.range_end_source)}` : ""}`);
+      parts.push(`range end ${str(win.range_end)}${utc}${win.range_end_source ? ", as stated" : ""}`);
     }
     if (parts.length) lines.push("", `Window: ${parts.join(", ")}.`);
   }

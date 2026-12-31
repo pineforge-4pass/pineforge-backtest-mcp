@@ -9,3 +9,4 @@ src/release.generated.ts
 .release-ci/
 test/.tmp-*
 __pycache__/
+pineforge-reports/

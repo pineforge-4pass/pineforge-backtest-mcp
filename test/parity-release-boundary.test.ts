@@ -42,7 +42,7 @@ for (const kind of ["empty", "status", "refused"] as const) {
         ohlcv_csv_path: fixture.bars, inputs: kind === "refused" ? { Period: 0 } : {},
       }, {
         resolvePath: (path) => resolve(path),
-        fetchBinanceCsv: async () => { throw new Error("boundary fixture must not fetch network data"); },
+        loadBinanceCsv: async () => { throw new Error("boundary fixture must not fetch network data"); },
       });
       const core = runner.coreResponse;
       assert.ok(core, JSON.stringify(result));

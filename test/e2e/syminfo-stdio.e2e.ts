@@ -186,7 +186,7 @@ test("a run the engine stops tells the engine's own reason, not only that it fai
     failing({ source: '//@version=6\nstrategy("Stops itself")\nif bar_index == 50\n    runtime.error("the script stops here on purpose")\n' }),
     failing({ runtime: { input_tf: "240", script_tf: "60" } }),
   ]);
-  assert.match(own, /exit(?:ed)? 4\)?: the script stops here on purpose \(strategy_runtime_error\)/);
+  assert.equal(own, "The engine ended the run: the script stops here on purpose (strategy_runtime_error)");
   assert.match(timeframe, /script timeframe must be coarser than or equal to input timeframe.* \(run_options_rejected\)/);
 });
 
@@ -312,7 +312,8 @@ test("700,000 bars: the equity curve goes into the file that the call names, and
 
   const path = join(WORKDIR, "long.json");
   const named = await tool("backtest_pine", { ...ask, report_path: map(path) });
-  assert.match(named.warnings.join("\n"), /^The profit is before commission: .*$/); // nothing of the curve
+  // Nothing of the curve; and what the converter says of the script, which the release image itself doesn't print.
+  assert.match(named.warnings.join("\n"), /^The converter's note PF-W1067 on lines 3 and 5: bar_index .*\nThe profit is before commission: .*$/);
   assert.match(named.report_path, /long\.json$/);
   assert.deepEqual([named.summary, named.metrics, named.trades], [plain.summary, plain.metrics, plain.trades]);
   const whole = JSON.parse(readFileSync(path, "utf8"));

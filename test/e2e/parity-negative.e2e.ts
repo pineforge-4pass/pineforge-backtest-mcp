@@ -324,15 +324,22 @@ test("a symbol with no bars source asks for bars", async () => {
   await stillServes();
 });
 
-test("an input named like a grader key is refused", async () => {
-  const out = await callParity(client, { ...args(), inputs: { expected_tier: "excellent" } });
-  report("input expected_tier", out);
-  assert.equal(out.isError, true);
-  assert.equal(out.data?.error, "reserved_input_name");
-  await stillServes();
+test("an input may bear the name of one of the check's own: the strategy gets it, and the check keeps its own", async () => {
+  const pine = MADE_PINE.replace('"Fast Length"', '"ohlcv_csv"').replace('"Slow Length"', '"expected_tier"'), inputs = { ohlcv_csv: 5, expected_tier: 12 };
+  const run = await client.callTool({ name: "backtest_pine", arguments: { source: pine, ohlcv_csv_path: map(join(dir, "made-4h.csv")), inputs, syminfo: { ...LOT, type: "crypto", mintick: 0.01 } } }, undefined, { timeout: 600_000 });
+  const own = (JSON.parse((run.content as Array<{ text?: string }>)[0]!.text!) as { trades: ReportTrade[] }).trades, list = args(listOfTrades(own));
+  assert.notEqual(own.length, trades.length);
+  const out = await callParity(client, { ...list, pine, inputs }), without = await callParity(client, { ...list, pine });
+  report("inputs named ohlcv_csv and expected_tier", out); report("the same list without them", without);
+  assert.deepEqual([out.data?.tier, out.data?.matched], ["excellent", own.length], out.formatted);
+  assert.notEqual(without.data?.tier, "excellent", without.formatted);
+  // One that the script doesn't have would be left out by the harness without a word.
+  const unknown = await callParity(client, { ...args(), inputs: { "Fast length": 5 } });
+  report("an input that the script doesn't have", unknown);
+  assert.deepEqual([unknown.isError, unknown.data?.message], [true, 'The script has no input named "Fast length", so nothing was compared. Its inputs are "Fast Length", "Slow Length".']);
 });
 
-test("an infinite loop is stopped with a timeout error", async () => {
+test("an infinite loop is stopped by the time limit that somebody has set", async () => {
   const pine = [
     "//@version=6",
     'strategy("loop forever", overlay = true)',
@@ -425,7 +432,7 @@ test("no trade lines up: minimal, with the trade counts the grader measured", as
   const checks = out.data?.checks as Array<Record<string, any>>;
   assert.deepEqual([checks[0]!.tradingview, checks[0]!.pineforge], [trades.length, trades.length]);
   assert.ok(checks.slice(1).every((c) => c.value === null), JSON.stringify(checks));
-  assert.ok(out.formatted.includes(`| trade count | TradingView ${trades.length}, PineForge ${trades.length} Δ ${2 * trades.length} (200.00%) |`), out.formatted);
+  assert.ok(out.formatted.includes(`| trade count | TradingView ${trades.length}, PineForge ${trades.length}, ${2 * trades.length} on one side only (200.00%) |`), out.formatted);
 });
 
 test("a non-finite P&L is refused before any run, as a plain error", async () => {

@@ -299,7 +299,7 @@ test("result text: tier, checks, counts, mismatches, timezone, versions, methodo
   };
   const text = formatParityResult(response, { retention: RETENTION_LOCAL, notes: ["Bars: your file."] });
   assert.match(text, /^Tier: strong: Close to TradingView/);
-  assert.match(text, /\| trade count \| TradingView 5, PineForge 5 Δ 0 \| exact \(0\) \| < 6% \| - \| meets excellent \|/);
+  assert.match(text, /\| trade count \| TradingView 5, PineForge 5, 0 on one side only \| exact \(0\) \| < 6% \| - \| meets excellent \|/);
   assert.match(text, /\| coverage \| 100\.0% \(0 of 5 unmatched\) \|/);
   assert.match(text, /\| exit price p90 \| 1\.0100% \| < 0\.01% \| < 0\.5% \| - \| meets strong \|/);
   assert.match(text, /\| entry price p90 \| 1 ticks \(0\.0006%\) \| <= 0\.5 ticks \| <= 5 ticks \| - \| meets strong \|/);
@@ -310,9 +310,9 @@ test("result text: tier, checks, counts, mismatches, timezone, versions, methodo
   assert.match(text, /deltas: entry 0\.0000%, exit 0\.9900%, P&L 39\.1300%, qty 0\.0000%, exit price Δ -20\.25, P&L Δ -20\.25/);
   assert.match(text, /Timezone: Every matched trade sits 8 h later/);
   assert.match(text, /Timezone: read in Asia\/Taipei, 5 trades match instead of 0 under UTC; the tier above uses UTC\./);
-  assert.match(text, /Window: first bar 2020-01-01 00:00 UTC, range end 2025-04-01 00:00 UTC, set by tape\./);
+  assert.match(text, /Window: first bar 2020-01-01 00:00 UTC, range end 2025-04-01 00:00 UTC, as stated\./);
   assert.match(text, /0 PineForge-only\.\n\nWarnings:\n- Something else\.\n\nMismatches \(first 1, /); // what explains the differences goes before them
-  assert.match(text, /set by tape\.\nBars: your file\./);
+  assert.match(text, /as stated\.\nBars: your file\./);
   assert.equal(text.match(/sits 8 h later/g)?.length, 1);
   assert.match(text, /Engine 1\.3\.0, codegen 1\.3\.0, grader pineforge-engine v1\.2\.0 scripts\/verify_corpus\.py \(sha256 431452ec\)/);
   assert.match(text, /Methodology: https:\/\/pineforge\.dev\/en\/methodology\//);
@@ -496,7 +496,7 @@ test("a check the grader did not compute prints as not measured", () => {
     ],
     matched: 0, unmatched_tradingview: 1, unmatched_pineforge: 1, mismatches: [], warnings: [],
   }, { retention: RETENTION_LOCAL });
-  assert.match(text, /\| trade count \| TradingView 1, PineForge 1 Δ 0 \|/);
+  assert.match(text, /\| trade count \| TradingView 1, PineForge 1, 0 on one side only \|/);
   assert.match(text, /\| coverage \| not measured: no trade lined up \| - \| - \|  \|/);
 });
 

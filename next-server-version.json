@@ -1,4 +1,4 @@
 {
-  "after": "0.9.54",
-  "reason": "Price files of a million and of ten million bars: they are read piece by piece, and the trades and the equity curve of a very long run go straight into the report's file. Until now the report of ten million bars ended the server."
+  "after": "0.9.55",
+  "reason": "No tool writes over a file of yours any more, no limit of the server ends a run, a CSV file is read as a spreadsheet saves it, and a result says first of all if the script has a form that PineForge 2.0 gets wrong."
 }

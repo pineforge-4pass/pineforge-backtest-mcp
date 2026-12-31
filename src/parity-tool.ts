@@ -4,7 +4,7 @@
  * API), run the grading core through the runner, and shape the answer.
  */
 
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
@@ -12,7 +12,10 @@ import type { EngineRunner, ParamMap, RuntimeArgsLike } from "./engine.js";
 import { copyBindInput, writeBindInput } from "./bind-input.js";
 import { cellsOf, firstLine, rewrite } from "./csv-lines.js";
 import { engineNotes } from "./engine-notes.js";
+import { withNotes } from "./converter-notes.js";
+import { faultWarnings } from "./known-faults.js";
 import { PriceFileError, placeOf, rowOf, timesOf, type MarketClock, type PriceTimes } from "./price-file.js";
+import { plainForm } from "./spreadsheet.js";
 import { HUB_ENGINE, HUB_IMAGE } from "./release.generated.js";
 import {
   HOURS_KEYS,
@@ -41,6 +44,7 @@ import {
   formatWall,
   howRead,
   lotOfList,
+  sizesOfList,
   parseTicker,
   readTradingViewExport,
   resolveSettings,
@@ -72,11 +76,11 @@ export interface ParityToolArgs {
 }
 
 export interface ParityDeps {
-  /** backtest_pine's path rule (cwd-scoped unless PINEFORGE_ALLOW_ANYWHERE=1). */
-  resolvePath(p: string, label: string): string;
-  /** Binance klines as engine CSV text, [startMs, endMs], at most `limit` bars. */
-  fetchBinanceCsv(market: "spot" | "usdt_perp", symbol: string, interval: string,
-    startMs: number, endMs: number, limit: number): Promise<{ csv: string; bars: number }>;
+  /** The user's file under this name, by backtest_pine's path rule (cwd-scoped unless PINEFORGE_ALLOW_ANYWHERE=1); throws where there is none. */
+  resolvePath(p: string, label: string): string | Promise<string>;
+  /** Loads Binance klines, [startMs, endMs], into a new engine CSV at `to`; `each` hears every opening time. */
+  loadBinanceCsv(market: "spot" | "usdt_perp", symbol: string, interval: string,
+    startMs: number, endMs: number, to: string, each?: (openMs: number) => void, signal?: AbortSignal): Promise<{ bars: number }>;
   /**
    * The instrument that the user states, and what is told beside it: of a Binance symbol, or (no symbol) from the sidecar
    * next to the user's bars file (src/instrument.ts). Omitted: no instrument is passed to the grading core.
@@ -84,9 +88,7 @@ export interface ParityDeps {
   resolveInstrument?(req: InstrumentRequest, csvPath: string | undefined, inputPath?: string): Promise<Resolution>;
 }
 
-const MAX_PINE_BYTES = 256 * 1024;
 const MAX_INLINE_BARS_CHARS = 64 * 1024 * 1024;
-const MAX_FETCH_BARS = 100_000;
 const ENGINE_HEADER = "timestamp,open,high,low,close,volume";
 
 const nodeInflate: InflateFn = (data, max) => new Uint8Array(inflateRawSync(data, { maxOutputLength: max }));
@@ -136,10 +138,10 @@ interface Bars {
   origin?: string;
   /** The exact caller bytes read by this request, before any format conversion. */
   snapshot?: string;
-  /** How the times of the file were read, where it doesn't say their moment itself. */
-  said?: string;
+  /** How its numbers were read, and its times where they don't say their moment themselves. */
+  said?: string[];
   /** Present only for fetched chart bars inside the harness's run bounds. */
-  fetched?: { bars: number; firstOpenMs: number; lastOpenMs: number };
+  fetched?: { firstOpenMs: number; lastOpenMs: number };
 }
 
 function writeBars(path: string, csv: string, docker: boolean): Promise<void> {
@@ -160,19 +162,20 @@ async function suppliedBars(
   }
   const input = join(work, `${kind}-input.csv`);
   /** The file that the grading core reads: the one at `from`, or a copy in the core's own form and without a byte-order mark. */
-  const forCore = async (from: string): Promise<{ path: string; converted?: string; said?: string }> => {
-    const head = await firstLine(from), path = join(work, `${kind}.csv`), names = head.replace(/^\uFEFF/, "").split(",").map((name) => name.trim());
-    if (ENGINE_HEADER.split(",").every((name) => names.includes(name))) {
-      if (!head.startsWith("\uFEFF")) return { path: from };
-      await rewrite(from, path, (line, row) => (row === 1 ? line.slice(1) : line));
-      return { path };
-    }
+  const forCore = async (file: string): Promise<{ path: string; converted?: string; said?: string[] }> => {
     try {
-      const times = await timesOf(from, clock);
+      const { path: from, said } = await plainForm(file, join(work, `${kind}-plain.csv`));
+      const head = await firstLine(from), path = join(work, `${kind}.csv`), names = head.replace(/^\uFEFF/, "").split(",").map((name) => name.trim());
+      const times = await timesOf(from, clock), all = () => [...said, ...(times?.said === undefined ? [] : [times.said])]; // the last one is known behind the last row
+      if (times?.asItCame && ENGINE_HEADER.split(",").every((name) => names.includes(name))) {
+        if (!head.startsWith("\uFEFF")) return { path: from, said: all(), ...(from === file ? {} : { converted: "converted" }) };
+        await rewrite(from, path, (line, row) => (row === 1 ? line.slice(1) : line));
+        return { path, said: all() };
+      }
       // The first line itself is not echoed: the path may name any readable file.
       if (!times || ["open", "high", "low", "close"].some((name) => placeOf(head, name) < 0)) throw noBars("The bars file's first line is neither header.");
       await convertBars(from, head, path, times);
-      return { path, converted: names.includes("time") ? "TradingView chart export, converted" : "converted", said: times.said };
+      return { path, converted: names.includes("time") ? "TradingView chart export, converted" : "converted", said: all() };
     } catch (error) {
       throw error instanceof PriceFileError ? new ParityInputError("no_bars", `Bars row ${error.row}: ${error.why}`) : error;
     }
@@ -188,7 +191,7 @@ async function suppliedBars(
   if (csvPath !== undefined) {
     let abs: string;
     try {
-      abs = deps.resolvePath(csvPath, kind === "ohlcv" ? "OHLCV" : "Magnifier OHLCV");
+      abs = await deps.resolvePath(csvPath, kind === "ohlcv" ? "OHLCV" : "Magnifier OHLCV");
     } catch (e) {
       throw new ParityInputError("no_bars", (e as Error).message);
     }
@@ -215,6 +218,7 @@ async function findBars(
   docker: boolean,
   deps: ParityDeps,
   clock: MarketClock,
+  signal?: AbortSignal,
 ): Promise<Bars> {
   const supplied = await suppliedBars(args.ohlcv_csv, args.ohlcv_csv_path, "ohlcv", work, docker, deps, clock);
   if (supplied) return supplied;
@@ -227,28 +231,23 @@ async function findBars(
   if (!interval || (interval === "1s" && t.perpetual)) {
     throw noBars(`Binance has no ${timeframe} klines for ${t.perpetual ? "perpetuals" : "spot"}.`);
   }
-  const bar = timeframeMs(timeframe);
-  const fetchEndMs = endMs + bar; // Preserve the chart feed padding; the harness trims to endMs.
-  const need = Math.floor((fetchEndMs - startMs) / bar) + 1;
-  if (need > MAX_FETCH_BARS) {
-    throw noBars(`The range needs about ${need} bars at timeframe ${timeframe} from Binance; the fetch limit is ${MAX_FETCH_BARS}.`);
-  }
-  const market = t.perpetual ? "usdt_perp" : "spot";
-  let fetched: { csv: string; bars: number };
+  const fetchEndMs = endMs + timeframeMs(timeframe); // Preserve the chart feed padding; the harness trims to endMs.
+  const market = t.perpetual ? "usdt_perp" : "spot", path = join(work, "ohlcv.csv");
+  let bars: number, firstOpenMs: number | undefined, lastOpenMs = 0;
   try {
-    fetched = await deps.fetchBinanceCsv(market, t.symbol, interval, startMs, fetchEndMs, need);
+    ({ bars } = await deps.loadBinanceCsv(market, t.symbol, interval, startMs, fetchEndMs, path, (ms) => {
+      if (ms < startMs || ms > endMs) return;
+      firstOpenMs ??= ms;
+      lastOpenMs = ms;
+    }, signal));
   } catch (e) {
     throw noBars(`Fetching ${t.ticker} ${interval} klines from Binance failed: ${(e as Error).message.slice(0, 300)}.`);
   }
-  const { csv, bars } = fetched;
-  const opens = csv.trim().split(/\r?\n/).slice(1).map((row) => Number(row.split(",", 1)[0]))
-    .filter((ms) => Number.isFinite(ms) && ms >= startMs && ms <= endMs);
-  if (!opens.length) throw noBars("Binance returned no chart bars inside the run's range.");
-  const path = join(work, "ohlcv.csv");
-  await writeBars(path, csv, docker);
+  if (firstOpenMs === undefined) throw noBars("Binance returned no chart bars inside the run's range.");
+  if (docker) await chmod(path, 0o644); // as in src/bind-input.ts
   return {
     path,
-    fetched: { bars, firstOpenMs: opens[0]!, lastOpenMs: opens[opens.length - 1]! },
+    fetched: { firstOpenMs, lastOpenMs },
     source: `Binance ${market === "spot" ? "spot" : "USDT-M perpetual"} ${t.symbol} ${interval} klines ` +
       `(${bars} bars, fetched from the public API)`,
   };
@@ -310,17 +309,27 @@ export function releaseWarning(versions: unknown, own = HUB_ENGINE): string | nu
     `so the tier may differ. Without PINEFORGE_IMAGE the server runs its own release: ${HUB_IMAGE}.`;
 }
 
+/** The trade list itself, or out of the file whose name stands in its place: the list's text, or an XLSX report in base64. */
+async function tradeList(given: string, deps: ParityDeps): Promise<string> {
+  const name = given.trim();
+  if (!/^[^\r\n]{1,4096}\.(csv|txt|xlsx)$/i.test(name)) return given;
+  try {
+    const bytes = await readFile(await deps.resolvePath(name, "Trade list"));
+    return bytes.toString("latin1", 0, 2) === "PK" ? bytes.toString("base64") : bytes.toString("utf8");
+  } catch (e) {
+    throw new ParityInputError("bad_trades_csv", (e as Error).message);
+  }
+}
+
 /** The core's response for one call; user problems come back as ok:false. */
 export async function checkParity(
   runner: EngineRunner,
   args: ParityToolArgs,
   deps: ParityDeps,
   notes: string[],
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  if (Buffer.byteLength(args.pine, "utf8") > MAX_PINE_BYTES) {
-    throw new ParityInputError("bad_request", "The Pine source is larger than 256 KiB.");
-  }
-  const exp = await readTradingViewExport(args.tradingview_trades, nodeInflate);
+  const exp = await readTradingViewExport(await tradeList(args.tradingview_trades, deps), nodeInflate);
   const barsGiven = args.ohlcv_csv !== undefined || args.ohlcv_csv_path !== undefined;
   const s = resolveSettings(
     {
@@ -354,7 +363,7 @@ export async function checkParity(
   try {
     let magnifier = await suppliedBars(args.magnifier_ohlcv_csv, args.magnifier_ohlcv_csv_path,
       "magnifier_ohlcv", work, docker, deps, clock);
-    const bars = await findBars(args, s.symbol, s.timeframe, s.rangeStartMs, endMs, work, docker, deps, clock);
+    const bars = await findBars(args, s.symbol, s.timeframe, s.rangeStartMs, endMs, work, docker, deps, clock, signal);
     // runtime.bar_magnifier false (passed, or from the XLSX Properties) turns the magnifier off:
     // the harness then runs without it, so no 1-minute feed is fetched or budgeted.
     // Only chart timeframes the harness magnifies (coarser than 1 minute, at most 1 day) need the feed.
@@ -363,27 +372,21 @@ export async function checkParity(
     const mayMagnify = !magnifier && s.runtime.bar_magnifier !== false && magnifiesChart(chartTf);
     const fetchMinutes = async (feed: NonNullable<Bars["fetched"]>): Promise<Bars> => {
       const window = magnifierWindow(feed.firstOpenMs, feed.lastOpenMs, timeframeMs(chartTf));
-      const need = Math.floor((window.endMs - window.startMs) / 60_000) + 1;
-      if (feed.bars + need > MAX_FETCH_BARS) {
-        throw noBars(`The range needs ${feed.bars} chart bars plus ${need} 1-minute magnifier bars; ` +
-          `the Binance fetch limit is ${MAX_FETCH_BARS} bars in total. Shorten the range or pass both feeds.`);
-      }
       const t = parseTicker(s.symbol!);
-      const market = t.perpetual ? "usdt_perp" : "spot";
-      let fine: { csv: string; bars: number };
+      const market = t.perpetual ? "usdt_perp" : "spot", path = join(work, "magnifier_ohlcv.csv");
+      let fine: { bars: number };
       try {
-        fine = await deps.fetchBinanceCsv(market, t.symbol, "1m", window.startMs, window.endMs, need);
+        fine = await deps.loadBinanceCsv(market, t.symbol, "1m", window.startMs, window.endMs, path, undefined, signal);
       } catch (e) {
         throw noBars(`Fetching ${t.ticker} 1m magnifier bars from Binance failed: ${(e as Error).message.slice(0, 300)}.`);
       }
-      const path = join(work, "magnifier_ohlcv.csv");
-      await writeBars(path, fine.csv, docker);
+      if (docker) await chmod(path, 0o644);
       return { path, source: `Binance ${market === "spot" ? "spot" : "USDT-M perpetual"} ${t.symbol} 1m klines ` +
         `(${fine.bars} bars, fetched from the public API)` };
     };
     const instrument = await parityInstrument({ ...args, syminfo: s.syminfo }, s.symbol, bars, deps);
     if (instrument) {
-      const seen = { qty_step: lotOfList(exp.csv), mintick: instrument.fileStep };
+      const seen = { qty_step: lotOfList(exp.csv), sizes: sizesOfList(exp.csv), mintick: instrument.fileStep };
       // What is told of the symbol and stated by nobody goes into the same line, so that one word of the user's is enough:
       // its price step too, which then goes before the step that the bars show. The lot size is the one of the user's list.
       const told = unstated(instrument.told, s.syminfo);
@@ -418,14 +421,15 @@ export async function checkParity(
       max_mismatches: args.max_mismatches ?? 10,
       ...(instrument ? { instrument: coreInstrument(instrument.instrument) } : {}),
     };
-    let response = await runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier?.path });
+    const { result, notes: ofTheConverter } = await withNotes(runner, args.pine, undefined, signal, () => runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier?.path, signal }));
+    let response = result;
     // The text shows only `use_bar_magnifier = true` itself. A script that sets it another way, with a constant for
     // example, declares it all the same, and the compiled strategy says so: then its minute bars are brought and it
     // runs once more, so that the grade never depends on how the setting is written.
     const harnessLog = (response.window as { harness_log?: unknown } | undefined)?.harness_log;
     if (chart && mayMagnify && !magnifier && magnifierNotRun(harnessLog) !== null) {
       magnifier = await fetchMinutes(chart);
-      response = await runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier.path });
+      response = await runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier.path, signal });
     }
     notes.push(`Bars: ${bars.source}.`);
     if (instrument) notes.push(`Instrument: ${describeInstrument(instrument.instrument, s.fromExport.includes("syminfo.mintick"))}`);
@@ -442,13 +446,14 @@ export async function checkParity(
     }
     const { engine_warnings: noted } = response;
     delete response.engine_warnings;
-    const engine = [...new Set([bars.said, magnifier?.said].filter((said) => said !== undefined)), ...engineNotes(noted)];
+    const engine = [...new Set([...(bars.said ?? []), ...(magnifier?.said ?? [])]), ...(response.ok === true ? ofTheConverter : []), ...engineNotes(noted)];
     if (engine.length) response.warnings = [...engine, ...(Array.isArray(response.warnings) ? response.warnings : [])];
     if (instrument?.warnings.length) {
       response.warnings = [...instrument.warnings, ...(Array.isArray(response.warnings) ? response.warnings : [])];
     }
     const release = releaseWarning(response.versions);
-    if (release) response.warnings = [release, ...(Array.isArray(response.warnings) ? response.warnings : [])];
+    const first = [...faultWarnings(args.pine), ...(release ? [release] : [])];
+    if (first.length) response.warnings = [...first, ...(Array.isArray(response.warnings) ? response.warnings : [])];
     response.export = {
       format: exp.format,
       rows: exp.rows,
@@ -466,11 +471,11 @@ export async function checkParity(
 }
 
 /** MCP tool result: the plain-text block, the JSON, and structured content. */
-export async function parityToolResult(runner: EngineRunner, args: ParityToolArgs, deps: ParityDeps) {
+export async function parityToolResult(runner: EngineRunner, args: ParityToolArgs, deps: ParityDeps, signal?: AbortSignal) {
   const notes: string[] = [];
   let response: Record<string, unknown>;
   try {
-    response = await checkParity(runner, args, deps, notes);
+    response = await checkParity(runner, args, deps, notes, signal);
   } catch (e) {
     response = e instanceof ParityInputError
       ? { ok: false, error: e.kind, message: e.message, ...e.more }

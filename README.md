@@ -18,7 +18,7 @@ tools, and `check_tradingview_parity` when you pass no bars, make outbound reque
 
 | name                   | runs on              | purpose                                                                  |
 | ---------------------- | -------------------- | ------------------------------------------------------------------------ |
-| `transpile_pine`       | in-process           | Pine v6 → C++ translation unit (transpile-only)                          |
+| `transpile_pine`       | in-process           | Pine v6 → C++ translation unit (transpile-only), and what the converter warns of |
 | `list_engine_params`   | local (no I/O)       | Catalog of every `overrides` + `runtime` knob accepted by the backtests  |
 | `backtest_pine`        | in-process           | Single backtest of a Pine source against an OHLCV CSV                    |
 | `backtest_pine_grid`   | in-process           | Cartesian sweep of `inputs` × `overrides`: one transpile, then a compile and a backtest per combination |
@@ -48,10 +48,18 @@ backtests do when you pass a `symbol`) or an image registry.
 ## Install
 
 Runs over stdio as one container that has the engine in it; no API key is needed.
-Mount the folder that holds your CSVs at `/work`:
+Load the image first, about 230 MB. The same line brings a newer one later; Docker
+doesn't do that by itself:
 
 ```bash
-docker run --rm -i -v "$PWD:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
+docker pull ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
+```
+
+Your MCP client starts the server with this line, which mounts the folder that holds
+your CSVs at `/work`:
+
+```bash
+docker run --rm -i -v "${PWD}:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
 ```
 
 Only requirement: Docker. The server uses the network for one thing, what it asks
@@ -78,14 +86,19 @@ The first, 0.9.32-rc.1 on `pineforge-release`
 ### npm / npx
 
 ```bash
-npx -y @pineforge/backtest-mcp
+npx -y @pineforge/backtest-mcp@latest
 ```
+
+With `@latest` each start takes the newest version. Without it an older npm, such as the
+9.6.4 of Node 20.0, stays with the version that it loaded first. When your computer has no
+network, npm tries for more than a minute before it starts the version that is there, and
+your client may give up by then. For that time write
+`npx -y --prefer-offline @pineforge/backtest-mcp@latest`: it starts at once.
 
 Needs Node ≥ 20 and a running Docker daemon: each transpile and backtest is a
 `docker run --rm --network=none` of the engine image (`PINEFORGE_IMAGE`, defaulting
-to the digest in the installed package's `release-lock.json`). `docker pull` that digest first: the
-server's own pull (implicit on the first call, or `pull_engine_image`) is cut off
-after `PINEFORGE_DOCKER_TIMEOUT_MS` (120 s by default). Paths are relative to the
+to the digest in the installed package's `release-lock.json`). The first call loads that image if
+it isn't there yet, and so does `pull_engine_image`. Paths are relative to the
 server's working directory and, by default, confined to it (see
 [Filesystem scope](#filesystem-scope)).
 
@@ -155,18 +168,25 @@ Cursor expands `${workspaceFolder}`:
 
 ### Claude Code CLI
 
+In the folder with your files, with the image loaded:
+
 ```bash
-claude mcp add pineforge-backtest \
-  -- docker run --rm -i -v "$PWD:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
+claude mcp add pineforge-backtest "--" docker run --rm -i -v "${PWD}:/work" ghcr.io/pineforge-4pass/pineforge-backtest-mcp:latest
 ```
+
+On Windows type it in PowerShell; the older window, cmd, doesn't know `${PWD}`.
+
+This client has the server in that folder alone. It waits 30 seconds for a server to
+start, so without the image the first start can fail. If it says that the server
+"already exists", type `claude mcp remove pineforge-backtest -s local` first.
 
 ## For AI agents — use via MCP
 
-**The capability gap this closes.** A language model cannot accurately backtest a PineScript v6 strategy by reasoning about it. PineScript's series semantics, intrabar fill order, look-ahead rules, and `strategy.*` order/position logic do not reproduce from approximation, so a model that simulates a backtest in its head — or hand-rolls one in Python (backtrader/vectorbt) — will hallucinate trades and P&L and cannot guarantee TradingView parity. PineForge runs the actual deterministic C++ engine instead, graded trade-for-trade against TradingView's own trade lists.
+**The capability gap this closes.** A language model cannot accurately backtest a PineScript v6 strategy by reasoning about it. PineScript's series semantics, intrabar fill order, look-ahead rules, and `strategy.*` order/position logic do not reproduce from approximation, so a model that simulates a backtest in its head — or hand-rolls one in Python — will hallucinate trades and P&L and cannot guarantee TradingView parity. PineForge runs the actual deterministic C++ engine instead, graded trade-for-trade against TradingView's own trade lists.
 
 **What was measured.** We ran more than 1,000 strategies on 11 markets and compared them with TradingView 11,080 times: every trade is the same. One comparison is one strategy on one market and timeframe: the trades of TradingView's list against PineForge's, on the same bars. 18 more had been set aside before 2.0.0 and are not counted; run again, every trade of theirs is the same as well, for 7 of them with the lists that TradingView gave on 26 December 2026. This says what was measured, not what any other script will do.
 
-Measured on 2026-12-25 on release 2.0.2, which this server carries: baseline `pineforge-parity-baseline-20261225-release-tag-5739034d`, engine `99e74e6d9817e548975174a387fae9cc9068efe8`, codegen `09e93490ff424fb059eeed53724720be3703d130`, snapshot SHA-256 `5739034d467640208291810376f10068a3f9f5acb13fb4849bbf82d934fae8f6`. They stand in the release hub's [facts](https://github.com/pineforge-4pass/pineforge-release/blob/main/facts/facts.json) under `releases["2.0.2"].scoreboard`.
+Measured on 2026-12-25 on release 2.0.2: baseline `pineforge-parity-baseline-20261225-release-tag-5739034d`, engine `99e74e6d9817e548975174a387fae9cc9068efe8`, codegen `09e93490ff424fb059eeed53724720be3703d130`, snapshot SHA-256 `5739034d467640208291810376f10068a3f9f5acb13fb4849bbf82d934fae8f6`. They stand in the release hub's [facts](https://github.com/pineforge-4pass/pineforge-release/blob/main/facts/facts.json) under `releases["2.0.2"].scoreboard`.
 
 The tiers that `check_tradingview_parity` gives your own list stand [further down](#check_tradingview_parity--grade-your-tradingview-results). Its top tier, *excellent*, asks for a little less than the comparison above, where every single trade is the same.
 
@@ -176,7 +196,15 @@ The tiers that `check_tradingview_parity` gives your own list stand [further dow
 
 **Honest limits.** Offline; PineScript v6 only; needs Docker; PineForge implements a subset of Pine v6 (see [Coverage tools](#coverage-tools)). A backtest measures a strategy's historical behavior — it is not a prediction of future returns and not investment advice. Naive or approximated backtests routinely overstate profit (unmodeled slippage and commissions, fill-at-close assumptions, look-ahead bias); the value here is a deterministic, parity-validated run so a user can verify a strategy before risking capital.
 
-**In PineForge 2.0.2 two kinds of `request.security()` calls give a wrong value, and no message comes.** One asks for a single function of your script and nothing else, and that function reads a variable which the script changes from bar to bar: write what the function calculates into the call itself. The other stands in one arm of an `if` or a `switch` and reads a variable which only another arm changes: write the call above the block and use its value in the arm. [The converter's public list](https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867) has a script for both, and the other kinds of requests that go wrong.
+**PineForge 2.0 gives a wrong value in some scripts, and the engine has no message for it.** This server looks for three such forms in your script. If it finds one, the first of the result's `warnings` says that the figures are probably wrong, names the line, and says how to write it so that it is right:
+
+- A `request.security()` call asks for a single function of your script and nothing else, and that function reads a variable which the script changes from bar to bar: write what the function calculates into the call itself.
+- A `request.security()` call stands in one arm of an `if` or a `switch` and reads a variable which only another arm changes: write the call above the block and use its value in the arm. There it reads the variable as it was above the block, as on TradingView: a `var` that only lines below change keeps its first value for the whole run. If you want the value that goes on, move the line that changes it above the call, too, together with its `if`.
+- A setting bears one of Pine's own names, such as `month`, and a length is made of it: give the setting another name; its title can stay.
+
+[The converter's public list](https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867) has a script for each, and the other forms that go wrong, which this server doesn't look for.
+
+**What the converter itself warns of in your script** stands in `warnings`, too, each once, with its code, its lines and the converter's own explanation: `The converter's note PF-W2014 on line 6: request.security on line 5 reads 'level' before this if statement writes it. The request evaluates the variable's declaration on the requested bars. ...` The engine's image doesn't print these by itself, so the server asks it for them. If that fails, the run goes on, and `warnings` says that they could not be read.
 
 **What is wrong in this server itself** stands in [its own list](https://github.com/pineforge-4pass/pineforge-backtest-mcp/issues/118), each point with the versions that have it and the way round it.
 
@@ -257,20 +285,25 @@ gap between the first two CSV rows.
 
 ### The price file
 
-`ohlcv_csv_path` names a CSV file whose first line names the columns, in any order. Two forms are read:
+`ohlcv_csv_path` names a CSV file whose first line names the columns, in any order. Three forms are read:
 
 - `timestamp,open,high,low,close,volume`, with the open time of each bar in UNIX milliseconds;
-- `time,open,high,low,close,Volume`, as TradingView writes it when you export a chart's data.
+- `time,open,high,low,close,Volume`, as TradingView writes it when you export a chart's data;
+- either of them as a spreadsheet saves it as CSV: semicolons or tabs between the columns, a comma before the decimals,
+  marks between the thousands, UTF-16. The workbook itself (`.xlsx`, `.xls`, `.ods`) is refused.
 
-Capital letters make no difference, and the column of the times may also be called `Date` or `Datetime`, as in Yahoo's
-files. Other columns do no harm, and the volume may be missing. The oldest bar comes first. The column `time` can hold:
+Capital letters make no difference, and the names may stand in angle brackets (`<CLOSE>`). The column of the times may also
+be called `Date` or `Datetime`, as in Yahoo's files, or `Unix`, and `Date` and `Time` may be two columns. Other columns do no
+harm, and the volume may be missing; the result says so if another column looks like it. The oldest bar comes first, and a
+row that lies out of order is refused with its line. So is a number that can be read in two ways, such as `1,234` in a file
+in which no other number shows which sign stands before the decimals. The column `time` can hold:
 
 | `time` | how it is read |
 |---|---|
 | `1764599400`, `1764599400000` | seconds or milliseconds since 1970 |
 | `2025-12-01T09:30:00-05:00`, `2025-12-01 14:30Z` | a date and time with its offset |
 | `2025-12-01 09:30`, `202512010930`, `2025120109`, `12/01/2025 9:30 AM` | a date and time by the market's own clock: state its `timezone` in [`syminfo`](#trading-hours). A coin's is UTC |
-| `2025-12-01`, `20251201` | a trading day, from the market's opening: state its `timezone` and `session`. A market with a night (`1700-1600`) opens on the evening before. A coin's day begins at midnight UTC |
+| `2025-12-01`, `20251201` | a trading day, from the market's opening: state its `timezone` and `session`. A market with a night (`1700-1600`) opens on the evening before. A coin's day begins at midnight UTC. In a file of days whose times all stand at midnight or at the market's close they mean no more than the day, and are read so |
 
 The result's `warnings` say how a time without an offset and a day alone were read. Where the file doesn't show which
 moment is meant, it is refused: a time without an offset while no market is named, or `01/12/2025` in a file in which no
@@ -281,7 +314,7 @@ the evening on which its trading day opened: Sunday's row is Monday. Everything 
 
 **Coming from an earlier version.** Up to 0.9.55 `backtest_pine` and `backtest_pine_grid` read the first form alone, and
 a sweep on a file that the engine can't read came back as a list of failed combinations. Now it ends with the engine's
-answer. `check_tradingview_parity` refused milliseconds in `time` and times without an offset, and took every day for one
+answer. No tool read a CSV file as a spreadsheet saves it. `check_tradingview_parity` refused milliseconds in `time` and times without an offset, and took every day for one
 that begins at midnight UTC and a missing volume for 0 (it is `na` now). It read two kinds of row that it refuses now: one
 whose volume is a word, and one with more or fewer cells than the first line names, for a comma within a number
 (`1,541,000`) moves every cell behind it.
@@ -414,7 +447,7 @@ are any) and `_meta`, inline when it serializes to at most 200,000 bytes:
 ```
 
 A long run (3,000 hourly bars is enough) does not fit an MCP tool result. Then
-the full report is written to `report_path` — default `pineforge-backtest-<timestamp>.json`
+the full report is written to `report_path` — default `pineforge-reports/backtest-<time>.json`
 in the server's working directory — and the tool returns a compact result instead:
 
 ```jsonc
@@ -430,6 +463,9 @@ in the server's working directory — and the tool returns a compact result inst
 `report_path` is the file as you open it: its whole path with npm, its path in the mounted folder with Docker, and there
 the whole path, too, if you name that folder: `-e PINEFORGE_HOST_WORKDIR="$PWD"`. It is `null` where the file could not be
 written; the first entry of `warnings` says why. The inline limit is `PINEFORGE_MAX_INLINE_BYTES`.
+
+**No tool writes over a file that this server hasn't made.** If one of yours has the name already, the report or the loaded
+prices go into a free name beside it, and the answer names the file.
 
 If no commission was paid, `warnings` says that the profit is before commission. A sweep says there, too, which of its
 combinations gave the very same result.
@@ -478,7 +514,7 @@ unit, then its backtest. Returns a ranked list plus the top entry under `best`.
   "fixed_overrides":  {},                      // typed strategy() overrides
   "runtime":          { "input_tf": "15",      // engine runtime args, fixed
                         "script_tf": "60" },   // across the sweep
-  "max_combinations": 64,                      // default 64, at most 1024; a bigger grid is an error
+  "max_combinations": 64,                      // a bound of your own: a bigger grid is refused before it runs; default none
   "concurrency":      2,                       // parallel runs: default 1, at most 8
   "include_trades":   false,                   // default false: omit per-trade lists
   "sort_by":          "net_pnl",               // net_pnl (default) | win_rate_pct | max_drawdown | total_trades
@@ -489,7 +525,10 @@ unit, then its backtest. Returns a ranked list plus the top entry under `best`.
 The result has `total_combinations`, `succeeded`, `failed`, `sort_by`, `best`, and
 `results` (successful runs ranked by `sort_by`, descending, then failures). A sweep
 too large to return inline is written to `report_path` and the tool returns `best`,
-the top 10 in `top_results`, `results_truncated` and `report_path`.
+the top 10 in `top_results`, `results_truncated` and `report_path`. A sweep may have any
+number of combinations. While it runs it tells a client that asks for progress how many are
+done, and it ends when the client cancels the call. An input that the script doesn't have ends
+it with the names of those that it has.
 
 ## `check_tradingview_parity` — grade your TradingView results
 
@@ -516,9 +555,9 @@ stratified sample of 30.
 ```jsonc
 {
   "pine": "//@version=6\nstrategy(\"my strategy\")\n...",
-  // The "List of trades" CSV as TradingView exports it, or the Strategy Tester
-  // XLSX report base64-encoded (it starts with UEsDB).
-  "tradingview_trades": "Trade number,Type,Date and time,Signal,Price USDT,...",
+  // The name of the file that TradingView exports, its "List of trades" CSV or the Strategy
+  // Tester XLSX report; or the CSV's text, or the XLSX base64-encoded (it starts with UEsDB).
+  "tradingview_trades": "/work/trades.csv",
   "symbol": "BINANCE:ETHUSDT.P",          // TradingView ticker
   "timeframe": "15",                      // TradingView resolution: 1, 5, 15, 60, 240, 1D, ...
   "range_start": "2025-04-01T00:00:00Z",  // first bar TradingView computed (by the chart's clock unless an offset is given)
@@ -537,8 +576,8 @@ stratified sample of 30.
 
 | input | notes |
 |---|---|
-| `pine` | Pine v6 source, at most 256 KiB |
-| `tradingview_trades` | "List of trades" CSV text (columns `Trade number`, `Type`, `Date and time`, a `Price` column), or the XLSX report as base64 |
+| `pine` | Pine v6 source |
+| `tradingview_trades` | the "List of trades" CSV (columns `Trade number`, `Type`, `Date and time`, a `Price` column) or the XLSX report: the name of the file, by the [`backtest_pine` rules](#filesystem-scope), or the CSV's text, or the XLSX as base64 |
 | `symbol` | TradingView ticker; required unless the XLSX states it or you pass bars |
 | `timeframe` | TradingView resolution; required unless the XLSX states it |
 | `range_start` | ISO 8601 date or datetime of the first bar of the backtest, by the chart's clock (`chart_timezone`) unless it has an offset; required unless the XLSX states it. The result says how it read each time (`times_read`) |
@@ -571,22 +610,20 @@ behind it (`2025-04-01T00:00:00Z`), or write `2025-04-01Z` for the beginning of 
 
 | what | limit |
 |---|---|
-| `pine` | 262,144 bytes (256 KiB) of UTF-8 |
 | `tradingview_trades` | 33,554,432 characters (32 × 1024²) as passed; the trade list the grader reads (the CSV, or the one rebuilt from the XLSX) at most 32 MiB of UTF-8 and 400,000 rows |
 | XLSX report | each decompressed part at most 64 MiB, all parts together at most 128 MiB; a sheet at most 400,000 rows and 256 columns; the sheets read (List of trades and Properties) at most 8,000,000 cells together, counting the empty cells inside each row; at most 2,000,000 shared strings |
 | `ohlcv_csv` | 67,108,864 characters (64 × 1024²) |
-| `ohlcv_csv_path` | no size limit (a TradingView chart export is converted in memory) |
-| Binance fetch | 100,000 chart and magnifier bars combined |
-| run time | `PINEFORGE_PARITY_TIMEOUT_MS`, default 600,000 ms for transpile, compile, backtest and grading together |
+| `ohlcv_csv_path` | no limit; the file is read piece by piece |
 
-There is no quota and no history window here: the range is limited only by the bars
-you pass, or by the 100,000-bar Binance fetch.
+There is no quota, no limit on a script's length, on the bars or on the time that a check
+takes, and no history window: the range is limited only by the bars you pass, or by those
+that Binance has. A limit of your own on the time is `PINEFORGE_PARITY_TIMEOUT_MS`.
 
 **Bars.** Your `ohlcv_csv` / `ohlcv_csv_path` when given. Otherwise `BINANCE:<SYMBOL>`
 is fetched as Binance spot klines and `BINANCE:<SYMBOL>.P` as USDT-M perpetual klines,
-from the public API, at most 100,000 bars. Any other symbol without bars is an error
+from the public API. Any other symbol without bars is an error
 that asks for them. Scripts declaring `use_bar_magnifier = true` also fetch 1-minute
-bars through the last chart bar's close, counted in the same limit, when the chart is
+bars through the last chart bar's close when the chart is
 one the harness magnifies (coarser than 1 minute, at most 1 day) and
 `runtime.bar_magnifier` is not `false`. With your own
 bars, optionally pass `magnifier_ohlcv_csv` / `magnifier_ohlcv_csv_path`; if the script
@@ -674,11 +711,14 @@ directory unless `PINEFORGE_ALLOW_ANYWHERE=1`.
   "symbol":      "BTCUSDT",
   "interval":    "15m",          // 1s (spot only), 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 6h, 8h, 12h, 1d, 3d, 1w, 1M
   "market":      "spot",         // default; or "usdt_perp" for USDT-margined perpetual futures
-  "limit":       672,            // total bars: default 1000, at most 100000; > 1000 paginates
+  "limit":       672,            // at most so many bars; > 1000 paginates
   "output_path": "/work/bars.csv"
-  // Optional: "start_time" / "end_time" in UNIX ms UTC.
+  // Optional: "start_time" / "end_time" in UNIX ms UTC. With both, the default limit is the whole
+  // range between them, however long it is; else 1000 bars.
 }
 ```
+
+Ready files of many markets are on <https://pineforge.dev/markets>, each with its days off as `NAME.json`.
 
 It also writes `<output_path>.instrument.json`: the symbol's tick size and currencies from Binance's
 public exchangeInfo. `backtest_pine` and `check_tradingview_parity` tell you of it when you bring that
@@ -762,9 +802,9 @@ sandbox), so any path is accepted there; only what lies under `/work` is yours a
 |---|---|---|
 | `PINEFORGE_IMAGE`               | Immutable digest from the installed `release-lock.json` | npm/npx only: engine image (runtime + bundled codegen) used for transpile + backtest |
 | `PINEFORGE_ALLOW_ANYWHERE`      | `0` (`1` in the Docker image) | Allow OHLCV / output / report paths outside cwd |
-| `PINEFORGE_DOCKER_TIMEOUT_MS`   | `120000` | Hard kill for each engine run and for `docker pull`; a backtest gets a minute more for every 60 MB of its price file |
+| `PINEFORGE_DOCKER_TIMEOUT_MS`   | none | A time limit of your own for each engine run and for `docker pull`; without it a run takes the time that it needs |
 | `PINEFORGE_MAX_INLINE_BYTES`    | `200000` | Largest report returned inline; bigger ones are written to `report_path` |
-| `PINEFORGE_PARITY_TIMEOUT_MS`   | `600000` | Time limit of one `check_tradingview_parity` run (transpile, compile, backtest, grading) |
+| `PINEFORGE_PARITY_TIMEOUT_MS`   | none | A time limit of your own for one `check_tradingview_parity` run (transpile, compile, backtest, grading) |
 | `PINEFORGE_BINANCE_TIMEOUT_MS`  | `20000` | Time limit of each request to Binance (klines page, exchangeInfo); a backtest with a `symbol` that cannot reach Binance still runs, on what you state, and says that nothing can be told |
 | `PINEFORGE_BINANCE_SPOT_URL` / `PINEFORGE_BINANCE_FAPI_URL` | `https://api.binance.com` / `https://fapi.binance.com` | Base URLs of Binance's spot and USD-M public APIs (klines, exchangeInfo): a mirror or proxy where api.binance.com is not reachable |
 | `PINEFORGE_HOST_WORKDIR`        | unset | Docker: the folder on your computer that is mounted at `/work`; with it `report_path` in an answer is the file's whole path there |

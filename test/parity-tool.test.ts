@@ -37,12 +37,17 @@ function fakeRunner(): EngineRunner & { calls: ParityCall[]; bars: string[]; mag
 }
 
 const fetched: Array<unknown[]> = [];
+/** Stands in for Binance: writes the bars into the file that the check names, and names each opening time, as the loader does. */
+const brings = (csv: string, seen: unknown[][] = []): ParityDeps["loadBinanceCsv"] => async (...a) => {
+  seen.push(a.slice(0, 5));
+  const rows = csv.trim().split("\n").slice(1);
+  await writeFile(a[5], csv, { flag: "wx" });
+  for (const row of rows) a[6]?.(Number(row.split(",")[0]));
+  return { bars: rows.length };
+};
 const deps: ParityDeps = {
   resolvePath: (p) => resolve(p),
-  async fetchBinanceCsv(...a) {
-    fetched.push(a);
-    return { csv: "timestamp,open,high,low,close,volume\n1743379200000,1,1,1,1,1\n", bars: 1 };
-  },
+  loadBinanceCsv: brings("timestamp,open,high,low,close,volume\n1743379200000,1,1,1,1,1\n", fetched),
 };
 
 async function barsFile(text: string): Promise<string> {
@@ -113,7 +118,7 @@ test("bars: TradingView chart export is converted; other symbols without bars ar
   assert.match(String(aapl.structuredContent.message), /NASDAQ:AAPL has no bars source here.*ohlcv_csv/);
   const down = await parityToolResult(r, { ...base, symbol: "BINANCE:NOPEUSDT" }, {
     ...deps,
-    fetchBinanceCsv: async () => { throw new Error('Binance 400: {"code":-1121,"msg":"Invalid symbol."}'); },
+    loadBinanceCsv: async () => { throw new Error('Binance 400: {"code":-1121,"msg":"Invalid symbol."}'); },
   });
   assert.equal(down.structuredContent.error, "no_bars");
   assert.match(String(down.structuredContent.message), /Fetching BINANCE:NOPEUSDT 15m klines from Binance failed: Binance 400/);
@@ -127,7 +132,7 @@ test("bars: the computer's clock never decides which moment a time of the file m
   const chart = (...times: string[]) => ["time,open,high,low,close,Volume", ...times.map((t) => `${t},1,1,1,1,1`)].join("\n") + "\n";
   const FIRST = "2025-12-01T00:00:00Z";
   const why = (cell: string, here: string) => `Bars row 3: the time "${cell}" has no offset, so it doesn't say which moment is meant. Name the market's time zone in ` +
-    "`syminfo`, such as `\"timezone\": \"America/New_York\"`, and the times of the file count by its clock. Or write each with its offset: " +
+    "`syminfo`, such as `\"timezone\": \"America/New_York\"`, for a coin `\"timezone\": \"UTC\"`, and the times of the file count by its clock. Or write each with its offset: " +
     `2025-12-01T13:15:00Z if it is UTC, ${here}.`;
   const taipei = "2025-12-01T13:15:00+08:00 if it is the time of Asia/Taipei", newYork = "2025-12-01T13:15:00-05:00 if it is the time of America/New_York";
   const before = process.env.TZ;
@@ -152,25 +157,29 @@ test("bars: the computer's clock never decides which moment a time of the file m
       assert.equal(r.calls.length, 0, "nothing has run");
       // What says its moment is the same moment under every clock; a day alone is that day in UTC where nobody names the market, as before.
       const said = ["1764594900", "1764594900000", "2025-12-01T13:15:00Z", "2025-12-01T21:15:00+08:00", "2025-12-01 21:15+0800", "2025-12-01T08:15:00.000-05"];
-      const out = await parityToolResult(r, { ...base, ohlcv_csv: chart(...said, "2025-12-02") }, deps);
-      assert.equal(out.isError, false, out.content[0]!.text);
-      assert.deepEqual(r.bars[0]!.trim().split("\n").slice(1).map((row) => Number(row.split(",")[0])), [...said.map(() => 1764594900000), 1764633600000], clock);
+      for (const cell of said) {
+        const out = await parityToolResult(r, { ...base, ohlcv_csv: chart(cell, "2025-12-02") }, deps);
+        assert.equal(out.isError, false, out.content[0]!.text);
+        assert.deepEqual(r.bars.pop()!.trim().split("\n").slice(1).map((row) => Number(row.split(",")[0])), [1764594900000, 1764633600000], `${clock} ${cell}`);
+      }
     }
   } finally {
     if (before === undefined) delete process.env.TZ; else process.env.TZ = before;
   }
 });
 
-test("trades before the range start and oversized Binance ranges are refused before any run", async () => {
+test("trades before the range start are refused before any run; six years of minutes and a long script are not", async () => {
   const r = fakeRunner();
   const late = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", range_start: "2025-03-31T01:00:00Z" }, deps);
   assert.equal(late.structuredContent.error, "trades_before_range_start");
-  const long = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", timeframe: "1", range_start: "2020-01-01" }, deps);
-  assert.equal(long.structuredContent.error, "no_bars");
-  assert.match(String(long.structuredContent.message), /fetch limit is 100000/);
-  const big = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", pine: "x".repeat(256 * 1024 + 1) }, deps);
-  assert.match(String(big.structuredContent.message), /larger than 256 KiB/);
   assert.equal(r.calls.length, 0);
+  fetched.length = 0;
+  const long = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", timeframe: "1", range_start: "2019-03-31" }, deps);
+  assert.equal(long.isError, false, long.content[0]!.text);
+  assert.deepEqual(fetched[0]!.slice(2, 4), ["1m", Date.UTC(2019, 2, 30, 16)]);
+  const pine = `${PINE}//${"x".repeat(300 * 1024)}\n`, big = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", pine }, deps);
+  assert.equal(big.isError, false, big.content[0]!.text);
+  assert.equal(r.calls[1]!.request.pine, pine);
 });
 
 test("LocalRunner.parity: request on stdin, bars path and a jail that is gone afterwards", async () => {
@@ -185,7 +194,7 @@ test("LocalRunner.parity: request on stdin, bars path and a jail that is gone af
     assert.equal(res.bars_head, "timestamp,open,high,low,close,volume");
     assert.equal(res.workdir_exists, true);
     assert.equal(existsSync(res.workdir), false, "jail left behind");
-    assert.equal(res.timeout_ms, "600000");
+    assert.equal(res.timeout_ms, null, "only a limit that somebody has set ends a check");
     assert.equal(res.request.max_mismatches, 3);
     assert.equal(res.request.magnifier_ohlcv_csv_path, path);
     await assert.rejects(runner.parity({ request: { pine: "exit 3" }, barsPath: path }), /grading core failed \(exit 3\):\ndriver failed on purpose/);
@@ -209,14 +218,11 @@ test("Binance magnifier fetch uses actual chart opens within the harness bounds,
     range_end: "2025-03-31T00:30:00Z", tradingview_trades: SHORT,
   }, {
     ...deps,
-    async fetchBinanceCsv(...a) {
-      fetched.push(a);
-      // Include one padding bar past the harness end; the feed must stop before its tail.
-      return { csv: head + [0, 15, 30, 45].map((m) => `${start + m * 60_000},1,1,1,1,1\n`).join(""), bars: 4 };
-    },
+    // Include one padding bar past the harness end; the feed must stop before its tail.
+    loadBinanceCsv: brings(head + [0, 15, 30, 45].map((m) => `${start + m * 60_000},1,1,1,1,1\n`).join(""), fetched),
   });
   assert.equal(out.isError, false, out.content[0]!.text);
-  assert.deepEqual(fetched[1], ["usdt_perp", "ETHUSDT", "1m", start, start + 45 * 60_000 - 1, 45]);
+  assert.deepEqual(fetched[1], ["usdt_perp", "ETHUSDT", "1m", start, start + 45 * 60_000 - 1]);
   assert.ok(r.calls[0]!.magnifierBarsPath);
   assert.match(r.magnifiers[0]!, /^timestamp,/);
   assert.match(String(out.structuredContent.magnifier_bars_source), /Binance.*1m/);
@@ -257,7 +263,7 @@ test("`compare_from` goes to the core as it is given, and has to lie in the rang
     `range_end 2025-04-02 = the end of that day in Asia/Taipei; compare_from read as ${outside}T00:00:00+08:00 (Asia/Taipei).`]);
 });
 
-test("the Binance limit counts both feeds and refuses before fetching too many minute bars", async () => {
+test("ten weeks with their hundred thousand minutes are loaded whole for the magnifier", async () => {
   const r = fakeRunner();
   const start = Date.UTC(2025, 2, 31);
   const end = start + 70 * 86_400_000;
@@ -267,22 +273,18 @@ test("the Binance limit counts both feeds and refuses before fetching too many m
     range_end: new Date(end).toISOString(),
   }, {
     ...deps,
-    async fetchBinanceCsv(...a) {
-      calls.push(a);
-      return { csv: `timestamp,open,high,low,close,volume\n${start},1,1,1,1,1\n${end},1,1,1,1,1\n`, bars: 6722 };
-    },
+    loadBinanceCsv: brings(`timestamp,open,high,low,close,volume\n${start},1,1,1,1,1\n${end},1,1,1,1,1\n`, calls),
   });
-  assert.equal(out.structuredContent.error, "no_bars");
-  assert.match(String(out.structuredContent.message), /chart bars plus .*1-minute magnifier bars.*100000 bars in total/);
-  assert.equal(calls.length, 1);
-  assert.equal(r.calls.length, 0);
+  assert.equal(out.isError, false, out.content[0]!.text);
+  assert.deepEqual(calls.map((a) => a.slice(2)), [["15m", start, end + 15 * 60_000], ["1m", start, end + 15 * 60_000 - 1]]);
+  assert.deepEqual(r.calls.map((c) => c.magnifierBarsPath !== undefined), [true]);
 });
 
 test("the magnifier's minute bars come however the script sets it: the compiled strategy says that it is declared", async () => {
   const start = Date.UTC(2025, 2, 31);
   const head = "timestamp,open,high,low,close,volume\n";
   // The harness logs one line for a script that declares the magnifier, and none for a script that doesn't.
-  const run = async (pine: string, declares: boolean, chartBars = 4, end = "2025-03-31T00:30:00Z") => {
+  const run = async (pine: string, declares: boolean) => {
     const r = fakeRunner();
     const plain = r.parity;
     r.parity = async (call) => ({
@@ -292,12 +294,9 @@ test("the magnifier's minute bars come however the script sets it: the compiled 
         ? "magnifier: declared: run on the 1m feed" : "magnifier: declared-not-run: no magnifier feed"] },
     });
     const fetched: unknown[][] = [];
-    const out = await parityToolResult(r, { ...base, pine, symbol: "BINANCE:ETHUSDT.P", range_end: end, tradingview_trades: SHORT }, {
+    const out = await parityToolResult(r, { ...base, pine, symbol: "BINANCE:ETHUSDT.P", range_end: "2025-03-31T00:30:00Z", tradingview_trades: SHORT }, {
       ...deps,
-      async fetchBinanceCsv(...a) {
-        fetched.push(a);
-        return { csv: head + [0, 15, 30, 45].map((m) => `${start + m * 60_000},1,1,1,1,1\n`).join(""), bars: chartBars };
-      },
+      loadBinanceCsv: brings(head + [0, 15, 30, 45].map((m) => `${start + m * 60_000},1,1,1,1,1\n`).join(""), fetched),
     });
     return { out, fetched: fetched.map((a) => a[2]), runs: r.calls.map((c) => c.magnifierBarsPath !== undefined) };
   };
@@ -314,14 +313,6 @@ test("the magnifier's minute bars come however the script sets it: the compiled 
     const off = await run(pine, false);
     assert.deepEqual([off.out.structuredContent.tier, off.fetched, off.runs], ["excellent", ["15m"], [false]], pine);
   }
-  // Too long a range is refused in the same words, whichever way it is written.
-  const long = new Date(start + 70 * 86_400_000).toISOString();
-  const refused = [];
-  for (const pine of ['strategy("x", use_bar_magnifier=true)', 'fine = true\nstrategy("x", use_bar_magnifier=fine)']) {
-    refused.push((await run(pine, true, 99_990, long)).out.structuredContent.message);
-  }
-  assert.match(String(refused[0]), /1-minute magnifier bars.*100000 bars in total/);
-  assert.equal(refused[1], refused[0]);
 });
 
 test("a run without the magnifier that the script declares says so in the JSON's warnings, too, and once in the text", async () => {
@@ -341,7 +332,7 @@ test("supplied magnifier feeds share the chart formats and do not cause a networ
   const r = fakeRunner();
   const own = "timestamp,open,high,low,close,volume\n1743379200000,1,1,1,1,1\n";
   const tv = "time,open,high,low,close,Volume\n1743379200,1,1,1,1,1\n";
-  const noNetwork = { ...deps, fetchBinanceCsv: async () => { throw new Error("unexpected fetch"); } };
+  const noNetwork = { ...deps, loadBinanceCsv: async () => { throw new Error("unexpected fetch"); } };
   const args = { ...base, pine: 'strategy("x", use_bar_magnifier=true)', ohlcv_csv: own };
   for (const magnifier_ohlcv_csv of [own, tv, "\uFEFF" + own]) {
     const out = await parityToolResult(r, { ...args, magnifier_ohlcv_csv }, noNetwork);
@@ -365,10 +356,7 @@ test("feed selection: a multiline title keeps the declared magnifier; bar_magnif
     const fetched: unknown[][] = [];
     const out = await parityToolResult(r, { ...base, symbol: "BINANCE:ETHUSDT.P", range_end: end, ...extra }, {
       ...deps,
-      async fetchBinanceCsv(...a) {
-        fetched.push(a);
-        return { csv: head + [0, 15, 30, 45].map((m) => `${start + m * 60_000},1,1,1,1,1\n`).join(""), bars: chartBars };
-      },
+      loadBinanceCsv: brings(head + [0, 15, 30, 45].map((m) => `${start + m * 60_000},1,1,1,1,1\n`).join(""), fetched),
     });
     return { out, fetched, r };
   };
@@ -402,10 +390,7 @@ test("a declaring script on a chart the harness does not magnify (1 minute, week
       range_end: new Date(start + days * 86_400_000).toISOString(),
     }, {
       ...deps,
-      async fetchBinanceCsv(...a) {
-        fetched.push(a);
-        return { csv: `timestamp,open,high,low,close,volume\n${start},1,1,1,1,1\n`, bars: 100 };
-      },
+      loadBinanceCsv: brings(`timestamp,open,high,low,close,volume\n${start},1,1,1,1,1\n`, fetched),
     });
     assert.equal(out.isError, false, `${timeframe}: ${out.content[0]!.text}`);
     assert.equal(fetched.length, 1, `${timeframe}: only the chart feed`);

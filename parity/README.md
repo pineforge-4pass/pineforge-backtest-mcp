@@ -13,19 +13,25 @@ One JSON request on stdin, one JSON response on stdout. Exit 0 for every
 answer, user errors included (`{"ok": false, "error": "<kind>", "message": "..."}`);
 non-zero only when the driver itself fails.
 
+`converter_notes.py` lies beside it and has nothing to do with the grade: it asks
+the converter in the same image for its own warnings on a script (Pine on stdin,
+a JSON list on stdout), for every tool that converts one. The image prints none
+of them.
+
 ## What a run does
 
 1. Checks the request: the trade list's columns and rows, the chart timezone
    (an IANA name the grader reads with the same UTC offsets as the timezone
-   database), Pine input names the harness reads itself (refused), trades
-   before the range start, bars inside the range.
+   database), trades before the range start, bars inside the range.
 2. Lays out a temporary folder: `strategy.pine`, `tv_trades.csv`,
-   `inputs.json`, and `metrics.json` when a range end is given.
+   `inputs.json`, `given_inputs.json` with the script's own inputs, and
+   `metrics.json` when a range end is given. A Pine input may have any name: one
+   that the harness reads itself stays out of `inputs.json`.
 3. Transpiles and compiles the script exactly as the release `entrypoint.sh`
    does (bundled codegen; `g++ -std=c++17 -O2 -ffp-contract=off -fPIC -shared
    ... -Wl,--whole-archive libpineforge.a`).
 4. Runs `vendor/run_strategy.py` (ctypes runner) in a subprocess with its own
-   process group, a timeout (`PF_PARITY_TIMEOUT_MS`, default 600000) and
+   process group, a timeout only if `PF_PARITY_TIMEOUT_MS` is set, and
    capped output. This is the corpus gate's harness: it windows the run on the
    TradingView tape (first computed bar, TV's range end, the entry window).
 5. Grades with `vendor/verify_corpus.py` `analyze_strategy()`, lists the
@@ -63,13 +69,14 @@ must:
 1. Start `python3 pf_parity.py` in its own process group (Node:
    `spawn(..., { detached: true })`), the request on stdin, and read stdout
    until the process closes. Its own working folder goes in `workdir`.
-2. Set `PF_PARITY_TIMEOUT_MS` (the driver's deadline) at least 15 s before
-   the runner's stop. At the stop, send SIGTERM to the driver's process group,
+2. If it stops a check after some time, set `PF_PARITY_TIMEOUT_MS` (the
+   driver's deadline) at least 15 s before that. At the stop, send SIGTERM to the driver's process group,
    then SIGKILL to the group if it has not exited 5 s later. SIGKILL first
    would leave the driver no chance to kill its children (the Linux backstop
    still takes the direct children, not their descendants). The hosted
    container uses a 40 s deadline, SIGTERM at 55 s and SIGKILL at 60 s; the
-   local MCP stops the driver 30 s after `PINEFORGE_PARITY_TIMEOUT_MS`.
+   local MCP has no limit unless `PINEFORGE_PARITY_TIMEOUT_MS` is set, and stops
+   the driver 30 s after that.
 3. Mark the request: give the driver an environment value unique to the
    request (`PF_PARITY_REQUEST=<id>`, inherited by every descendant; each child
    also starts in the request's folder). Once the driver has exited, by any

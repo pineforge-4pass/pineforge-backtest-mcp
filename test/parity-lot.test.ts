@@ -2,7 +2,7 @@
 // every size is a multiple. What counts is that the engine makes the list's own sizes with it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { lotOfList } from "../src/parity/index.js";
+import { factsQuestion, lotOfList, sizesOfList } from "../src/parity/index.js";
 
 /** A list with one trade per size, exit row before entry row, as TradingView writes it. */
 const list = (sizes: string[], column = "Size (qty)") => [
@@ -22,6 +22,12 @@ test("round sizes give a greater power of ten: the lot size's multiple, never a 
   assert.equal(lotOfList(list(["100", "300", "1200"])), 100);
   assert.equal(lotOfList(list(["0.5", "2"])), 0.1);
   assert.equal(lotOfList(list(["0.123456"])), 0.000001, "one trade: not the size itself, which would hide a size of nearly twice as much");
+});
+
+test("a list with one single size says so in the question for the lot size: it can't show more than a multiple", () => {
+  const asked = (sizes: string[]) => factsQuestion({ mintick: 0.01 }, { qty_step: lotOfList(list(sizes)), sizes: sizesOfList(list(sizes)) })!.message;
+  assert.match(asked(["10", "10", "10"]), / The sizes in your trade list are multiples of 10 \(all trades have one size, so the lot size can be smaller\)\. If that is the symbol's lot size, /);
+  assert.match(asked(["10", "30"]), / The sizes in your trade list are multiples of 10\. If that is the symbol's lot size, /);
 });
 
 test("a size that the lot size floors to a listed one is floored to it by the answer too", () => {

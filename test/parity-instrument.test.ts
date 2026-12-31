@@ -89,9 +89,11 @@ const lookup = async (market: string, symbol: string) => {
   return (market === "spot" ? SPOT : FAPI).find((s) => s.symbol === symbol);
 };
 const down = async () => { throw new Error("Binance 451 for https://api.binance.com/x: blocked"); };
+/** Stands in for Binance, as the loader does: one bar in the file that the check names. */
+const brings: ParityDeps["loadBinanceCsv"] = async (...a) => { writeFileSync(a[5], BARS, { flag: "wx" }); a[6]?.(Number(BARS.split("\n")[1]!.split(",")[0])); return { bars: 1 }; };
 const depsWith = (lookupFn: typeof lookup = lookup): ParityDeps => ({
   resolvePath: (p) => resolve(p),
-  fetchBinanceCsv: async () => ({ csv: BARS, bars: 1 }),
+  loadBinanceCsv: brings,
   resolveInstrument: (req, csvPath, inputPath) => resolveInstrument(req, csvPath, lookupFn, inputPath),
 });
 
@@ -224,7 +226,7 @@ test("fetched bars and the instrument come from the same ticker (one lookup, one
   const { runner, sent } = fakeRunner();
   const fetched: unknown[][] = [];
   seenLookups.length = 0;
-  const deps = { ...depsWith(), fetchBinanceCsv: async (...a: unknown[]) => { fetched.push(a); return { csv: BARS, bars: 1 }; } } as ParityDeps;
+  const deps: ParityDeps = { ...depsWith(), loadBinanceCsv: (...a) => { fetched.push(a); return brings(...a); } };
   const out = await parityToolResult(runner, { ...base, symbol: "BINANCE:ETHUSDT.P", syminfo: LOT }, deps);
   assert.equal(out.isError, false, out.content[0]!.text);
   assert.deepEqual(fetched.map((f) => f.slice(0, 3)), [["usdt_perp", "ETHUSDT", "15m"]]);
@@ -300,7 +302,7 @@ test("without a ticker, the sidecar next to your own bars file is told, not used
 
 test("without the resolver (older callers of the module) no instrument is passed and nothing is asked or warned", async () => {
   const { runner, calls } = fakeRunner();
-  const deps = { resolvePath: (p: string) => resolve(p), fetchBinanceCsv: async () => ({ csv: BARS, bars: 1 }) } as ParityDeps;
+  const deps: ParityDeps = { resolvePath: (p: string) => resolve(p), loadBinanceCsv: brings };
   const out = await parityToolResult(runner, { ...base, symbol: "BINANCE:BTCUSDT", ohlcv_csv_path: barsFile() }, deps);
   assert.equal(out.isError, false, out.content[0]!.text);
   assert.equal("instrument" in calls[0]!.request, false);

@@ -51,6 +51,7 @@ await writeFile(join(ROOT, "src", "release.generated.ts"),
   `export const HUB_IMAGE = ${JSON.stringify(`${release.image.repository}@${release.image.digest}`)};\n` +
   `export const HUB_VERSION = ${JSON.stringify(release.release_version)};\n` +
   `export const HUB_ENGINE = ${JSON.stringify(release.versions?.engine?.version ?? release.release_version)};\n` +
+  `export const HUB_CODEGEN: string | null = ${JSON.stringify(release.versions?.codegen?.commit ?? null)};\n` +
   `export const HUB_EVENT_ID = ${JSON.stringify(release.event_id ?? null)};\n`);
 
 const tsBody =
