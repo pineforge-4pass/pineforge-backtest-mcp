@@ -53,6 +53,9 @@ test("a request in one arm of a block that reads what only another arm changes",
     ["else if, the bar before", [...HEAD, "if even", "    x := 50.0", "else if close > open", "    asked := request.security(syminfo.tickerid, \"60\", x[1])", "else", "    asked := 1.0"], [[9, "x"]]],
     ["deeper in the arm", [...HEAD, "if even", "    if close > open", "        x := 50.0", "else", "    if close < open", "        asked := request.security(syminfo.tickerid, \"60\", x)"], [[11, "x"]]],
     ["a switch", [...HEAD, "switch", "    even => x := 50.0", "    close > open =>", "        asked := request.security(syminfo.tickerid, \"60\", x)", "    => asked := 0.0"], [[9, "x"]]],
+    ["a switch whose arms stand on one line each", [...HEAD, "switch", "    even => x := 50.0", "    => asked := request.security(syminfo.tickerid, \"60\", x)"], [[8, "x"]]],
+    ["the same with a condition in front of the arm", [...HEAD, "switch", "    even => asked := request.security(syminfo.tickerid, \"60\", x)", "    close > open => x := 50.0", "    => asked := 0.0"], [[7, "x"]]],
+    ["such a switch in the arm of an if", [...HEAD, "if even", "    x := 50.0", "else", "    switch", "        close > open => asked := request.security(syminfo.tickerid, \"60\", x)", "        => asked := 1.0"], [[10, "x"]]],
     ["a list", [...HEAD, "var levels = array.new_float()", "if even", "    levels.push(close)", "else", "    asked := request.security(syminfo.tickerid, \"60\", levels.size())"], [[10, "levels"]]],
   ] as const) assert.deepEqual(found(script(...lines)), expected, name);
   assert.match(requestFaults(script(...HEAD, "if even", "    x := 50.0", "else", "    asked := request.security(syminfo.tickerid, \"60\", x)"))[0]!.what, /which line 7 changes in another arm: it looks like it has that arm's value$/);
@@ -72,6 +75,11 @@ test("a result says it before all else, as long as the converter is the one that
     assert.deepEqual(more, []);
   }
   for (const other of ["0".repeat(40), null]) assert.deepEqual(faultWarnings(source, other, "9.9.9"), []);
+  // The way out for a request in one arm: what it reads there, and what to write for the value that goes on.
+  const arm = faultWarnings(script("var float x = 1.0", "float asked = na", "if close > open", "    x := close", "else", "    asked := request.security(syminfo.tickerid, \"60\", x)"), CONVERTER, "2.0.2");
+  assert.deepEqual([arm.length, arm[0]!.split("no message of its own. ")[1]], [1, "Write the call above the block and use its value in the arm, and run it again. There it reads the variable as it was above the block, " +
+    "as on TradingView: a `var` that only lines below change keeps its first value for the whole run. If you want the value that goes on, write the line that changes it above the call, too. " +
+    "The whole list: https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867"]);
 
   // Every tool that shows figures, on a server that carries this converter.
   const dir = mkdtempSync(join(process.cwd(), "test", ".tmp-pf-faults-")), prices = join(dir, "prices.csv"), client = new Client({ name: "request-faults-test", version: "0.0.0" });
@@ -118,6 +126,8 @@ test("what is right stays quiet", () => {
     ["the request above the block", ["float x = 1.0", "above = request.security(syminfo.tickerid, \"60\", x)", "if close > open", "    x := 50.0", "else", "    y = above"]],
     ["its own arm has written it", ["float x = 1.0", "if close > open", "    x := 50.0", "else", "    x := 20.0", "    y = request.security(syminfo.tickerid, \"60\", x)"]],
     ["another block has written it", ["float x = 1.0", "if close > open", "    x := 50.0", "if close < open", "    y = request.security(syminfo.tickerid, \"60\", x)"]],
+    ["a switch on one line each, in which nobody writes what it reads", ["float x = 1.0", "x := 50.0", "y = switch", "    close > open => request.security(syminfo.tickerid, \"60\", x)", "    => 0.0"]],
+    ["a function of one line that asks", ["float x = 1.0", "x := 50.0", "asks(float more) => request.security(syminfo.tickerid, \"60\", x)"]],
     ["a loop is no arm", ["float x = 1.0", "for i = 0 to 3", "    x := 50.0", "    y = request.security(syminfo.tickerid, \"60\", x)"]],
     ["names that only begin so, or are worked out", ["monthLength = input.int(38)", "dayofweek = input.int(3)", "length = input.int(4)", "month = length * 2", "x = month + hour"]],
     ["nothing at all", []],

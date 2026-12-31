@@ -18,7 +18,7 @@ tools, and `check_tradingview_parity` when you pass no bars, make outbound reque
 
 | name                   | runs on              | purpose                                                                  |
 | ---------------------- | -------------------- | ------------------------------------------------------------------------ |
-| `transpile_pine`       | in-process           | Pine v6 → C++ translation unit (transpile-only)                          |
+| `transpile_pine`       | in-process           | Pine v6 → C++ translation unit (transpile-only), and what the converter warns of |
 | `list_engine_params`   | local (no I/O)       | Catalog of every `overrides` + `runtime` knob accepted by the backtests  |
 | `backtest_pine`        | in-process           | Single backtest of a Pine source against an OHLCV CSV                    |
 | `backtest_pine_grid`   | in-process           | Cartesian sweep of `inputs` × `overrides`: one transpile, then a compile and a backtest per combination |
@@ -199,10 +199,12 @@ The tiers that `check_tradingview_parity` gives your own list stand [further dow
 **PineForge 2.0 gives a wrong value in some scripts, and the engine has no message for it.** This server looks for three such forms in your script. If it finds one, the first of the result's `warnings` says that the figures are probably wrong, names the line, and says how to write it so that it is right:
 
 - A `request.security()` call asks for a single function of your script and nothing else, and that function reads a variable which the script changes from bar to bar: write what the function calculates into the call itself.
-- A `request.security()` call stands in one arm of an `if` or a `switch` and reads a variable which only another arm changes: write the call above the block and use its value in the arm.
+- A `request.security()` call stands in one arm of an `if` or a `switch` and reads a variable which only another arm changes: write the call above the block and use its value in the arm. There it reads the variable as it was above the block, as on TradingView: a `var` that only lines below change keeps its first value for the whole run. If you want the value that goes on, write the line that changes it above the call, too.
 - A setting bears one of Pine's own names, such as `month`, and a length is made of it: give the setting another name; its title can stay.
 
 [The converter's public list](https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867) has a script for each, and the other forms that go wrong, which this server doesn't look for.
+
+**What the converter itself warns of in your script** stands in `warnings`, too, each once, with its code and its lines: `The converter's note PF-W2014 on line 6: request.security on line 5 reads 'level' before this if statement writes it.` The engine's image doesn't print these by itself, so the server asks it for them. If that fails, the run goes on, and `warnings` says that they could not be read.
 
 **What is wrong in this server itself** stands in [its own list](https://github.com/pineforge-4pass/pineforge-backtest-mcp/issues/118), each point with the versions that have it and the way round it.
 

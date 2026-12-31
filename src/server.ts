@@ -54,6 +54,7 @@ import { parityToolResult, type ParityDeps, type ParityToolArgs } from "./parity
 import { MADE_BY, PRICES, REPORT, keep, partOf, writeOwn, type Kept } from "./own-files.js";
 import { PriceFileError, timesOf, writeWithMoments, type MarketClock } from "./price-file.js";
 import { isInFile, type LeftOut } from "./report-stream.js";
+import { withNotes } from "./converter-notes.js";
 import { faultWarnings } from "./known-faults.js";
 import { withInputNames } from "./script-inputs.js";
 import { plainForm } from "./spreadsheet.js";
@@ -197,6 +198,12 @@ async function writable(path: string): Promise<boolean> {
 /** A script without the byte-order mark that some editors put in front of it ("UTF-8 with BOM"); behind one the converter finds no //@version=6. */
 const withoutMark = (script: string) => script.replace(/^\uFEFF/, "");
 
+/** The C++ of a script, and what the converter warns of in it. */
+async function converted(runner: EngineRunner, source: string, image?: string, signal?: AbortSignal): Promise<{ cpp: string; notes: string[] }> {
+  const script = withoutMark(source), { result, notes } = await withNotes(runner, script, image, signal, () => runner.transpile(script, image, signal));
+  return { cpp: result, notes };
+}
+
 const BEFORE_COSTS = "The profit is before commission: none was paid in this run. To count one, pass for example `\"overrides\": {\"commission_type\": \"percent\", " +
   "\"commission_value\": 0.1}`, 0.1 percent of each order; `slippage` counts in price steps.";
 
@@ -260,7 +267,7 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs, signal?: Ab
     const resolution = await resolveInstrument({ ...args, pricesPath: prices.path }, csvPath, lookupBinanceSymbol, prices.snapshot);
     const instrument = resolution.instrument;
     const syminfoPath = await writeSyminfo(runner, tmp, instrument);
-    const cpp = await runner.transpile(withoutMark(args.source), args.image, signal);
+    const { cpp, notes: ofTheConverter } = await converted(runner, args.source, args.image, signal);
     const cppPath = await writeRunInput(runner, tmp, "strategy.cpp", cpp);
     // `instrument` is what this server handed over and where it is from, the text the same in one line; the report beside
     // them is the engine's own.
@@ -292,6 +299,7 @@ async function runBacktest(runner: EngineRunner, args: BacktestArgs, signal?: Ab
         ...resolution.warnings,
         ...prices.said,
         ...(syminfoPath ? appliedWarnings(instrument, report) : [NOT_APPLIED_WARNING]),
+        ...ofTheConverter,
         ...notesOf(report),
         ...reportWarnings(fromEngine),
         ...(commissionOf(report) === 0 ? [BEFORE_COSTS] : []),
@@ -379,7 +387,7 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs, sig
     let checkedQuantities = false; // one report is enough to see whether the engine floors to the lot size
     const commissions = new Set<number | undefined>();
     let traded = false;
-    const cpp = await runner.transpile(withoutMark(args.source), args.image, signal);
+    const { cpp, notes: ofTheConverter } = await converted(runner, args.source, args.image, signal);
     const cppPath = await writeRunInput(runner, tmp, "strategy.cpp", cpp);
 
     type Row = {
@@ -458,7 +466,7 @@ async function runBacktestGrid(runner: EngineRunner, args: BacktestGridArgs, sig
     const warnings = [
       ...faultWarnings(args.source),
       ...(succeeded.length > 0 && !traded ? noTradesByStep(resolution) : []),
-      ...resolution.warnings, ...prices.said, ...engineWarnings, ...notes, ...(commissions.size === 1 && commissions.has(0) ? [BEFORE_COSTS] : []), ...sameResults(succeeded, axes, (row) => results.get(row)!),
+      ...resolution.warnings, ...prices.said, ...engineWarnings, ...ofTheConverter, ...notes, ...(commissions.size === 1 && commissions.has(0) ? [BEFORE_COSTS] : []), ...sameResults(succeeded, axes, (row) => results.get(row)!),
     ];
 
     const full = {
@@ -1327,7 +1335,7 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         "Transpile PineScript v6 source to a C++ translation unit locally, " +
         transpileWhere + ". " +
         "No API key, no network — source never leaves the machine. Returns the " +
-        "generated C++ as text. Use backtest_pine if you also want to run the strategy.",
+        "generated C++ as text, and behind it what the converter warns of in the script, if there is anything. Use backtest_pine if you also want to run the strategy.",
       inputSchema: {
         source: z.string().describe("PineScript v6 source (must include //@version=6)."),
         image: z.string().optional().describe(
@@ -1335,12 +1343,10 @@ export function createServer(runner: EngineRunner, opts: { imageTools: boolean }
         ),
       },
     },
-    async ({ source, image }, { signal }) => ({
-      content: [{
-        type: "text" as const,
-        text: await runner.transpile(withoutMark(source), image, signal),
-      }],
-    }),
+    async ({ source, image }, { signal }) => {
+      const { cpp, notes } = await converted(runner, source, image, signal);
+      return { content: [cpp, ...(notes.length ? [notes.join("\n")] : [])].map((text) => ({ type: "text" as const, text })) };
+    },
   );
 
   server.registerTool(

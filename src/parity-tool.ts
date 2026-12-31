@@ -12,6 +12,7 @@ import type { EngineRunner, ParamMap, RuntimeArgsLike } from "./engine.js";
 import { copyBindInput, writeBindInput } from "./bind-input.js";
 import { cellsOf, firstLine, rewrite } from "./csv-lines.js";
 import { engineNotes } from "./engine-notes.js";
+import { withNotes } from "./converter-notes.js";
 import { faultWarnings } from "./known-faults.js";
 import { PriceFileError, placeOf, rowOf, timesOf, type MarketClock, type PriceTimes } from "./price-file.js";
 import { plainForm } from "./spreadsheet.js";
@@ -420,7 +421,8 @@ export async function checkParity(
       max_mismatches: args.max_mismatches ?? 10,
       ...(instrument ? { instrument: coreInstrument(instrument.instrument) } : {}),
     };
-    let response = await runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier?.path, signal });
+    const { result, notes: ofTheConverter } = await withNotes(runner, args.pine, undefined, signal, () => runner.parity({ request, barsPath: bars.path, magnifierBarsPath: magnifier?.path, signal }));
+    let response = result;
     // The text shows only `use_bar_magnifier = true` itself. A script that sets it another way, with a constant for
     // example, declares it all the same, and the compiled strategy says so: then its minute bars are brought and it
     // runs once more, so that the grade never depends on how the setting is written.
@@ -444,7 +446,7 @@ export async function checkParity(
     }
     const { engine_warnings: noted } = response;
     delete response.engine_warnings;
-    const engine = [...new Set([...(bars.said ?? []), ...(magnifier?.said ?? [])]), ...engineNotes(noted)];
+    const engine = [...new Set([...(bars.said ?? []), ...(magnifier?.said ?? [])]), ...(response.ok === true ? ofTheConverter : []), ...engineNotes(noted)];
     if (engine.length) response.warnings = [...engine, ...(Array.isArray(response.warnings) ? response.warnings : [])];
     if (instrument?.warnings.length) {
       response.warnings = [...instrument.warnings, ...(Array.isArray(response.warnings) ? response.warnings : [])];

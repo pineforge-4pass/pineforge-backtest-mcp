@@ -11,5 +11,5 @@ const FAULTY = "09e93490ff424fb059eeed53724720be3703d130";
 const LIST = "https://github.com/pineforge-4pass/pineforge-codegen-oss/issues/867";
 
 export const faultWarnings = (source: string, converter: string | null = HUB_CODEGEN, release = HUB_VERSION): string[] => converter !== FAULTY ? [] :
-  requestFaults(source).map(({ line, what, instead }) => `THE FIGURES BELOW ARE PROBABLY WRONG because of line ${line} of the script: ${what}. PineForge ${release} has this fault and gives no message of its own. ` +
-    `${instead[0]!.toUpperCase()}${instead.slice(1)}, and run it again. The whole list: ${LIST}`);
+  requestFaults(source).map(({ line, what, instead, besides }) => `THE FIGURES BELOW ARE PROBABLY WRONG because of line ${line} of the script: ${what}. PineForge ${release} has this fault and gives no message of its own. ` +
+    `${instead[0]!.toUpperCase()}${instead.slice(1)}, and run it again. ${besides === undefined ? "" : `${besides} `}The whole list: ${LIST}`);

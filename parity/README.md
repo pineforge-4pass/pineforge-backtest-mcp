@@ -13,6 +13,11 @@ One JSON request on stdin, one JSON response on stdout. Exit 0 for every
 answer, user errors included (`{"ok": false, "error": "<kind>", "message": "..."}`);
 non-zero only when the driver itself fails.
 
+`converter_notes.py` lies beside it and has nothing to do with the grade: it asks
+the converter in the same image for its own warnings on a script (Pine on stdin,
+a JSON list on stdout), for every tool that converts one. The image prints none
+of them.
+
 ## What a run does
 
 1. Checks the request: the trade list's columns and rows, the chart timezone

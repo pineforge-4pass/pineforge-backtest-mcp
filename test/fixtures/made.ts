@@ -28,16 +28,17 @@ export function madeBars(): string {
   return rows.join("\n") + "\n";
 }
 
-/** Two averages that cross, long only, with nothing left open at the end. */
+/** Two averages that cross, long only, with nothing left open at the end: bar 2,100 opens on 19 September 2026. The converter has nothing to say of it, as it would of `bar_index`. */
 export const MADE_PINE = `//@version=6
 strategy("Made crossover", overlay = true, initial_capital = 10000, default_qty_type = strategy.percent_of_equity, default_qty_value = 100, commission_type = strategy.commission.percent, commission_value = 0.1)
 fastEma = ta.ema(close, input.int(20, "Fast Length", minval = 1))
 slowEma = ta.ema(close, input.int(50, "Slow Length", minval = 1))
 up = ta.crossover(fastEma, slowEma)
 down = ta.crossunder(fastEma, slowEma)
-if up and bar_index < 2100
+last = timestamp("UTC", 2026, 9, 19)
+if up and time < last
     strategy.entry("Long", strategy.long)
-if down or bar_index == 2100
+if down or time == last
     strategy.close("Long")
 `;
 

@@ -312,7 +312,8 @@ test("700,000 bars: the equity curve goes into the file that the call names, and
 
   const path = join(WORKDIR, "long.json");
   const named = await tool("backtest_pine", { ...ask, report_path: map(path) });
-  assert.match(named.warnings.join("\n"), /^The profit is before commission: .*$/); // nothing of the curve
+  // Nothing of the curve; and what the converter says of the script, which the release image itself doesn't print.
+  assert.match(named.warnings.join("\n"), /^The converter's note PF-W1067 on lines 3 and 5: bar_index .*\nThe profit is before commission: .*$/);
   assert.match(named.report_path, /long\.json$/);
   assert.deepEqual([named.summary, named.metrics, named.trades], [plain.summary, plain.metrics, plain.trades]);
   const whole = JSON.parse(readFileSync(path, "utf8"));

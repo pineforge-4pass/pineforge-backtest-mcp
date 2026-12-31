@@ -87,6 +87,7 @@ test("an input that the script doesn't have is named, with those that it has; a 
   mkdirSync(at);
   const engine = (args: string) => `#!/usr/bin/env bash
 if [[ "$*" == *PINEFORGE_TRANSPILE_ONLY=1* || "$PINEFORGE_TRANSPILE_ONLY" == 1 ]]; then cat '${join(dir, "x.cpp")}'; exit 0; fi
+if [[ "$*" == *transpile_full* ]]; then echo '[]'; exit 0; fi # asked for the converter's warnings
 echo run >> '${log}'
 echo '{"engine":"pineforge",${args}}'
 echo "[pineforge] backtest failed" >&2

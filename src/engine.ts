@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeBindInput } from "./bind-input.js";
+import { readNotes, type ConverterNote } from "./converter-notes.js";
 import { HUB_IMAGE } from "./release.generated.js";
 import { readReport, type ReportFile } from "./report-stream.js";
 
@@ -412,6 +413,22 @@ export function collectChild(child: ReturnType<typeof spawn>, { end = async () =
   });
 }
 
+// ─── What the converter warns of ───────────────────────────────────────────
+
+/**
+ * Python's arguments for it. The program goes along as one of them and the script on stdin: so nothing of this computer has to be mounted for
+ * it. Isolated (-I): a json.py in the user's folder, where the server runs, isn't Python's own.
+ */
+const notesProgram = (): string[] => ["-I", "-B", "-c", readFileSync(join(parityCoreDir(), "converter_notes.py"), "utf8")];
+
+async function notesFrom(child: ReturnType<typeof spawn>, source: string, end: () => Promise<void>, signal?: AbortSignal): Promise<ConverterNote[]> {
+  child.stdin!.on("error", () => undefined); // it can have ended before it has read the script
+  child.stdin!.end(source, "utf8");
+  const { stdout, stderr, code } = await collectChild(child, { end, signal, limitMs: DOCKER_TIMEOUT_MS });
+  if (code !== 0) throw new Error(`the converter's list could not be read (exit ${code}):\n${stderr.slice(-1024)}`);
+  return readNotes(JSON.parse(stdout));
+}
+
 // ─── Engine runner abstraction ─────────────────────────────────────────────
 
 export interface EngineInfo {
@@ -453,6 +470,8 @@ export interface ParityCall {
 export interface EngineRunner {
   readonly mode: "docker" | "local";
   transpile(source: string, image?: string, signal?: AbortSignal): Promise<string>;
+  /** What the converter warns of in a script that it takes; the image itself prints none of it. */
+  converterNotes?(source: string, image?: string, signal?: AbortSignal): Promise<ConverterNote[]>;
   backtest(call: BacktestCall): Promise<unknown>;
   /** Run the grading core once; resolves to its JSON response. */
   parity(call: ParityCall): Promise<Record<string, unknown>>;
@@ -468,6 +487,12 @@ export class DockerRunner implements EngineRunner {
 
   transpile(source: string, image?: string, signal?: AbortSignal): Promise<string> {
     return dockerTranspile(source, image ?? this.image, signal);
+  }
+  async converterNotes(source: string, image?: string, signal?: AbortSignal): Promise<ConverterNote[]> {
+    const name = containerName("notes"), args = ["run", "--rm", "-i", "--network=none", "--name", name, "--entrypoint", "python3", image ?? this.image, ...notesProgram()];
+    signal?.throwIfAborted();
+    const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
+    return notesFrom(child, source, endContainer(name, child), signal);
   }
   backtest(call: BacktestCall): Promise<unknown> {
     return dockerBacktest({ ...call, image: call.image ?? this.image });
@@ -567,6 +592,12 @@ export class LocalRunner implements EngineRunner {
     } finally {
       rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  async converterNotes(source: string, _image?: string, signal?: AbortSignal): Promise<ConverterNote[]> {
+    signal?.throwIfAborted();
+    const child = spawn("python3", notesProgram(), { stdio: ["pipe", "pipe", "pipe"], detached: true, env: { ...process.env, PINEFORGE_PREFIX: this.prefix } });
+    return notesFrom(child, source, endGroup(child), signal);
   }
 
   async backtest(call: BacktestCall): Promise<unknown> {

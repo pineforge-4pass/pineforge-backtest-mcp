@@ -9,6 +9,8 @@ export interface RequestFault {
   line: number;
   what: string;
   instead: string;
+  /** What to know of that way out, in whole sentences. */
+  besides?: string;
 }
 
 interface Statement { line: number; indent: number; text: string }
@@ -133,11 +135,11 @@ export function requestFaults(source: string): RequestFault[] {
         });
         continue;
       }
-      // The arms of the blocks around it: an `if` with its `else`s, or a `switch`.
+      // The arms of the blocks around it: an `if` with its `else`s, or a `switch`. An arm of a switch can stand on the line of its own head.
       let inner = one, at = i;
-      for (let k = i - 1; k >= 0 && inner.indent > 0; k--) {
+      for (let k = /=>/.test(one.text) ? i : i - 1; k >= 0 && inner.indent > 0; k--) {
         const head = statements[k]!;
-        if (head.indent >= inner.indent) continue;
+        if (k < i && head.indent >= inner.indent) continue;
         const arms = armsAround(statements, k), mine = arms.find(({ from, to }) => at >= from && at < to);
         const above = new Set(mine ? statements.slice(mine.from, i).flatMap(({ text }) => writtenIn(text)) : []);
         const other = arms.filter((arm) => arm !== mine).flatMap(({ from, to }) => statements.slice(from, to)).map((statement) => ({ line: statement.line, names: writtenIn(statement.text) }))
@@ -146,6 +148,8 @@ export function requestFaults(source: string): RequestFault[] {
           faults.push({
             line: one.line, what: `the request.security call stands in one arm of a block and reads ${other.name}, which line ${other.line} changes in another arm: it looks like it has that arm's value`,
             instead: "write the call above the block and use its value in the arm",
+            besides: "There it reads the variable as it was above the block, as on TradingView: a `var` that only lines below change keeps its first value for the whole run. " +
+              "If you want the value that goes on, write the line that changes it above the call, too.",
           });
           break;
         }

@@ -98,6 +98,7 @@ function engineSaying(mode: Mode, error: string, code: string): { runner: Engine
   const program = join(at, "bin", mode === "docker" ? "docker" : "entrypoint.sh");
   writeFileSync(program, `#!/usr/bin/env bash
 if [[ "$*" == *PINEFORGE_TRANSPILE_ONLY=1* || "$PINEFORGE_TRANSPILE_ONLY" == 1 ]]; then echo "// cpp"; exit 0; fi
+if [[ "$*" == *transpile_full* ]]; then echo '[]'; exit 0; fi # asked for the converter's warnings
 echo run >> '${log}'
 file="\${PINEFORGE_IN_DIR:-/in}/ohlcv.csv"
 echo "[pineforge] reading $file" >&2
